@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Start katwalk-linux: the native controller app plus the in-VR overlay.
+# Works with any OpenXR runtime (WiVRn, Monado, SteamVR-OpenXR) - the overlay appears inside
+# whatever OpenXR game you launch. One-time setup (native builds, udev rules, layer install) is in the
+# README. Ctrl-C stops BOTH cleanly (the app sleeps the device) before the prompt returns.
+cd "$(dirname "$0")" || exit 1
+
+case "${1:-}" in
+    ""|--vr)
+        mode=vr
+        ;;
+    --gamepad)
+        mode=gamepad
+        ;;
+    --help|-h)
+        printf 'Usage: ./run [--vr|--gamepad]\nDefault VR output; gamepad is explicit for games accepting Xbox input.\n'
+        exit 0
+        ;;
+    *)
+        echo "Unknown output option: $1" >&2
+        exit 2
+        ;;
+esac
+
+if (( $# > 1 )); then
+    echo "Only one output mode may be selected." >&2
+    exit 2
+fi
+
+export KATWALK_OUTPUT_MODE="$mode"
+GAMEPAD=cpp-native/bin/katwalk-gamepad
+if [[ "$mode" == gamepad && ! -x "$GAMEPAD" ]]; then
+    echo "Gamepad adapter not built. Build with: make -C cpp-native" >&2
+    exit 1
+fi
+
+OVERLAY=cpp-native/bin/katwalk-overlay
+if [ ! -x "$OVERLAY" ]; then
+    echo "Native C++ overlay not built. Build it with:"
+    echo "  make -C cpp-native -j3"
+    exit 1
+fi
+
+APP=native-ui/target/release/katwalk-ui
+if [ ! -x "$APP" ]; then
+    echo "Native UI not built. Build it with: cargo build --release --manifest-path native-ui/Cargo.toml"
+    exit 1
+fi
+
+# Refuse an already running sensor owner before starting a second HUD.
+# The UI itself still takes this lock; this preflight is not the ownership guard.
+config="${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}/katwalk"
+mkdir -p "$config" || exit 1
+if ! flock -n "$config/ui.lock" true; then
+    echo "KatWalk already running (or device ownership lock unavailable)." >&2
+    exit 1
+fi
+
+app=
+overlay=
+gamepad=
+
+cleanup() {
+    local status="$1"
+    # Do not let repeated Ctrl-C interrupt the device's shutdown handshake.
+    trap '' INT TERM
+    # The Rust app's ctrlc handler handles SIGINT. The overlay handles SIGTERM.
+    if [[ -n "$app" ]]; then
+        kill -INT "$app" 2>/dev/null || true
+    fi
+    if [[ -n "$overlay" ]]; then
+        kill -TERM "$overlay" 2>/dev/null || true
+    fi
+    if [[ -n "$gamepad" ]]; then
+        kill -TERM "$gamepad" 2>/dev/null || true
+    fi
+
+    if [[ -n "$app" ]]; then
+        wait "$app" 2>/dev/null || true
+    fi
+    if [[ -n "$overlay" ]]; then
+        wait "$overlay" 2>/dev/null || true
+    fi
+    if [[ -n "$gamepad" ]]; then
+        wait "$gamepad" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
+
+echo "katwalk-linux: native app + overlay starting (output: $mode; Ctrl-C to stop)"
+# Non-interactive shells may mark SIGINT ignored in background jobs. Reset it
+# so the native application's installed shutdown handler receives the signal.
+env --default-signal=INT,TERM "$APP" &
+app=$!
+
+env --default-signal=INT,TERM "$OVERLAY" &
+overlay=$!
+
+if [[ "$mode" == gamepad ]]; then
+    env --default-signal=INT,TERM "$GAMEPAD" &
+    gamepad=$!
+fi
+
+# Stop the remaining process when either child exits; propagate failure.
+# Bash's wait -n -p identifies which child was reaped, avoiding a second
+# signal to a completed process. Never force-kill a hardware owner.
+finished=
+children=("$app" "$overlay")
+if [[ -n "$gamepad" ]]; then
+    children+=("$gamepad")
+fi
+
+wait -n -p finished "${children[@]}"
+status=$?
+
+if [[ "${finished:-}" == "$app" ]]; then
+    app=
+fi
+if [[ "${finished:-}" == "$overlay" ]]; then
+    overlay=
+fi
+if [[ "${finished:-}" == "$gamepad" ]]; then
+    gamepad=
+fi
+
+cleanup "$status"

@@ -1,0 +1,298 @@
+use super::*;
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+
+struct ScriptedWriter {
+    outcomes: VecDeque<Result<usize, ErrorKind>>,
+    reports: Vec<Vec<u8>>,
+    calls: usize,
+}
+
+impl ScriptedWriter {
+    fn new(outcomes: impl IntoIterator<Item = Result<usize, ErrorKind>>) -> Self {
+        Self {
+            outcomes: outcomes.into_iter().collect(),
+            reports: Vec::new(),
+            calls: 0,
+        }
+    }
+}
+
+impl Write for ScriptedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        self.reports.push(bytes.to_vec());
+
+        match self.outcomes.pop_front().unwrap_or(Ok(bytes.len())) {
+            Ok(count) => Ok(count),
+            Err(kind) => Err(std::io::Error::new(kind, "injected HID write failure")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn expected_report(command: &[u8]) -> Vec<u8> {
+    let mut report = vec![0; 33];
+    report[1..1 + command.len()].copy_from_slice(command);
+
+    report
+}
+
+fn receiver_devices() -> Vec<HidDevice> {
+    vec![
+        HidDevice {
+            path: PathBuf::from("/dev/hidraw0"),
+            pid: "3F12".into(),
+            name: "KATVR receiver A".into(),
+            serial: "receiver-a".into(),
+            role: Some("receiver"),
+        },
+        HidDevice {
+            path: PathBuf::from("/dev/hidraw1"),
+            pid: "2F37".into(),
+            name: "KATVR receiver B".into(),
+            serial: "receiver-b".into(),
+            role: Some("receiver"),
+        },
+    ]
+}
+
+#[test]
+fn command_is_one_complete_hid_report_write() {
+    let mut writer = ScriptedWriter::new([Ok(33)]);
+    send_command(&mut writer, &POLL).unwrap();
+
+    assert_eq!(writer.calls, 1);
+    assert_eq!(writer.reports, vec![expected_report(&POLL)]);
+}
+
+#[test]
+fn command_short_write_fails_without_retry_or_report_splitting() {
+    let mut writer = ScriptedWriter::new([Ok(12), Ok(33)]);
+    let error = send_command(&mut writer, &POLL).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+    assert_eq!(writer.calls, 1);
+    assert_eq!(writer.reports, vec![expected_report(&POLL)]);
+}
+
+#[test]
+fn command_write_error_is_propagated_without_retry() {
+    let mut writer = ScriptedWriter::new([Err(ErrorKind::BrokenPipe), Ok(33)]);
+    let error = send_command(&mut writer, &INIT[0]).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(writer.calls, 1);
+}
+
+#[test]
+fn init_stops_at_first_failed_single_report_write() {
+    let mut writer = ScriptedWriter::new([Ok(33), Err(ErrorKind::BrokenPipe), Ok(33), Ok(33)]);
+    let mut delays = 0;
+    let error = send_init_commands(&mut writer, || delays += 1).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(writer.calls, 2);
+    assert_eq!(delays, 1);
+    assert_eq!(
+        writer.reports,
+        vec![expected_report(&INIT[0]), expected_report(&INIT[1])]
+    );
+}
+
+#[test]
+fn invalid_command_length_fails_before_writing() {
+    let mut writer = ScriptedWriter::new([]);
+
+    assert_eq!(
+        send_command(&mut writer, &[0; 33]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        send_command(&mut writer, &[]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(writer.calls, 0);
+}
+
+#[test]
+fn seat_keepalive_is_one_complete_hid_report_write() {
+    let mut writer = ScriptedWriter::new([Ok(33)]);
+    write_hid_report_once(&mut writer, &[0; 33]).unwrap();
+
+    assert_eq!(writer.calls, 1);
+    assert_eq!(writer.reports, vec![vec![0; 33]]);
+}
+
+#[test]
+fn seat_keepalive_short_write_fails_without_retry() {
+    let mut writer = ScriptedWriter::new([Ok(12), Ok(33)]);
+    let error = write_hid_report_once(&mut writer, &[0; 33]).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::WriteZero);
+    assert_eq!(writer.calls, 1);
+    assert_eq!(writer.reports, vec![vec![0; 33]]);
+}
+
+#[test]
+fn shutdown_always_attempts_stop_after_sleep_write_failure() {
+    let mut writer = ScriptedWriter::new([Err(ErrorKind::BrokenPipe), Ok(33)]);
+    let mut delay_called = false;
+    let (sleep, stop) = send_shutdown_commands(&mut writer, || delay_called = true);
+
+    assert_eq!(sleep.as_ref().unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert!(stop.is_ok());
+    assert!(delay_called);
+    assert_eq!(writer.calls, 2);
+    assert_eq!(
+        writer.reports,
+        vec![expected_report(&SLEEP), expected_report(&STOP)]
+    );
+
+    let status = shutdown_status(&sleep, &stop);
+
+    assert!(status.starts_with("Shutdown incomplete"));
+    assert!(status.contains("SLEEP:"));
+    assert!(!status.contains("device asleep"));
+}
+
+#[test]
+fn shutdown_is_incomplete_when_stop_write_fails() {
+    let mut writer = ScriptedWriter::new([Ok(33), Err(ErrorKind::PermissionDenied)]);
+    let (sleep, stop) = send_shutdown_commands(&mut writer, || {});
+
+    assert!(sleep.is_ok());
+    assert_eq!(
+        stop.as_ref().unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(writer.calls, 2);
+
+    let status = shutdown_status(&sleep, &stop);
+
+    assert!(status.starts_with("Shutdown incomplete"));
+    assert!(status.contains("STOP:"));
+}
+
+#[test]
+fn shutdown_reports_success_only_after_both_reports_are_written() {
+    let mut writer = ScriptedWriter::new([Ok(33), Ok(33)]);
+    let (sleep, stop) = send_shutdown_commands(&mut writer, || {});
+
+    assert!(sleep.is_ok() && stop.is_ok());
+    assert_eq!(writer.calls, 2);
+
+    let status = shutdown_status(&sleep, &stop);
+
+    assert_eq!(status, "Stopped · SLEEP and STOP reports sent");
+    assert!(!status.contains("asleep"));
+}
+
+#[test]
+fn poll_errors_and_hangups_force_disconnect() {
+    assert!(
+        receiver_poll_readable(-1, 0, Some(std::io::Error::other("injected poll error"))).is_err()
+    );
+
+    for flag in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL] {
+        assert!(receiver_poll_readable(1, flag, None).is_err());
+    }
+
+    assert!(!receiver_poll_readable(0, 0, None).unwrap());
+    assert!(receiver_poll_readable(1, libc::POLLIN, None).unwrap());
+}
+
+#[test]
+fn receiver_read_error_and_eof_force_disconnect() {
+    assert_eq!(receiver_read_count(Ok(8)).unwrap(), 8);
+    assert_eq!(
+        receiver_read_count(Ok(0)).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        receiver_read_count(Err(std::io::Error::new(ErrorKind::BrokenPipe, "injected")))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn resolver_accepts_unpinned_config_and_empty_serial() {
+    let devices = receiver_devices();
+    let unconfigured = serde_json::json!({});
+
+    assert_eq!(
+        resolve_from_config(&devices, "receiver", &unconfigured)
+            .unwrap()
+            .unwrap()
+            .serial,
+        "receiver-a"
+    );
+
+    let empty_pin = serde_json::json!({"receiver": {"serial": ""}});
+
+    assert_eq!(
+        resolve_from_config(&devices, "receiver", &empty_pin)
+            .unwrap()
+            .unwrap()
+            .serial,
+        "receiver-a"
+    );
+}
+
+#[test]
+fn resolver_nonempty_serial_is_authoritative() {
+    let devices = receiver_devices();
+    let exact_pin = serde_json::json!({"receiver": {"serial": "receiver-b"}});
+
+    assert_eq!(
+        resolve_from_config(&devices, "receiver", &exact_pin)
+            .unwrap()
+            .unwrap()
+            .serial,
+        "receiver-b"
+    );
+
+    let missing_pin = serde_json::json!({"receiver": {"serial": "not-connected"}});
+
+    assert!(
+        resolve_from_config(&devices, "receiver", &missing_pin)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn resolver_rejects_malformed_root_role_and_pin_values() {
+    let devices = receiver_devices();
+
+    for malformed in [
+        serde_json::json!(null),
+        serde_json::json!([]),
+        serde_json::json!("receiver-a"),
+        serde_json::json!({"receiver": null}),
+        serde_json::json!({"receiver": "receiver-a"}),
+        serde_json::json!({"receiver": []}),
+        serde_json::json!({"receiver": {}}),
+        serde_json::json!({"receiver": {"serial": null}}),
+        serde_json::json!({"receiver": {"serial": 123}}),
+    ] {
+        assert!(
+            resolve_from_config(&devices, "receiver", &malformed).is_err(),
+            "accepted malformed configuration: {malformed}"
+        );
+    }
+}
+
+#[test]
+fn resolver_rejects_ambiguous_pinned_serial() {
+    let mut devices = receiver_devices();
+    devices[1].serial = devices[0].serial.clone();
+    let config = serde_json::json!({"receiver": {"serial": "receiver-a"}});
+
+    assert!(resolve_from_config(&devices, "receiver", &config).is_err());
+}
