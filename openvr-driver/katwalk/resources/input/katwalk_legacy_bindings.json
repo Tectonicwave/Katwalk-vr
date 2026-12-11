@@ -1,0 +1,26 @@
+{
+  "controller_type": "katwalk_treadmill",
+  "description": "KAT Walk movement on the legacy left controller axis, with treadmill bindings returned as left-hand input.",
+  "name": "KAT Walk legacy locomotion",
+  "bindings": {
+    "/actions/legacy": {
+      "sources": [
+        {
+          "path": "/user/treadmill/input/joystick",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/legacy/in/left_axis0_value"
+            },
+            "touch": {
+              "output": "/actions/legacy/in/left_axis0_touch"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "options": {
+    "returnBindingsWithLeftHand": true
+  }
+}

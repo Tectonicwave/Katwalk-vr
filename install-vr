@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Install supported VR output integrations without replacing an existing runtime.
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+
+steamvr=no
+
+for steam in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"; do
+    if [[ -x "$steam/steamapps/common/SteamVR/bin/vrpathreg.sh" ]]; then
+        steamvr=yes
+        break
+    fi
+done
+
+if [[ ! -f openxr-driver/bin/libkatwalk_xr_layer.so ]]; then
+    echo "Build the OpenXR layer first: make -C openxr-driver" >&2
+    exit 1
+fi
+
+if [[ "$steamvr" == yes && ! -f openvr-driver/katwalk/bin/linux64/driver_katwalk.so ]]; then
+    echo "Build the SteamVR driver first: make -C openvr-driver" >&2
+    exit 1
+fi
+
+./openxr-driver/install.sh
+
+if [[ "$steamvr" == yes ]]; then
+    ./openvr-driver/install.sh
+else
+    echo "SteamVR not detected; installed OpenXR only."
+fi
+
+echo "Existing headset runtime selection is unchanged. Restart games/SteamVR when safe."

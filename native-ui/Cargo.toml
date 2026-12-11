@@ -1,0 +1,18 @@
+[package]
+name = "katwalk-ui"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+ctrlc = "3"
+keyvalues-serde = "0.2.4"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

@@ -1,0 +1,13 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "katwalk_treadmill",
+  "device_class": "TrackedDeviceClass_Controller",
+  "resource_root": "katwalk",
+  "driver_name": "katwalk",
+  "input_bindingui_mode": "controller_handed",
+  "should_show_binding_errors": true,
+  "legacy_binding": "{katwalk}/input/katwalk_legacy_bindings.json",
+  "input_source": {
+    "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 1 }
+  }
+}

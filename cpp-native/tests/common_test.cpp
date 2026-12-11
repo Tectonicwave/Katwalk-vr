@@ -1,0 +1,207 @@
+#include "config.hpp"
+#include "katwalk_shm.h"
+#include <cassert>
+#include <bit>
+#include <cstddef>
+#include <iostream>
+#include <thread>
+#include <barrier>
+
+// The runtime and VR drivers share these binary layouts.
+static_assert(std::endian::native == std::endian::little);
+static_assert(sizeof(KatInput) == 16);
+static_assert(offsetof(KatInput, seq) == 12);
+static_assert(sizeof(KatHud) == 76);
+static_assert(offsetof(KatHud, seq_end) == 72);
+static_assert(KATWALK_HUD_MAP_BYTES == 76 + 512 * 304 * 4);
+static_assert(sizeof(KatLaser) == 24);
+static_assert(offsetof(KatLaser, on_panel) == 20);
+static_assert(sizeof(KatPoses) == 168);
+static_assert(offsetof(KatPoses, hmd_yaw_deg) == 160);
+static_assert(offsetof(KatPoses, recenter_seq) == 164);
+
+namespace {
+struct TemporaryDirectory {
+    kat::fs::path path;
+
+    TemporaryDirectory() {
+        auto pattern = (kat::fs::temp_directory_path() / "katwalk-cpp-config-XXXXXX").string();
+
+        if (!::mkdtemp(pattern.data()))
+            throw std::runtime_error("mkdtemp failed");
+
+        path = pattern;
+    }
+
+    ~TemporaryDirectory() {
+        std::error_code ec;
+        kat::fs::remove_all(path, ec);
+    }
+};
+
+using namespace kat;
+
+void test_profile_migration_and_overrides(const fs::path& path) {
+    assert(load_profile_params({}, path).at("deadzone") == 60.0);
+
+    write_json(path,
+               {{"params", {{"speed_multiplier", 1.2}, {"pace_model", 2.0}, {"future_key", 123}}},
+                {"metadata", "preserve"}});
+
+    const auto store = load_profile_store(path);
+
+    assert(store.at("active") == "default");
+    assert(effective_profile(store).at("pace_model") == 2.0);
+
+    set_profile_param("deadzone", 85.0, "1234", path);
+
+    assert(load_profile_params("1234", path).at("deadzone") == 85.0);
+    assert(load_profile_params({}, path).at("deadzone") == 60.0);
+    assert(read_json(path).at("profiles").at("default").at("future_key") == 123);
+    assert(read_json(path).at("metadata") == "preserve");
+}
+
+void test_concurrent_profile_updates(const fs::path& path) {
+    // Two independently opened locks must serialize whole read-modify-write
+    // transactions, rather than just protecting the final rename.
+    std::barrier start(2);
+    std::thread deadzone_writer([&] {
+        start.arrive_and_wait();
+
+        for (int i = 0; i < 32; ++i)
+            set_profile_param("deadzone", 100 + i, "concurrent-a", path);
+    });
+    std::thread speed_writer([&] {
+        start.arrive_and_wait();
+
+        for (int i = 0; i < 32; ++i)
+            set_profile_param("speed_multiplier", 1 + i / 100.0, "concurrent-b", path);
+    });
+
+    deadzone_writer.join();
+    speed_writer.join();
+
+    assert(load_profile_params("concurrent-a", path).at("deadzone") == 131.0);
+    assert(load_profile_params("concurrent-b", path).at("speed_multiplier") == 1.31);
+    assert(read_json(path).at("metadata") == "preserve");
+}
+
+void test_profile_adjustment_limits(const fs::path& path) {
+    assert(adjust_profile_param("speed_multiplier", .05, .2, 3., 100., "repeat", path) == 1.25);
+    assert(adjust_profile_param("speed_multiplier", .05, .2, 3., 100., "repeat", path) == 1.30);
+    assert(adjust_profile_param("speed_multiplier", 100., .2, 3., 100., "repeat", path) == 3.0);
+}
+
+void test_profile_management(const fs::path& path) {
+    save_profile("fast", {{"pace_model", 2.0}, {"speed_multiplier", 1.5}}, path);
+
+    assert(list_profiles(path).first == "fast");
+    assert(load_profile_params({}, path).at("speed_multiplier") == 1.5);
+
+    assert(load_profile("default", path).has_value());
+    assert(load_profile_params({}, path).at("speed_multiplier") == 1.2);
+
+    assert(delete_profile("fast", path));
+    assert(!delete_profile("default", path));
+}
+
+void test_device_resolution() {
+    const std::vector<HidDevice> devices{{"/dev/hidraw0", "3F12", "receiver old", "a", "receiver"},
+                                         {"/dev/hidraw1", "2F37", "receiver new", "b", "receiver"},
+                                         {"/dev/hidraw2", "BF12", "seat", "c", "seat"}};
+
+    assert(resolve_device("receiver", devices, {{"receiver", {{"serial", "b"}}}})->path ==
+           "/dev/hidraw1");
+    assert(!resolve_device("receiver", devices, {{"receiver", {{"serial", "absent"}}}}));
+    assert(!resolve_device("receiver", devices, {{"receiver", "malformed"}}));
+    assert(!resolve_device("receiver", devices, {{"receiver", {{"serial", nullptr}}}}));
+    assert(!resolve_device("receiver", devices, {{"receiver", Json::object()}}));
+    assert(!resolve_device("receiver", devices, Json::array()));
+
+    auto duplicate_serial = devices;
+    duplicate_serial.push_back({"/dev/hidraw3", "3F12", "receiver duplicate", "b", "receiver"});
+    bool ambiguous = false;
+
+    try {
+        (void)resolve_device("receiver", duplicate_serial, {{"receiver", {{"serial", "b"}}}});
+    } catch (const std::runtime_error&) {
+        ambiguous = true;
+    }
+
+    assert(ambiguous);
+
+    assert(resolve_device("seat", devices)->path == "/dev/hidraw2");
+    assert(!resolve_device("armband", devices));
+}
+
+void test_profile_write_targets(const fs::path& path) {
+    write_json(path, {{"profiles", {{"default", {{"deadzone", 60.0}, {"future_key", 17}}}}},
+                      {"active", "default"}, {"game_overrides", {{"broken", nullptr}}}});
+
+    bool rejected = false;
+    try {
+        (void)adjust_profile_param("deadzone", 1.0, 0.0, 100.0, 1.0, "broken", path);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    assert(rejected);
+    assert(read_json(path).at("game_overrides").at("broken").is_null());
+
+    set_profile_param("deadzone", 75.0, "broken", path);
+    assert(load_profile_params("broken", path).at("deadzone") == 75.0);
+    assert(adjust_profile_param("deadzone", 1.0, 0.0, 100.0, 1.0, "broken", path) == 76.0);
+    assert(load_profile_params({}, path).at("deadzone") == 60.0);
+
+    set_profile_param("deadzone", 65.0, {}, path);
+    assert(adjust_profile_param("deadzone", 1.0, 0.0, 100.0, 1.0, {}, path) == 66.0);
+    save_params({{"speed_multiplier", 1.5}}, path);
+    save_profile("default", {{"constant_speed", 5.0}}, path);
+    const auto profile = read_json(path).at("profiles").at("default");
+    assert(profile.at("deadzone") == 66.0);
+    assert(profile.at("future_key") == 17);
+    assert(profile.at("speed_multiplier") == 1.5);
+    assert(profile.at("constant_speed") == 5.0);
+    assert(load_profile_params("broken", path).at("deadzone") == 76.0);
+}
+
+void test_malformed_profile_preserved(const fs::path& path) {
+    {
+        std::ofstream out(path);
+        out << "{ invalid";
+    }
+
+    bool rejected = false;
+
+    try {
+        set_profile_param("deadzone", 75.0, {}, path);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+
+    assert(rejected);
+
+    std::ifstream original(path);
+    std::string contents;
+    std::getline(original, contents);
+
+    assert(contents == "{ invalid");
+}
+
+} // namespace
+
+int main() {
+    TemporaryDirectory temp;
+    const auto path = temp.path / "config.json";
+
+    // Exercise migration and subsequent transactions on the same committed store.
+    test_profile_migration_and_overrides(path);
+    test_concurrent_profile_updates(path);
+    test_profile_adjustment_limits(path);
+    test_profile_management(path);
+    test_device_resolution();
+    test_profile_write_targets(temp.path / "write-targets.json");
+    test_malformed_profile_preserved(temp.path / "broken.json");
+
+    std::cout << "Native config, atomic persistence, migration, overrides, device resolution and "
+                 "OpenXR ABI: PASS\n";
+}

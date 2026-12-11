@@ -1,0 +1,15 @@
+# KAT Walk C2+ (plusE): let the local user access the KATVR HID devices (VID c4f4) so the
+# katwalk tools run without sudo.
+#
+# VID c4f4 was verified on the tested hardware. Other hardware revisions may differ.
+# Check lsusb and docs/HARDWARE.md before changing the vendor match.
+#
+#   TAG+="uaccess" lets systemd-logind grant the logged-in user an ACL on the node.
+#   MODE 0660 is a fallback for non-logind setups.
+#   hidraw rule: the sensor read/write stream.
+#   usb rule: access to /dev/bus/usb for the explicit USB sleep diagnostic.
+#     The normal runtime shuts down through HID reports.
+# Install: sudo install -m644 udev/70-katvr.rules /etc/udev/rules.d/70-katvr.rules
+#          sudo udevadm control --reload && sudo udevadm trigger
+KERNEL=="hidraw*", ATTRS{idVendor}=="c4f4", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="c4f4", MODE="0660", TAG+="uaccess"
