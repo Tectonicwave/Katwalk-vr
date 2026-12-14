@@ -1,25 +1,207 @@
 # Documentation
 
-- [Hardware and device lifecycle](HARDWARE.md): supported receivers, device access, sensor states and diagnostics.
-- [C2 / plusE protocol](PLUSE-PROTOCOL.md): observed HID frames, field offsets and command limits.
-- [Native architecture](native-architecture.md): production components, process ownership, IPC and persistence.
-- [OpenXR wrist HUD](openxr-hud.md): rendering, shared frame layout, placement and diagnosis.
-- [Session extension API](session-extension-api.md): immutable local records, mapping, local-only delivery and recovery.
-- [Gateway fitness parity](gateway-fitness-parity.md): evidence for C2 optical estimates and remaining reference checks.
-- [Gateway UI parity](gateway-ui-parity.md): reference features, current limits and release acceptance.
-- [Fitness validation](fitness-validation.md): read-only local recording and comparison with independent reference counts.
+Start with the [project README](../README.md) for installation and supported hardware.
 
-## Component guides
-
-- [Native C++ components](../cpp-native/README.md): build targets, ownership and diagnostics.
-- [OpenXR driver](../openxr-driver/README.md): layer installation, input and HUD.
-- [OpenVR driver](../openvr-driver/README.md): SteamVR driver and registration.
-- [Experimental components](../replacement/README.md): separate candidate implementations and their guides.
-- [Development scripts](../scripts/dev/README.md): recording and simulation tools.
-- [Security policy](../SECURITY.md): reporting, local storage and network access.
-- [Contributing](../CONTRIBUTING.md): contribution requirements.
-- [Changelog](../CHANGELOG.md): development and release changes.
-- [Project README](../README.md): installation, requirements, features and licensing.
+- [Hardware and device lifecycle](HARDWARE.md)
+- [C2 / plusE receiver protocol](PLUSE-PROTOCOL.md)
+- [Session extension API](session-extension-api.md)
+- [Native C++ build and diagnostics](../cpp-native/README.md)
+- [OpenXR integration](../openxr-driver/README.md)
+- [Experimental components](../replacement/README.md)
+- [Contributing](../CONTRIBUTING.md) and [security policy](../SECURITY.md)
 
 The root README also refers to licensing-scope and source-provenance documents
 that are not present. Distribution review is still required.
+
+## Native architecture
+
+Start the application with [run](../run) in the repository root. It starts the Rust desktop controller (`native-ui/target/release/katwalk-ui`) and C++ HUD producer (`cpp-native/bin/katwalk-overlay`). With `--gamepad` it also starts `katwalk-gamepad`. The launcher checks the ownership lock before spawning, sets KATWALK_OUTPUT_MODE to vr or gamepad, and stops the other children when one exits. On Ctrl+C it signals the desktop app with SIGINT and the other children with SIGTERM, then waits for shutdown. It does not start the standalone C++ daemon.
+
+### Components
+
+| Component | Responsibility | Source |
+| --- | --- | --- |
+| Rust desktop | Sensor ownership, decoding, movement, calibration, device display, profile configuration and local fitness | [runtime.rs](../native-ui/src/runtime.rs), [sensors.rs](../native-ui/src/sensors.rs), [movement.rs](../native-ui/src/runtime/movement.rs), [calibration.rs](../native-ui/src/calibration.rs) |
+| Output worker | Publish movement commands independently of UI rendering; optional timed refresh | [output.rs](../native-ui/src/runtime/output.rs) |
+| C++ overlay | Read telemetry, render pixels with Cairo and process HUD interactions | [overlay_main.cpp](../cpp-native/src/overlay_main.cpp), [renderer.cpp](../cpp-native/src/renderer.cpp) |
+| OpenXR implicit layer | Read movement, merge compatible actions, publish tracked poses, append Vulkan HUD | [layer.cpp](../openxr-driver/src/layer.cpp) |
+| SteamVR/OpenVR driver | Consume treadmill movement and publish separate headset poses | [driver_katwalk.cpp](../openvr-driver/src/driver_katwalk.cpp) |
+| Virtual gamepad | Consume explicitly routed movement and write Linux uinput events | [gamepad_main.cpp](../cpp-native/src/gamepad_main.cpp), [vr_output.cpp](../cpp-native/src/vr_output.cpp) |
+| Standalone C++ controller | Alternative sensor owner, movement and telemetry producer | [daemon.cpp](../cpp-native/src/daemon.cpp) |
+| Diagnostic tools | Device configuration, capture and explicit hardware diagnostics | [tools.cpp](../cpp-native/src/tools.cpp), [usb_tools.cpp](../cpp-native/src/usb_tools.cpp) |
+
+The desktop runtime owns the receiver and the stable `ui.lock` under the configuration directory. The standalone controller and hardware-writing tools must not run concurrently with it. The C++ alternative has a separate locomotion implementation; its presence does not imply that desktop calibration and output features are identical.
+
+### Local IPC
+
+The canonical binary layouts live in [katwalk_shm.h](../openxr-driver/src/katwalk_shm.h). These are local files, not network services. Each ABI field is a 32-bit integer or float; preserve existing offsets. The Rust implementations encode/decode the corresponding little-endian fields. The HUD and movement readers use positioned reads rather than depending on mapped producer files staying valid.
+
+| Record | Writer → reader | Layout / location |
+| --- | --- | --- |
+| input | Controller → OpenXR/OpenVR/gamepad | 16 bytes: float x, float y, uint32 buttons, uint32 seq; runtime paths below |
+| state.json | Controller → overlay | Local JSON telemetry in /tmp/katwalk |
+| hud | Overlay → OpenXR | 76-byte KatHud header and 622592 RGBA8 pixel bytes in /tmp/katwalk |
+| poses | OpenXR → controller | 168-byte KatPoses in /tmp/katwalk |
+| poses_openvr | OpenVR → controller | Separate KatPoses record in /tmp/katwalk |
+| laser | OpenXR → overlay | 24-byte KatLaser event in /tmp/katwalk |
+| recenter | OpenXR → controller | Reference-space change notification file in /tmp/katwalk |
+| output-<backend>-<pid> | Output consumer → desktop | 20-byte record in /tmp/katwalk: pid, sequence, flags, float x, float y |
+
+The Rust producer writes input under $XDG_RUNTIME_DIR/katwalk when available and /tmp/katwalk; VR readers can also search /run/user/<uid>/katwalk. Do not mistake the runtime directory for the persistent configuration directory. The input consumer ([walk_input.hpp](../openxr-driver/src/walk_input.hpp)) requires two matching full reads, finite axes and observed sequence advancement. It expires a nonadvancing source after 100 ms; retrying a failed open uses 250 ms. The gamepad route uses bit 31 of buttons; VR consumers reject that route, and the standalone gamepad accepts only that route.
+
+The Rust output mailbox immediately receives fresh movement targets and may repeat the latest unexpired command at a configured 250–1000 Hz; repeated writes do not create fresh observations. Targets expire to neutral. Headset pose input has a separate two-second freshness ceiling; raw sensor freshness is governed by the runtime, not the HUD or game polling rate. The output status writer ([output_status.hpp](../openxr-driver/src/output_status.hpp)) reports ready=1 or error=2, periodically (250 ms) and on state transitions. The Rust reader checks size, PID, nonzero sequence, valid flags/axes, matching reads, process existence and a maximum one-second file age. This is consumer acknowledgement, not proof of movement inside the game.
+
+### Persistent data and validation
+
+Persistent settings normally reside in $XDG_CONFIG_HOME/katwalk or ~/.config/katwalk. The profile store is config.json (profiles, active profile and game_overrides); hardware selection is device.json; wrist placement is hud.conf. Profile edits use a separate stable lock file so a replaced JSON inode does not invalidate the transaction lock. Local activity/session handling is described in [session-extension-api.md](session-extension-api.md).
+
+For release validation, keep synthetic decoding/ABI tests, physical receiver tests and actual game movement tests distinct. See the [native component guide](../cpp-native/README.md), [hardware notes](HARDWARE.md) and [HUD notes](#openxr-wrist-hud). This document describes the implementation, not live hardware validation.
+
+## OpenXR wrist HUD
+
+The C++ overlay renders a status panel separately from the game. The OpenXR implicit layer consumes the pixels and appends a Vulkan composition quad to the game's submitted frame when the HUD is usable. The Rust desktop remains the normal sensor owner. The HUD is optional; compatible locomotion injection does not require a working Vulkan HUD.
+
+### Data flow and frame handling
+
+1. The controller publishes /tmp/katwalk/state.json.
+2. [overlay_main.cpp](../cpp-native/src/overlay_main.cpp) reads telemetry, handles laser input, and draws the panel using [renderer.cpp](../cpp-native/src/renderer.cpp). Connected telemetry older than two seconds is marked disconnected/stale; malformed JSON is reported as invalid.
+3. The overlay owns hud.lock and publishes /tmp/katwalk/hud. Its loop runs on a 16667 microsecond schedule; a frame is published when the display signature changes, or cursor changes after the cursor update interval (80 ms). This is not the headset's render frequency.
+4. [HudFrameReader](../openxr-driver/src/hud_frame_reader.hpp) reads the regular file using pread. It validates a 512×304 RGBA8 framebuffer (622592 pixel bytes), the nonzero matching start/end sequence, and the unchanged header on either side of the pixel copy. It rejects a repeated sequence, handles short reads and retries failed opens after 250 ms, with periodic file identity checks.
+5. [layer.cpp](../openxr-driver/src/layer.cpp) manages Vulkan resources, uploads pixels and submits the quad through xrEndFrame when eligible. It handles format selection, swapchain image enumeration and application-frame integration. Missing resources or unsupported conditions may leave the HUD unavailable; they do not demonstrate input incompatibility.
+6. The layer publishes /tmp/katwalk/poses and /tmp/katwalk/laser. KatPoses contains validity flags and 3×4 transforms for HMD and both controllers in LOCAL space, headset yaw and recenter sequence. KatLaser is a single latest event record, not an event queue: seq, event (0 move, 1 down, 2 up), button (0 trigger, 1 grip), float x/y and on_panel. Coordinates are panel pixels.
+
+The fixed KatHud header contains sequence start, width, height, visible, anchor, physical width, twelve transform floats and sequence end. The anchor constants are off=0, left=1, right=2 and view=3; the current layer uses its wrist-placement configuration for actual quad placement. The shared header is [katwalk_shm.h](../openxr-driver/src/katwalk_shm.h); do not change layout independently in producer and consumer. See [architecture](#native-architecture) for other IPC records.
+
+### Placement and controls
+
+The layer reads hud.conf under $XDG_CONFIG_HOME/katwalk (normally ~/.config/katwalk) and checks for modification-time changes every 90 eligible frame preparations. The overlay creates the file if absent. Default configuration:
+
+```ini
+hand = 0
+offset = 0.0, 0.02, 0.10
+rot = -90, 0, 0
+width = 0.13
+face_show = 0.50
+face_hide = 0.30
+max_dist = 0.65
+hold = 6
+always = 0
+locked = 0
+```
+
+Hand 0 is left, 1 is right; the other hand points at the panel. Offset and width are in metres; rot is XYZ degrees in grip space. Facing thresholds provide show/hide hysteresis, with distance gating and a six-frame default hold. always bypasses the visibility gate for placement tuning; locked prevents dragging. Grip on the panel starts a drag when unlocked; the layer persists placement via offset and rot. Trigger down on the panel selects tabs or Setup controls. Setup can change speed multiplier (0.05 steps, range 0.2–3), deadzone (10 steps, range 0–300), distance (0.05 m steps, range 0.2–1.5 m), and drag lock. Speed and deadzone edits use the profile store, including the active game's override where applicable.
+
+### Launch and diagnosis
+
+- Use the root ./run launcher after installing the OpenXR layer per [its README](../openxr-driver/README.md). Layer installation does not select the headset runtime.
+- DISABLE_KATWALK_XR_LAYER=1 disables the entire implicit layer through its manifest.
+- KATWALK_NO_HUD disables HUD and its pose-publishing path when present at instance creation (including an empty value). Input injection remains possible. Setting the value to 0 does not re-enable the HUD.
+- KATWALK_HUD_DUMP enables the layer's optional debug readback when present. It is a diagnostic option, not a performance setting.
+- The overlay CLI accepts --demo, --runtime-dir DIR, --config-dir DIR, --self-test and --help/-h. Demo generates synthetic state; use isolated runtime and config directories for development. Changing the overlay runtime directory alone does not redirect the OpenXR layer's hardcoded /tmp/katwalk paths.
+
+For a missing panel, check that the loader discovers the manifest and that the overlay is running, the telemetry and HUD files exist and the layer's wrist visibility condition is met. The layer attempts logging to /tmp/katwalk/xr-layer.log and alternate runtime paths. Check actual game input separately via the Devices page output acknowledgement; a loaded layer or visible HUD is not proof of avatar movement.
+
+The relevant offline test sources are [hud_frame_test.cpp](../openxr-driver/tests/hud_frame_test.cpp), [frame_output_test.cpp](../openxr-driver/tests/frame_output_test.cpp), [swapchain_enumeration_test.cpp](../openxr-driver/tests/swapchain_enumeration_test.cpp) and [vulkan_hud_policy_test.cpp](../openxr-driver/tests/vulkan_hud_policy_test.cpp), plus the overlay's built-in self-test. These checks do not establish compatibility with a particular headset, runtime or game.
+
+## Local fitness validation (diagnostic only)
+
+Run only when the app publishes the full fitness telemetry contract. The
+recorder reads local state JSON; it never accesses a receiver, account, network,
+or production history. It writes a **new** local JSONL file containing only
+fitness fields and timing evidence. No live recording was performed during
+development.
+
+1. Wake both shoes and establish a stationary baseline. Start the recorder:
+
+   ```sh
+   python3 scripts/validate-fitness.py record --output /tmp/fitness-trial.jsonl
+   ```
+
+   Wait for the printed baseline. Both shoes must be ready and the candidate
+   source supported. Default polling is 50 Hz, state age and polling gap
+   limits are 250 ms (diagnostic coverage policies, not validated sensor
+   thresholds). Do not move until the baseline. The output must not exist.
+
+2. Perform one controlled trial. Independently count actual physical
+   footfalls (preferably both feet separately) with another observer or
+   synchronized video. Alternatively, manually read official Gateway totals
+   before/after the *same* trial and subtract them; do not mix local and server
+   counts or count other activity. Keep reference evidence independently.
+   Stand still at the end until publication catches up, then Ctrl+C. Do not
+   restart the app or change the device assignment during the trial.
+
+3. Enter the real count delta, not an estimate inferred from cadence or a
+   made-up example. Shell variables below must contain your actual observed
+   counts:
+
+   ```sh
+   python3 scripts/validate-fitness.py compare /tmp/fitness-trial.jsonl \
+       --reference-source manual --reference-total "$ACTUAL_TOTAL" \
+       --reference-left "$ACTUAL_LEFT" --reference-right "$ACTUAL_RIGHT"
+   ```
+
+   Omit both per-foot flags if only total was measured. Use
+   `--reference-source gateway` for an actual Gateway delta. A Gateway delta
+   checks agreement with Gateway only, not physical ground contact.
+
+The comparator reports cumulative left/right candidate and active-time
+endpoint deltas, signed/absolute reference differences, sample and freshness
+coverage, reset/generation issues. Missing/changed generation, counter
+regression, missing or invalid state, unready or unsupported samples, stale
+timestamps, publication/polling gaps, or incomplete captures are inconclusive
+(exit 2). A complete comparison exits 0 with `comparison_only`, **not PASS**.
+The recorded flags are sampled software telemetry, not physical proof; a
+state snapshot cannot prove uninterrupted readiness between publications.
+Even equality with a manual total is not validation of individual events or
+general accuracy. No accepted tolerance or gait classification is invented.
+Use stationary, slow walk, faster walk, running, single-foot/shuffle, pause,
+and reconnection trials separately; invalid trials are not acceptance evidence.
+
+Offline synthetic tests (not actual fitness evidence):
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-validate-fitness.py
+```
+
+## Native SteamVR / OpenVR output
+This driver exposes a separate controller with Valve's treadmill role, not a fake
+left hand or HMD. It consumes the same 16-byte input frame as the OpenXR layer,
+rejects malformed/stale/unproven sequences, and returns to neutral on standby,
+shutdown and component update errors. A separate pose file provides native
+SteamVR HMD yaw without racing the OpenXR pose writer.
+
+Build and offline test (from the repository root):
+```sh
+make -C openvr-driver test
+```
+
+To register only this driver, run `./openvr-driver/install.sh`. To remove it, run
+`./openvr-driver/uninstall.sh` from the same permanent project directory.
+The root `./install-vr` installs both integrations and also requires the OpenXR
+layer to have been built.
+Registration does not load the driver into a running SteamVR instance. Restart
+SteamVR after saving/exiting games. The legacy binding maps joystick position
+and touch to the legacy left axis; a modern SteamVR Input title may require
+binding the treadmill joystick to its movement action once. SteamVR input
+merging depends on the game and its bindings. No private SteamVR binary hooks
+or controller replacement are used.
+
+OpenXR games use the API layer, including OpenVR applications translated to
+OpenXR by compatible bridges. Use `./run --gamepad` for games that accept
+ordinary controller input; do not run a second sensor daemon.
+
+Diagnostics: the Device page reports fresh acknowledgements from the runtime
+or virtual controller, not a guarantee of in-game avatar motion. The mock
+runtime validates property/component creation, registration role, input
+updates, stale/invalid input rejection, route exclusivity, standby and cleanup.
+Live game acceptance remains required.
+
+## Development scripts
+
+These tools are for diagnosis and development, not part of the installed runtime.
+
+- [`record-vr-movement.py`](../scripts/dev/record-vr-movement.py): records local movement telemetry; the default output is the repository's ignored `captures/live-game/` directory.
+- [`simulate-gait-direction.py`](../scripts/dev/simulate-gait-direction.py): synthetic gait and direction simulation (requires NumPy).
+- [`simulate-strap-heading.py`](../scripts/dev/simulate-strap-heading.py): synthetic strap heading simulation (requires NumPy).
+
+Run each script with `--help` for options. Simulated results are not evidence
+of physical tracking accuracy. Review real recordings for private data before sharing.

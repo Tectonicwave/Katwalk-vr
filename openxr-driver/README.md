@@ -50,7 +50,7 @@ with fresh treadmill data. Unrelated actions remain under the game's control.
 The input, display and interaction records use the local runtime directory.
 Consumers validate frame length, freshness and sequence information; the HUD
 uses a separate framebuffer and optional interaction events. See
-[HUD architecture](../docs/openxr-hud.md) for the transport details.
+[HUD architecture](../docs/README.md#openxr-wrist-hud) for the transport details.
 
 Set `DISABLE_KATWALK_XR_LAYER=1` in a game's environment to disable the
 integration. Set `KATWALK_NO_HUD=1` to keep input injection without the HUD
