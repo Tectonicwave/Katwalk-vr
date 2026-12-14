@@ -132,9 +132,9 @@ Close the app normally or with Ctrl+C from the launcher so the receiver can shut
 
 See the [documentation index](docs/README.md) for hardware, architecture, protocol, development and testing notes.
 
-## Contributing and security
+## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements and [SECURITY.md](SECURITY.md) for reporting security issues.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements.
 
 ## Licence
 

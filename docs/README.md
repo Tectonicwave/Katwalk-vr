@@ -8,10 +8,8 @@ Start with the [project README](../README.md) for installation and supported har
 - [Native C++ build and diagnostics](../cpp-native/README.md)
 - [OpenXR integration](../openxr-driver/README.md)
 - [Experimental components](../replacement/README.md)
-- [Contributing](../CONTRIBUTING.md) and [security policy](../SECURITY.md)
-
-The root README also refers to licensing-scope and source-provenance documents
-that are not present. Distribution review is still required.
+- [Contributing](../CONTRIBUTING.md)
+- [Licensing scope](licensing-scope.md) and [source provenance](source-provenance.md)
 
 ## Native architecture
 
