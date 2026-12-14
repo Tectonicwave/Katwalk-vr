@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: "1.95.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check public source boundary
+        run: |
+          bash scripts/check-public-boundary.sh --self-test
+          bash scripts/check-public-boundary.sh
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config bash curl coreutils util-linux python3 \
+            libcairo2-dev libvulkan-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libwayland-dev libx11-dev libxcursor-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install minimum supported Rust and Clippy
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy
+
+      - name: Check Rust release
+        run: cargo check --locked --release --manifest-path native-ui/Cargo.toml
+
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --locked --release --all-targets --manifest-path native-ui/Cargo.toml -- -D warnings
+
+      - name: Test Rust release
+        run: cargo test --locked --release --manifest-path native-ui/Cargo.toml
+
+      - name: Native C++ build and tests
+        run: |
+          make -C cpp-native -j2 all
+          make -C cpp-native test
+
+      - name: OpenXR layer and Vulkan policy tests
+        run: |
+          make -C openxr-driver
+          make -C openxr-driver test-vulkan
+
+      - name: OpenVR driver and tests
+        run: make -C openvr-driver test
+
+      - name: Fitness validation tool tests
+        run: python3 scripts/test-validate-fitness.py

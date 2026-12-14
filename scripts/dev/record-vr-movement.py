@@ -32,7 +32,7 @@ def main():
     parser.add_argument(
         "--output-dir",
         type=pathlib.Path,
-        default=pathlib.Path(__file__).resolve().parents[1] / "captures/live-game",
+        default=pathlib.Path(__file__).resolve().parents[2] / "captures/live-game",
     )
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
