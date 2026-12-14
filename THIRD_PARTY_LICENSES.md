@@ -1,9 +1,10 @@
 # Third-party licenses
 
-The current KAT Walk for Linux development tree contains material from
-BBPSBB's katwalk-linux, whose original distribution is under the GNU Affero
-General Public License, version 3 (see the [original AGPLv3 terms](https://www.gnu.org/licenses/agpl-3.0.html)). The native port
-and subsequent modifications retain that licensing baseline.
+Any inherited material remains subject to its applicable original licence,
+including the GNU Affero General Public License, version 3 (see the
+[original AGPLv3 terms](https://www.gnu.org/licenses/agpl-3.0.html)) where
+applicable. The native port and subsequent modifications do not change
+those licensing obligations.
 
 Bundled third-party material retains its own licence terms. The SDK and JSON
 headers have permissive licences; the optional voice-authoring tool also
