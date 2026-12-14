@@ -2,86 +2,51 @@
 
 use super::*;
 
-fn ready_count(live: &LiveState) -> usize {
-    usize::from(live.connected) + usize::from(live.left_ready) + usize::from(live.right_ready)
-}
+mod sensor_cards;
+use sensor_cards::sensor_cards;
+#[cfg(test)]
+use sensor_cards::sensor_readings;
 
-fn connection_text(ready: bool) -> &'static str {
-    if ready {
-        "Receiving data"
-    } else {
-        "Waiting for signal"
-    }
+pub(super) fn ready_count(live: &LiveState) -> usize {
+    usize::from(live.connected) + usize::from(live.left_ready) + usize::from(live.right_ready)
 }
 
 impl KatwalkApp {
     pub(super) fn device_page(&mut self, ui: &mut egui::Ui, live: &LiveState) {
-        let ready = ready_count(live);
-        self.sensor_card(ui, live);
-        ui.add_space(SP_M);
-        settings_card(ui, |ui| {
-            use crate::output_status::{ACK_ERROR, ACK_READY, Backend};
-            ui.label(emphasis("Game input", 17.0));
-            let acks = crate::output_status::live();
-
-            for (backend, label, detail) in [
-                (
-                    Backend::OpenVr,
-                    "SteamVR / OpenVR",
-                    "Runtime accepted native treadmill axes. A game binding may still be needed.",
-                ),
-                (
-                    Backend::OpenXr,
-                    "OpenXR",
-                    "A game queried an eligible movement action.",
-                ),
-                (
-                    Backend::Gamepad,
-                    "Xbox-compatible",
-                    "Conventional virtual controller output; explicit gamepad mode.",
-                ),
-            ] {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(weak(label)).on_hover_text(detail);
-                    let rows: Vec<_> = acks.iter().filter(|a| a.backend == backend).collect();
-                    let ready = rows.iter().any(|a| a.flags == ACK_READY);
-                    let moving = rows
-                        .iter()
-                        .any(|a| a.flags == ACK_READY && (a.x != 0.0 || a.y != 0.0));
-                    let error = rows.iter().any(|a| a.flags == ACK_ERROR);
-                    state_badge(
-                        ui,
-                        if error {
-                            "Input error"
-                        } else if moving {
-                            "Movement sent"
-                        } else if ready {
-                            "Ready"
-                        } else {
-                            "Not detected"
-                        },
-                        if error {
-                            warn()
-                        } else if ready {
-                            good()
-                        } else {
-                            muted()
-                        },
-                    );
-                });
-            }
-
-            ui.label(weak("Runtime acknowledgement is not proof of avatar movement. VR is the default; use gamepad mode only for games supporting conventional controllers."));
-        });
-        ui.add_space(SP_M);
-
-        if ready != 3 {
-            ui.label(weak(live.status.clone()));
-            ui.label(weak(
-                "Wake the direction sensor and move each shoe on the platform.",
-            ));
-            ui.add_space(SP_S);
+        let width = ui.available_width();
+        if width >= 800. {
+            let left = (width * 0.355).max(292.);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = SP_M;
+                let (mut panel, _) =
+                    ui.allocate_exact_size(Vec2::new(left, 298.), egui::Sense::hover());
+                let remaining = ui.available_width();
+                let sensors = ui.allocate_ui_with_layout(
+                    Vec2::new(remaining, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = SP_S;
+                        sensor_cards(ui, live);
+                    },
+                );
+                panel.max.y = panel.max.y.max(sensors.response.rect.bottom());
+                self.tracker_map(ui, panel, live);
+            });
+        } else {
+            sensor_cards(ui, live);
         }
+        ui.add_space(SP_M);
+        if ui.available_width() >= 760. {
+            ui.columns(2, |cols| {
+                self.support(&mut cols[0], live);
+                game_input(&mut cols[1]);
+            });
+        } else {
+            self.support(ui, live);
+            ui.add_space(SP_M);
+            game_input(ui);
+        }
+        ui.add_space(SP_M);
 
         settings_card(ui, |ui| {
             ui.label(emphasis("Tracking instruments", 17.0));
@@ -132,7 +97,7 @@ impl KatwalkApp {
 
             ui.add_space(SP_S);
             ui.label(weak(
-                "Shoe plots show raw counts on a nonlinear scale; centre means no movement.",
+                "Shoe plots show raw counts on a nonlinear scale; centre means no movement. Contact labels are inferred from shoe reports, not measured ground contact.",
             ));
         });
         if live.connected {
@@ -144,6 +109,95 @@ impl KatwalkApp {
             );
             overview_hero(ui, live, shown, &self.speed_history);
         }
+    }
+
+    fn tracker_map(&mut self, ui: &mut egui::Ui, r: egui::Rect, live: &LiveState) {
+        use egui::{Align2, pos2, vec2};
+        let tex = self.tracker.get_or_insert_with(|| {
+            bundled_texture(ui.ctx(), "tracker", include_bytes!("../assets/tracker.png"))
+        });
+        let p = ui.painter_at(r);
+        p.rect_filled(r, 10., surface());
+        let h = (r.height() - 20.).min(r.width() * 1.05);
+        let body = egui::Rect::from_center_size(r.center(), vec2(h * 2. / 3., h));
+        egui::Image::from_texture(&*tex).paint_at(ui, body);
+        let angle = |a: Option<f64>| {
+            a.filter(|v| v.is_finite())
+                .map(|v| format!("{v:.0}°"))
+                .unwrap_or_else(|| "—".into())
+        };
+        let labels = [
+            (
+                "Headset",
+                angle(live.headset_relative()),
+                0.39,
+                0.095,
+                true,
+                0.16,
+            ),
+            ("Body", angle(live.body_relative()), 0.53, 0.34, false, 0.28),
+            (
+                "Cadence",
+                if ready_count(live) == 3 {
+                    format!("{} spm", live.cadence_spm)
+                } else {
+                    "—".into()
+                },
+                0.33,
+                0.63,
+                true,
+                0.56,
+            ),
+        ];
+        for (label, value, x, y, left, line) in labels {
+            let target = body.min + vec2(body.width() * x, body.height() * y);
+            let base = pos2(
+                if left {
+                    r.left() + 16.
+                } else {
+                    r.right() - 16.
+                },
+                body.top() + line * body.height(),
+            );
+            let end = pos2(
+                if left {
+                    r.left() + 64.
+                } else {
+                    r.right() - 64.
+                },
+                base.y,
+            );
+            let color = if value == "—" { muted() } else { accent() };
+            p.add(egui::Shape::line(
+                vec![base, end, target],
+                Stroke::new(1., fa(color, 155)),
+            ));
+            p.circle_filled(target, 4., bg_top());
+            p.circle_stroke(target, 3., Stroke::new(1.5, color));
+            p.text(
+                base - vec2(0., 4.),
+                if left {
+                    Align2::LEFT_BOTTOM
+                } else {
+                    Align2::RIGHT_BOTTOM
+                },
+                label,
+                egui::FontId::proportional(12.),
+                muted(),
+            );
+            p.text(
+                base + vec2(0., 4.),
+                if left {
+                    Align2::LEFT_TOP
+                } else {
+                    Align2::RIGHT_TOP
+                },
+                value,
+                semibold_font(16.),
+                text_main(),
+            );
+        }
+        ui.interact(r,ui.scope_id().with("tracking-map"),egui::Sense::hover()).on_hover_text("Tracking reference illustration. Angles use the last recenter. Cadence is steps per minute.");
     }
 
     fn direction_instrument(&mut self, ui: &mut egui::Ui, live: &LiveState) {
@@ -158,13 +212,13 @@ impl KatwalkApp {
 
         direction_compass(ui, live);
         ui.horizontal_wrapped(|ui| {
-            ui.label(weak("Body"));
+            state_badge(ui, "Body", accent());
             ui.label(
                 live.body_relative()
                     .map(|v| format!("{v:.0}°"))
                     .unwrap_or_else(|| "—".into()),
             );
-            ui.label(weak("Headset"));
+            state_badge(ui, "Headset", text_main());
             ui.label(
                 live.headset_relative()
                     .map(|v| format!("{v:.0}°"))
@@ -182,136 +236,131 @@ impl KatwalkApp {
         }
     }
 
-    fn sensor_card(&self, ui: &mut egui::Ui, live: &LiveState) {
+    fn support(&mut self, ui: &mut egui::Ui, live: &LiveState) {
         settings_card(ui, |ui| {
+            ui.label(emphasis("Calibration & support", 17.0));
             ui.horizontal_wrapped(|ui| {
-                ui.label(emphasis("Sensors", 17.0));
-                ui.label(weak("USB receiver · USB powered"));
-
-                if live.connected && live.motion_rate_hz > 0 {
-                    ui.label(weak(format!("{} Hz fused motion", live.motion_rate_hz)))
-                        .on_hover_text("Real direction and shoe reports drive locomotion immediately. This is the combined processing rate, not an individual sensor's sampling rate.");
-                }
-                if live.connected && live.output_rate_hz > 0 {
-                    let report_only = live.params.refresh_hz().is_none();
-                    let output_mode = if report_only {
-                        "report-driven output"
-                    } else {
-                        "high-rate output"
-                    };
-                    ui.label(weak(format!("{} Hz {}", live.output_rate_hz, output_mode)))
-                        .on_hover_text(if report_only {
-                            "Measured movement writes triggered by real fused reports. No synthetic ticks; not an individual sensor rate."
+                let can_recenter =
+                    live.connected && !self.calibration.active() && self.recenter_pending.is_none();
+                if ui
+                    .add_enabled(
+                        can_recenter,
+                        egui::Button::new(if self.recenter_pending.is_some() {
+                            "Recentering…"
                         } else {
-                            "Measured movement writes including refreshes of the last real input. Not fresh hardware readings or the game's input polling rate."
-                        });
+                            "Recenter direction"
+                        }),
+                    )
+                    .on_hover_text(
+                        "Face forward first. Uses the existing direction recenter workflow.",
+                    )
+                    .clicked()
+                {
+                    self.request_recenter(live, ui.ctx().input(|i| i.time));
                 }
+                if ui
+                    .add_enabled(
+                        !self.calibration.active(),
+                        egui::Button::new("Open calibration"),
+                    )
+                    .clicked()
+                {
+                    self.settings_mode = 0;
+                    self.page = Page::Settings;
+                }
+            });
+            if !live.connected {
+                ui.label(weak(
+                    "Wake the direction sensor and check the USB receiver.",
+                ));
+            }
+            if !live.left_ready || !live.right_ready {
+                ui.label(weak(
+                    "Move both shoes on the platform and check their input rates.",
+                ));
+            }
+            if ready_count(live) == 3 {
+                ui.label(weak("All three sensors have fresh readings. Check the tracking instruments below if movement feels incorrect."));
+            }
+            egui::CollapsingHeader::new("Pairing, firmware & connection help")
+                .id_salt("device_support")
+                .show(ui, |ui| {
+                    ui.label(weak("Pairing and firmware updates are not implemented here. Use official KAT Gateway for those operations."));
+                    ui.label(weak("If the receiver is not found, check USB and device permissions. Close other receiver-control applications before troubleshooting."));
+                    if let Some(identity) = live.fitness.identity {
+                        ui.label(weak(format!("USB receiver: {:04X}:{:04X}", identity.usb_vendor, identity.usb_product)));
+                        if let Some(serial) = identity.receiver_serial() {
+                            ui.label(weak(format!("Receiver serial: {serial}")));
+                        }
+                    }
+                    ui.label(weak("Individual sensor serials and firmware release version are not verified. The direction firmware field is a raw report byte."));
+                    ui.label(weak("Battery estimates are not a detected charging state. A sensor without fresh readings has no current battery display."));
+                });
+        });
+    }
+}
 
+fn game_input(ui: &mut egui::Ui) {
+    settings_card(ui, |ui| {
+        use crate::output_status::{ACK_ERROR, ACK_READY, Backend};
+        ui.label(emphasis("Game input", 17.0));
+        let acks = crate::output_status::live();
+
+        for (backend, label, detail) in [
+            (
+                Backend::OpenVr,
+                "SteamVR / OpenVR",
+                "Runtime accepted native treadmill axes. A game binding may still be needed.",
+            ),
+            (
+                Backend::OpenXr,
+                "OpenXR",
+                "A game queried an eligible movement action.",
+            ),
+            (
+                Backend::Gamepad,
+                "Xbox-compatible",
+                "Conventional virtual controller output; explicit gamepad mode.",
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(148., 24.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(weak(label)).on_hover_text(detail);
+                    },
+                );
+                let rows: Vec<_> = acks.iter().filter(|a| a.backend == backend).collect();
+                let ready = rows.iter().any(|a| a.flags == ACK_READY);
+                let moving = rows
+                    .iter()
+                    .any(|a| a.flags == ACK_READY && (a.x != 0.0 || a.y != 0.0));
+                let error = rows.iter().any(|a| a.flags == ACK_ERROR);
                 state_badge(
                     ui,
-                    &format!("{}/3 ready", ready_count(live)),
-                    if ready_count(live) == 3 {
+                    if error {
+                        "Input error"
+                    } else if moving {
+                        "Movement sent"
+                    } else if ready {
+                        "Ready"
+                    } else {
+                        "Not detected"
+                    },
+                    if error {
+                        warn()
+                    } else if ready {
                         good()
                     } else {
-                        warn()
+                        muted()
                     },
                 );
             });
-            ui.separator();
-            let sensors = [
-                (
-                    "Direction sensor",
-                    live.connected,
-                    live.battery,
-                    live.sensor_rate_hz[0],
-                ),
-                (
-                    "Left shoe",
-                    live.left_ready,
-                    live.left_battery,
-                    live.sensor_rate_hz[1],
-                ),
-                (
-                    "Right shoe",
-                    live.right_ready,
-                    live.right_battery,
-                    live.sensor_rate_hz[2],
-                ),
-            ];
+        }
 
-            ui.columns(3, |cols| {
-                for (index, (col, (name, ready, battery, rate))) in
-                    cols.iter_mut().zip(sensors).enumerate()
-                {
-                    col.push_id(name, |ui| {
-                        ui.label(emphasis(name, 14.0));
-                        state_badge(
-                            ui,
-                            connection_text(ready),
-                            if ready { good() } else { muted() },
-                        );
-                        ui.label(weak(if rate > 0 {
-                            format!("{rate} Hz input")
-                        } else {
-                            "— Hz input".into()
-                        }))
-                        .on_hover_text(
-                            "Measured incoming sensor reports per second. USB endpoint polling is separate.",
-                        );
-                        let value = battery.filter(|b| ready && *b <= 100);
-
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    value.map(|b| format!("{b}%")).unwrap_or_else(|| "—".into()),
-                                )
-                                .size(15.0)
-                                .color(
-                                    if value.is_some_and(|b| b < crate::battery::LOW_BATTERY_PERCENT) {
-                                        warn()
-                                    } else {
-                                        text_main()
-                                    },
-                                ),
-                            )
-                            .on_hover_text("Battery");
-
-                            if let Some(b) = value {
-                                battery_bar(ui, b as f32 / 100.0);
-                            }
-                        });
-                        let estimate = live.battery_estimates[index];
-
-                        if value.is_some() {
-                            if let Some(minutes) = estimate.remaining_minutes {
-                                let remaining = crate::battery::duration(minutes);
-                                let explanation = if estimate.learned {
-                                    "Estimated from observed discharge during this app session; assumes similar continued use."
-                                } else {
-                                    "Nominal estimate using KAT's rated 7-hour runtime; actual battery life varies."
-                                };
-
-                                ui.label(weak(format!("~{remaining} left")))
-                                    .on_hover_text(explanation);
-                            }
-                            if let Some(minutes) = estimate.charge_minutes {
-                                let charge_time = crate::battery::duration(minutes);
-
-                                ui.label(weak(format!("~{charge_time} to full")))
-                                    .on_hover_text("Estimated charging time if plugged in, based on the rated one-hour full charge. Charging state is not detected.");
-                            }
-
-                            ui.label(weak(if estimate.learned {
-                                "Usage estimate"
-                            } else {
-                                "Rated estimate"
-                            }));
-                        }
-                    });
-                }
-            });
-        });
-    }
+        ui.label(weak("A runtime can accept input without moving your avatar. Use gamepad mode only for titles with controller support."));
+    });
 }
 
 fn direction_compass(ui: &mut egui::Ui, live: &LiveState) {
@@ -380,8 +429,123 @@ fn direction_compass(ui: &mut egui::Ui, live: &LiveState) {
     }
 
     painter.circle_filled(center, 3.5, muted());
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("● Body").color(accent()).size(12.0));
-        ui.label(RichText::new("● Headset").color(text_main()).size(12.0));
-    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_cards_use_correct_channels_and_hide_stale_values() {
+        let live = LiveState {
+            connected: true,
+            left_ready: true,
+            right_ready: false,
+            sensor_rate_hz: [91, 84, 73],
+            battery: Some(90),
+            left_battery: Some(12),
+            right_battery: Some(67),
+            fw: Some(0x21),
+            battery_estimates: [
+                crate::battery::Estimate {
+                    remaining_minutes: Some(300),
+                    ..Default::default()
+                },
+                crate::battery::Estimate {
+                    remaining_minutes: Some(40),
+                    ..Default::default()
+                },
+                crate::battery::Estimate {
+                    remaining_minutes: Some(200),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let [left, right, direction] = sensor_readings(&live);
+        assert_eq!(
+            (left.name, left.rate, left.battery),
+            ("Left shoe", 84, Some(12))
+        );
+        assert_eq!(left.estimate.remaining_minutes, Some(40));
+        assert_eq!(
+            (right.name, right.ready, right.rate, right.battery),
+            ("Right shoe", false, 0, None)
+        );
+        assert_eq!(
+            (
+                direction.name,
+                direction.rate,
+                direction.battery,
+                direction.firmware
+            ),
+            ("Direction sensor", 91, Some(90), Some(0x21))
+        );
+        assert_eq!(direction.estimate.remaining_minutes, Some(300));
+        assert_eq!(ready_count(&live), 2);
+        let invalid = LiveState {
+            connected: false,
+            left_battery: Some(101),
+            fw: Some(0x21),
+            ..live
+        };
+        let [left, _, direction] = sensor_readings(&invalid);
+        assert_eq!(left.battery, None);
+        assert_eq!(
+            (direction.rate, direction.battery, direction.firmware),
+            (0, None, None)
+        );
+    }
+
+    #[test]
+    fn sensor_cards_fit_compact_and_wide_offline_and_connected_views() {
+        let ctx = egui::Context::default();
+        let states = [
+            LiveState::default(),
+            LiveState {
+                connected: true,
+                left_ready: true,
+                right_ready: true,
+                sensor_rate_hz: [91, 84, 73],
+                motion_rate_hz: 248,
+                output_rate_hz: 250,
+                battery: Some(90),
+                left_battery: Some(12),
+                right_battery: Some(67),
+                fw: Some(0x21),
+                status: "Streaming".into(),
+                battery_estimates: [crate::battery::Estimate {
+                    remaining_minutes: Some(340),
+                    charge_minutes: Some(16),
+                    learned: false,
+                }; 3],
+                ..Default::default()
+            },
+        ];
+        for width in [300.0, 640.0, 1024.0] {
+            for live in &states {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| {
+                            let available = ui.available_width();
+                            sensor_cards(ui, live);
+                            assert!(
+                                ui.min_rect().width() <= available + 2.0,
+                                "sensor cards exceed {available}: {}",
+                                ui.min_rect().width()
+                            );
+                        });
+                    },
+                );
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
 }

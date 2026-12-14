@@ -197,70 +197,85 @@ impl Updates {
     }
 
     pub(crate) fn navigation(&mut self, ui: &mut eframe::egui::Ui) {
-        let label = if matches!(self.status, Status::Available(_)) {
-            "Update available"
-        } else {
-            "Updates"
-        };
-
-        if ui.button(label).clicked() {
+        let available = matches!(self.status, Status::Available(_));
+        let button = ui.add(
+            eframe::egui::Button::new(crate::emphasis("Updates", 13.).color(if available {
+                crate::accent()
+            } else {
+                crate::muted()
+            }))
+            .frame(false),
+        );
+        if available {
+            ui.painter().circle_filled(
+                button.rect.right_top() + eframe::egui::vec2(-4., 6.),
+                3.,
+                crate::accent(),
+            );
+        }
+        if button
+            .on_hover_text(if available {
+                format!("KAT Walk {VERSION} · Update available")
+            } else {
+                format!("KAT Walk {VERSION} · Check for updates")
+            })
+            .clicked()
+        {
             self.open = true;
         }
     }
 
     pub(crate) fn dialog(&mut self, ctx: &eframe::egui::Context) {
-        let mut open = self.open;
-
-        if !open {
+        if !self.open {
             return;
         }
+        let closed = crate::dialog(ctx, "katwalk-updates", "Application updates", 414., |ui| {
+            ui.label(format!("Installed version: {VERSION}"));
 
-        eframe::egui::Window::new("Application updates")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.set_max_width(360.0);
-                ui.label(format!("Installed version: {VERSION}"));
+            match &self.status {
+                Status::Pending => {
+                    ui.label("Not checked yet.");
+                }
+                Status::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking GitHub…");
+                    });
+                }
+                Status::Current(tag) => {
+                    ui.label(format!("No newer stable release · GitHub: {tag}"));
+                }
+                Status::Available(tag) => {
+                    ui.label(format!("New stable release: {tag}"));
+                    ui.hyperlink_to("Download latest release", format!("{RELEASES}/tag/{tag}"));
+                    ui.label("Close KAT Walk and any VR games before installing an update.");
+                }
+                Status::NoPublicRelease => {
+                    ui.label("No accessible public release found. The repository may be private or have no published release.");
+                }
+                Status::Failed(reason) => {
+                    ui.label(reason);
+                }
+            }
 
-                match &self.status {
-                    Status::Pending => {
-                        ui.label("Not checked yet.");
-                    }
-                    Status::Checking => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Checking GitHub…");
-                        });
-                    }
-                    Status::Current(tag) => {
-                        ui.label(format!("No newer stable release · GitHub: {tag}"));
-                    }
-                    Status::Available(tag) => {
-                        ui.label(format!("New stable release: {tag}"));
-                        ui.hyperlink_to("Download latest release", format!("{RELEASES}/tag/{tag}"));
-                        ui.label("Close KAT Walk and any VR games before installing an update.");
-                    }
-                    Status::NoPublicRelease => {
-                        ui.label("No accessible public release found. The repository may be private or have no published release.");
-                    }
-                    Status::Failed(reason) => {
-                        ui.label(reason);
-                    }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.result.is_none(),
+                        eframe::egui::Button::new("Check now"),
+                    )
+                    .clicked()
+                {
+                    self.start(ctx);
                 }
 
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(self.result.is_none(), eframe::egui::Button::new("Check now")).clicked() {
-                        self.start(ctx);
-                    }
-
-                    ui.hyperlink_to("All releases", RELEASES);
-                });
-
-                ui.label("Checks GitHub at startup and every six hours while open. Downloads and installation are your choice.");
+                ui.hyperlink_to("All releases", RELEASES);
             });
-        self.open = open;
+
+            ui.label("Checks GitHub at startup and every six hours while open. Downloads and installation are your choice.");
+        });
+        self.open = !closed;
     }
 }
 

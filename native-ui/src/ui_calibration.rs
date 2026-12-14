@@ -477,25 +477,10 @@ impl CalibrationUi {
 impl KatwalkApp {
     pub(super) fn calibration_card(&mut self, ui: &mut egui::Ui, live: &LiveState) {
         settings_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("AUTO CALIBRATION")
-                            .size(11.0)
-                            .strong()
-                            .color(accent()),
-                    );
-                    ui.label(
-                        RichText::new("Find your natural pace")
-                            .size(23.0)
-                            .strong()
-                            .color(text_main()),
-                    );
-                    ui.label(weak(
-                        "Personalised sensor response, from small steps to running.",
-                    ));
-                });
-            });
+            ui.label(emphasis("Automatic calibration", 20.));
+            ui.label(weak(
+                "Measure your natural pace from small steps to running.",
+            ));
             ui.add_space(SP_M);
 
             if let Some((phase, left, total, samples)) = self.calibration.progress() {
@@ -658,36 +643,16 @@ impl KatwalkApp {
         });
         ui.add_space(SP_S);
         ui.label(RichText::new("Movement sequence").size(16.0).strong());
-        // Compact, readable stage cards rather than a long wrapped sentence.
-        let columns = if ui.available_width() >= 760.0 { 4 } else { 3 };
-
-        for chunk in STAGES.chunks(columns).enumerate() {
-            let (row, stages) = chunk;
-
-            ui.columns(columns, |cols| {
-                for (j, (col, stage)) in cols.iter_mut().zip(stages).enumerate() {
-                    egui::Frame::new()
-                        .fill(bg_deep())
-                        .corner_radius(9.0)
-                        .inner_margin(egui::Margin::same(9))
-                        .show(col, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(
-                                RichText::new(format!(
-                                    "{:02}  ·  {}s",
-                                    row * columns + j + 1,
-                                    stage.seconds
-                                ))
-                                .size(11.0)
-                                .color(accent()),
-                            );
-                            ui.label(RichText::new(stage.name).size(13.0).strong());
-                        });
-                }
+        for (index, stage) in STAGES.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(weak(format!("{:02}", index + 1)));
+                ui.label(emphasis(stage.name, 14.));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(weak(format!("{} s", stage.seconds)));
+                });
             });
-            ui.add_space(SP_XS);
         }
-
+        ui.add_space(SP_S);
         ui.label(weak("Listen for three countdown beeps and the stage-change cue. Pause your game and use a comfortable pace."));
         ui.label(weak("A successful test applies variable-pace settings and turns cruise off. A failed test changes nothing."));
         ui.add_space(SP_M);

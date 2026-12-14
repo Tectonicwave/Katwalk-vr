@@ -1,3 +1,4 @@
+pub(crate) mod fitness_observer;
 mod output;
 #[cfg(test)]
 use output::OutputMailbox;
@@ -33,6 +34,9 @@ const SENSOR_FRESHNESS_MIN: Duration = Duration::from_millis(20);
 const SENSOR_FRESHNESS_MAX: Duration = Duration::from_millis(250);
 const SENSOR_FRESHNESS_REPORT_PERIODS: f64 = 4.0;
 const CONTACT_CONFIRM_REPORTS: u8 = 2;
+// Native C2 optical admission uses quality >= 25. Restrict this policy to
+// the captured 2F37 receiver family until other formats are verified.
+const C2_MIN_OPTICAL_QUALITY: u8 = 25;
 const RECEIVER_POLL_PERIOD: Duration = Duration::from_secs(1);
 const SEAT_KEEPALIVE_PERIOD: Duration = Duration::from_millis(300);
 
@@ -62,6 +66,10 @@ pub struct LiveState {
     pub heading: f64,
     pub direction: f64,
     pub cadence_spm: u32,
+    /// Diagnostic-only raw shoe activation candidates, [left, right], since
+    /// reader start. Not the Gateway SDK ground flags or physical step counts.
+    #[serde(flatten)]
+    pub fitness: fitness_observer::FitnessTelemetry,
     pub sensor_rate_hz: [u16; 3],
     /// Rate of fused locomotion updates.
     pub motion_rate_hz: u16,
@@ -108,6 +116,7 @@ impl Default for LiveState {
             heading: 0.0,
             direction: 0.0,
             cadence_spm: 0,
+            fitness: Default::default(),
             sensor_rate_hz: [0; 3],
             motion_rate_hz: 0,
             output_rate_hz: 0,
@@ -226,7 +235,10 @@ impl ShoeReading {
         if self.last_report.is_none_or(|previous| {
             now.saturating_duration_since(previous) > rates.freshness_window(channel, now)
         }) {
-            self.contact_reports = 0;
+            // A report arriving after a gap may reach us before sample_at
+            // expires the previous observation. Never inherit its contact
+            // confidence when reacquiring the shoe.
+            self.expire_measurement();
         }
 
         self.contact_reports = next_contact(self.contact_reports, position.is_some() && !idle);
@@ -251,6 +263,20 @@ impl ShoeReading {
         self.confidence = 0.0;
         self.contact_reports = 0;
     }
+}
+
+// Native C2 driver interprets metadata as a little-endian signed word.
+// Keep its 0x4e20 exclusion distinct from the decoder's legacy raw idle marker.
+// Keep transport readiness and raw displacement independent of optical admission.
+fn optical_contact_idle(
+    idle: bool,
+    optical: Option<crate::sensors::OpticalReading>,
+    quality_supported: bool,
+) -> bool {
+    idle || (quality_supported
+        && optical.is_none_or(|reading| {
+            reading.quality < C2_MIN_OPTICAL_QUALITY || reading.metadata == 0x4e20
+        }))
 }
 
 fn next_contact(previous: u8, valid_non_idle: bool) -> u8 {
@@ -308,6 +334,7 @@ pub fn start(
     games: Arc<Vec<Game>>,
     custom_game: Arc<RwLock<Option<String>>>,
     calibration: Arc<Mutex<Capture>>,
+    fitness: crate::fitness_journal::FitnessSink,
 ) -> (
     Arc<RwLock<LiveState>>,
     Arc<AtomicBool>,
@@ -335,7 +362,7 @@ pub fn start(
                 store,
                 games,
                 custom_game_thread,
-                calibration,
+                (calibration, fitness),
             );
         })
         .expect("start sensor reader thread");
@@ -350,8 +377,9 @@ fn run(
     store: Arc<RwLock<Store>>,
     games: Arc<Vec<Game>>,
     custom_game: Arc<RwLock<Option<String>>>,
-    calibration: Arc<Mutex<Capture>>,
+    fitness_services: (Arc<Mutex<Capture>>, crate::fitness_journal::FitnessSink),
 ) {
+    let (calibration, fitness) = fitness_services;
     let mut reader = None;
     let last_scan = Instant::now() - Duration::from_secs(10);
     let game_scan = GameScan::new(Arc::clone(&games), custom_game);
@@ -378,6 +406,7 @@ fn run(
         calibration: &calibration,
         output: &output,
         publisher: &publisher,
+        fitness: Some(&fitness),
     };
 
     while !stop.load(Ordering::Acquire) {
@@ -400,8 +429,11 @@ fn run(
 
         let now = Instant::now();
         sensors.walking_haptics.tick(file, now);
-
-        match connection.read_report(file, now, &mut sensors.decoder) {
+        let report = match sensors.decoder.as_mut() {
+            Some(decoder) => connection.read_report(file, now, decoder),
+            None => Err("Receiver decoder unavailable".into()),
+        };
+        match report {
             Ok(Some(frame)) => {
                 if sensors
                     .process_frame(file, frame, Instant::now(), &services)
@@ -437,6 +469,7 @@ struct RuntimeServices<'a> {
     calibration: &'a Mutex<Capture>,
     output: &'a StickOutput,
     publisher: &'a StatePublisher,
+    fitness: Option<&'a crate::fitness_journal::FitnessSink>,
 }
 
 /// Receiver transport timers and the optional seat interface.
@@ -455,12 +488,15 @@ struct SensorSession {
     hmd_reader: VrPoseReaders,
     left_shoe: ShoeReading,
     right_shoe: ShoeReading,
+    optical_quality_supported: bool,
+    fitness_observer: fitness_observer::FitnessObserver,
+    fitness_charges: [Option<bool>; 2],
     batteries: [Option<u8>; 3],
     battery_trackers: [crate::battery::Tracker; 3],
     battery_estimates: [crate::battery::Estimate; 3],
     battery_receiver: Option<String>,
     direction_firmware: Option<u8>,
-    decoder: Decoder,
+    decoder: Option<Decoder>,
     last_body: Instant,
     stall: bool,
     sensor_rates: SensorRates,
@@ -511,6 +547,17 @@ impl ReceiverConnection {
         let receiver = resolve(&devices, "receiver");
 
         if let Some(device) = receiver {
+            let Some(pid) = u16::from_str_radix(&device.pid, 16).ok() else {
+                return ControlFlow::Break(());
+            };
+            let Some(decoder) = Decoder::for_receiver(pid) else {
+                if let Ok(mut live) = services.state.write() {
+                    live.connected = false;
+                    live.status = unsupported_receiver_status(pid);
+                    services.publisher.submit(&live, true);
+                }
+                return ControlFlow::Break(());
+            };
             match open_verified_hid(&device) {
                 Ok(mut file) => {
                     let init_error = send_init_commands(&mut file, || {
@@ -539,13 +586,13 @@ impl ReceiverConnection {
                     let devices = scan_devices();
 
                     if let Some(seat_device) = resolve(&devices, "seat") {
-                        if seat_device.path != device.path {
+                        if seat_device.path != device.path && seat_device.pid == "BF12" {
                             match open_verified_hid(&seat_device) {
                                 Ok(file) => self.seat = Some(file),
                                 Err(error) => eprintln!("Seat device unavailable: {error}"),
                             }
                         } else {
-                            eprintln!("Duplicate receiver/seat mapping rejected");
+                            eprintln!("Unsupported or duplicate receiver/seat mapping rejected");
                         }
                     }
                     if let Ok(mut live) = services.state.write() {
@@ -559,9 +606,16 @@ impl ReceiverConnection {
                         sensors.battery_trackers = std::array::from_fn(|_| Default::default());
                     }
                     sensors.battery_receiver = Some(device.serial.clone());
+                    sensors.optical_quality_supported = device.pid == "2F37";
+                    sensors
+                        .fitness_observer
+                        .set_supported(matches!(device.pid.as_str(), "2F37" | "3F37" | "3F12"));
+                    sensors.fitness_observer.set_identity(pid, &device.serial);
+                    sensors.fitness_charges = [None; 2];
                     sensors.walking_haptics =
                         WalkingHaptics::new(&device.pid, &mut file, Instant::now());
                     sensors.last_body = Instant::now();
+                    sensors.decoder = Some(decoder);
                     self.last_poll = Instant::now();
                     sensors.stall = false;
                     *reader = Some(file);
@@ -645,12 +699,15 @@ impl SensorSession {
             hmd_reader: VrPoseReaders::default(),
             left_shoe: ShoeReading::default(),
             right_shoe: ShoeReading::default(),
+            optical_quality_supported: false,
+            fitness_observer: fitness_observer::FitnessObserver::default(),
+            fitness_charges: [None; 2],
             batteries: [None; 3],
             battery_trackers: std::array::from_fn(|_| Default::default()),
             battery_estimates: [crate::battery::Estimate::default(); 3],
             battery_receiver: None,
             direction_firmware: None,
-            decoder: Decoder::default(),
+            decoder: None,
             last_body: Instant::now(),
             stall: false,
             sensor_rates: SensorRates::default(),
@@ -690,7 +747,12 @@ impl SensorSession {
         services: &RuntimeServices,
     ) -> ControlFlow<()> {
         let motion = match frame {
-            Frame::Foot { role, pos, idle } => {
+            Frame::Foot {
+                role,
+                pos,
+                idle,
+                optical,
+            } => {
                 let channel = role.index();
                 self.sensor_rates.observe(
                     if role == Role::Left {
@@ -700,6 +762,7 @@ impl SensorSession {
                     },
                     sample_now,
                 );
+                self.observe_fitness(Some((role, optical)), sample_now, services);
                 let shoe = if role == Role::Left {
                     &mut self.left_shoe
                 } else {
@@ -707,7 +770,13 @@ impl SensorSession {
                 };
 
                 // Rate observation precedes the adaptive freshness check.
-                shoe.observe(pos, idle, sample_now, &self.sensor_rates, channel);
+                shoe.observe(
+                    pos,
+                    optical_contact_idle(idle, optical, self.optical_quality_supported),
+                    sample_now,
+                    &self.sensor_rates,
+                    channel,
+                );
 
                 if pos.is_none() {
                     self.walking_haptics.suspend(file, sample_now);
@@ -728,6 +797,7 @@ impl SensorSession {
                 role,
                 battery,
                 firmware,
+                charging,
                 changed,
             } => {
                 self.batteries[role.index()] = battery;
@@ -740,6 +810,15 @@ impl SensorSession {
                 if changed {
                     self.reset_channel_assignment(file, services);
                 }
+                match role {
+                    Role::Left => self.fitness_charges[0] = Some(charging),
+                    Role::Right => self.fitness_charges[1] = Some(charging),
+                    Role::Direction => {}
+                }
+                if charging {
+                    self.fitness_observer.finish(services.fitness);
+                }
+                self.observe_fitness(None, sample_now, services);
                 if let Ok(mut live) = services.state.write() {
                     live.battery = self.batteries[0];
                     live.fw = self.direction_firmware;
@@ -782,6 +861,7 @@ impl SensorSession {
                     self.motion_rate = RateMeter::default();
                 }
 
+                self.observe_fitness(None, sample_now, services);
                 Some((quat, physical_recenter))
             }
             Frame::Other => None,
@@ -794,6 +874,39 @@ impl SensorSession {
         ControlFlow::Continue(())
     }
 
+    fn observe_fitness(
+        &mut self,
+        foot: Option<(Role, Option<crate::sensors::OpticalReading>)>,
+        at: Instant,
+        services: &RuntimeServices,
+    ) {
+        let body_ready = self.body_quat.is_some()
+            && at.saturating_duration_since(self.last_body)
+                <= self
+                    .sensor_rates
+                    .freshness_window(Role::Direction.index(), at);
+        self.fitness_observer.observe(
+            foot,
+            fitness_observer::Observation {
+                at,
+                body_ready,
+                shoe_freshness: [
+                    self.sensor_rates.freshness_window(Role::Left.index(), at),
+                    self.sensor_rates.freshness_window(Role::Right.index(), at),
+                ],
+                charges: self.fitness_charges,
+                heading: self
+                    .body_quat
+                    .filter(|_| body_ready)
+                    .map(movement::quaternion_heading),
+            },
+            services.fitness,
+        );
+        if let Ok(mut live) = services.state.write() {
+            live.fitness = self.fitness_observer.telemetry();
+        }
+    }
+
     fn reset_channel_assignment(&mut self, file: &mut File, services: &RuntimeServices) {
         // Discard samples from the previous channel assignment.
         self.sensor_rates = SensorRates::default();
@@ -802,6 +915,7 @@ impl SensorSession {
         self.walking_haptics.suspend(file, Instant::now());
         self.left_shoe = ShoeReading::default();
         self.right_shoe = ShoeReading::default();
+        self.fitness_observer.finish(services.fitness);
         self.model.reset_motion();
         services.output.neutral();
 
@@ -948,6 +1062,7 @@ impl SensorSession {
             heading: self.model.heading,
             direction: self.model.direction,
             cadence_spm: (self.model.cadence * 60.0).round() as u32,
+            fitness: self.fitness_observer.telemetry(),
             sensor_rate_hz: self.sensor_rates.snapshot(sample_now),
             motion_rate_hz: self.motion_rate.hz(sample_now),
             output_rate_hz: services.output.hz(),
@@ -1018,13 +1133,17 @@ impl SensorSession {
 
     fn disconnect(&mut self, file: &mut File, reason: &str, services: &RuntimeServices) {
         self.walking_haptics.disconnect(file, Instant::now());
+        self.fitness_observer.finish(services.fitness);
         services.output.neutral();
 
         self.body_quat = None;
         self.left_shoe = ShoeReading::default();
         self.right_shoe = ShoeReading::default();
+        self.optical_quality_supported = false;
+        self.fitness_observer.set_supported(false);
+        self.fitness_charges = [None; 2];
         self.model.reset_motion();
-        self.decoder = Decoder::default();
+        self.decoder = None;
         self.sensor_rates = SensorRates::default();
         self.motion_rate = RateMeter::default();
         self.batteries = [None; 3];
@@ -1046,6 +1165,7 @@ impl SensorSession {
                 params,
                 game_appid,
                 game_name,
+                fitness: self.fitness_observer.telemetry(),
                 ..LiveState::default()
             };
             services.publisher.submit(&live, true);
@@ -1060,6 +1180,7 @@ impl SensorSession {
             && !self.stall
         {
             self.stall = true;
+            self.fitness_observer.finish(services.fitness);
             for tracker in &mut self.battery_trackers {
                 tracker.disconnect();
             }
@@ -1084,6 +1205,7 @@ impl SensorSession {
                 live.grounded_r = false;
                 live.foot_l = [0, 0];
                 live.foot_r = [0, 0];
+                live.fitness = self.fitness_observer.telemetry();
                 live.status = "Waiting for sensor signal".into();
                 live.moving = false;
                 live.sprinting = false;
@@ -1103,6 +1225,7 @@ impl SensorSession {
     }
 
     fn shutdown(&mut self, reader: Option<&mut File>, services: &RuntimeServices) {
+        self.fitness_observer.finish(services.fitness);
         services.output.neutral();
 
         if let Ok(mut live) = services.state.write() {
@@ -1115,6 +1238,7 @@ impl SensorSession {
             live.right_ready = false;
             live.grounded_l = false;
             live.grounded_r = false;
+            live.fitness = self.fitness_observer.telemetry();
             live.status = "Stopping receiver".into();
             services.publisher.submit(&live, true);
         }
@@ -1593,14 +1717,42 @@ fn scan_devices() -> Vec<HidDevice> {
     devices
 }
 
+fn unsupported_receiver_status(pid: u16) -> String {
+    if pid == 0x3f58 {
+        "Unsupported receiver (PID 0x3F58). KAT Walk Core 3 isn't supported yet.".into()
+    } else {
+        format!("Unsupported receiver PID {pid:04X} · refusing access")
+    }
+}
+
 fn resolve_unpinned(devices: &[HidDevice], role: &str) -> Option<HidDevice> {
+    if role == "receiver" {
+        let supported = |d: &&HidDevice| {
+            u16::from_str_radix(&d.pid, 16)
+                .ok()
+                .is_some_and(Decoder::supports_receiver)
+        };
+        return devices
+            .iter()
+            .filter(supported)
+            .find(|d| d.role == Some(role))
+            .cloned()
+            .or_else(|| devices.iter().find(supported).cloned())
+            // Identify unsupported Core 3 by PID even with a generic HID name.
+            .or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.pid.eq_ignore_ascii_case("3F58"))
+                    .cloned()
+            })
+            .or_else(|| devices.iter().find(|d| d.role == Some(role)).cloned());
+    }
     devices
         .iter()
         .find(|d| d.role == Some(role))
         .cloned()
         .or_else(|| {
             let pid = match role {
-                "receiver" => "3F12",
                 "seat" => "BF12",
                 "armband" => "BF13",
                 _ => return None,
@@ -1697,6 +1849,15 @@ fn hid_read_ioctl(nr: u8, size: usize) -> libc::c_ulong {
 }
 
 fn open_verified_hid(device: &HidDevice) -> std::io::Result<File> {
+    if !u16::from_str_radix(&device.pid, 16)
+        .ok()
+        .is_some_and(|pid| Decoder::supports_receiver(pid) || pid == 0xbf12)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Unsupported HID product; refusing access",
+        ));
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1733,7 +1894,11 @@ fn open_verified_hid(device: &HidDevice) -> std::io::Result<File> {
     {
         return Err(std::io::Error::last_os_error());
     }
-    if info.vendor != 0xc4f4 || u16::from_str_radix(&device.pid, 16).ok() != Some(info.product) {
+    // Linux BUS_USB. A matching vendor/product on another bus is not this device.
+    if info.bustype != 0x03
+        || info.vendor != 0xc4f4
+        || u16::from_str_radix(&device.pid, 16).ok() != Some(info.product)
+    {
         return Err(invalid());
     }
 

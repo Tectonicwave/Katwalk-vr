@@ -96,6 +96,43 @@ fn shoe_reading_expires_without_forgetting_last_report() {
 }
 
 #[test]
+fn shoe_reacquisition_does_not_inherit_expired_contact_confidence() {
+    let start = Instant::now();
+    let mut shoe = ShoeReading::default();
+    let rates = SensorRates::default();
+    let channel = Role::Left.index();
+    for i in 0..10 {
+        shoe.observe(
+            Some((0, 500)),
+            false,
+            start + Duration::from_millis(11 * i),
+            &rates,
+            channel,
+        );
+    }
+    assert!(shoe.grounded);
+    assert!(shoe.confidence > 0.8);
+
+    // No intervening sample_at/expire call: the arriving report itself must
+    // discard stale confidence before accepting new contact.
+    let reacquired = start + Duration::from_millis(200);
+    shoe.observe(Some((0, 500)), false, reacquired, &rates, channel);
+    assert!(!shoe.grounded);
+    assert!((shoe.confidence - 0.2).abs() < 1e-12);
+    assert_eq!(shoe.contact_reports, 1);
+    assert_eq!(shoe.last_report, Some(reacquired));
+
+    shoe.observe(
+        Some((0, 500)),
+        false,
+        reacquired + Duration::from_millis(11),
+        &rates,
+        channel,
+    );
+    assert_eq!(shoe.contact_reports, CONTACT_CONFIRM_REPORTS);
+}
+
+#[test]
 fn shoe_reading_invalid_report_clears_timestamp_and_contact() {
     let start = Instant::now();
     let mut shoe = ShoeReading::default();
@@ -141,6 +178,109 @@ fn shoe_reading_invalid_report_clears_timestamp_and_contact() {
 }
 
 #[test]
+fn c2_optical_quality_admission_retains_transport_but_rejects_motion() {
+    let start = Instant::now();
+    let mut shoe = ShoeReading::default();
+    let rates = SensorRates::default();
+    let channel = Role::Left.index();
+    let displacement = (600, -1200);
+    let position = Some(displacement);
+    let reading = |quality, metadata| {
+        Some(crate::sensors::OpticalReading {
+            displacement,
+            metadata,
+            quality,
+        })
+    };
+
+    for i in 0..6 {
+        shoe.observe(
+            position,
+            optical_contact_idle(false, reading(60, 0), true),
+            start + Duration::from_millis(11 * i),
+            &rates,
+            channel,
+        );
+    }
+    assert!(shoe.grounded);
+    assert_eq!(shoe.contact_reports, 6);
+
+    // One bad report must not renew either movement contact path.
+    let bad_at = start + Duration::from_millis(66);
+    shoe.observe(
+        position,
+        optical_contact_idle(false, reading(24, 0), true),
+        bad_at,
+        &rates,
+        channel,
+    );
+    assert_eq!(shoe.position, position);
+    assert_eq!(shoe.last_report, Some(bad_at));
+    assert_eq!(shoe.contact_reports, 0);
+    assert!(!shoe.grounded);
+
+    // Restore normal two-report admission at the native threshold.
+    for i in 7..=8 {
+        shoe.observe(
+            position,
+            optical_contact_idle(false, reading(25, 0), true),
+            start + Duration::from_millis(11 * i),
+            &rates,
+            channel,
+        );
+        assert_eq!(shoe.contact_reports, (i - 6) as u8);
+    }
+    shoe.observe(
+        position,
+        optical_contact_idle(false, None, true),
+        start + Duration::from_millis(99),
+        &rates,
+        channel,
+    );
+    assert_eq!(shoe.contact_reports, 0);
+    assert!(!shoe.grounded);
+
+    // Distinguish native little-endian metadata exclusion from legacy idle bytes.
+    assert!(optical_contact_idle(
+        false,
+        reading(100, i16::from_le_bytes([0x20, 0x4e])),
+        true
+    ));
+    assert!(!optical_contact_idle(
+        false,
+        reading(100, i16::from_le_bytes([0x4e, 0x20])),
+        true
+    ));
+    assert!(optical_contact_idle(
+        true,
+        reading(100, i16::from_le_bytes([0x4e, 0x20])),
+        true
+    ));
+    shoe.observe(
+        None,
+        optical_contact_idle(false, reading(100, 0), true),
+        start + Duration::from_millis(121),
+        &rates,
+        channel,
+    );
+    assert!(shoe.position.is_none());
+    assert!(shoe.last_report.is_none());
+
+    // Preserve other receiver formats' pre-existing contact admission.
+    assert!(!optical_contact_idle(false, None, false));
+    assert!(!optical_contact_idle(false, reading(0, 0x4e20), false));
+    assert!(optical_contact_idle(true, None, false));
+    shoe.observe(
+        position,
+        optical_contact_idle(false, None, false),
+        start + Duration::from_millis(132),
+        &rates,
+        channel,
+    );
+    assert_eq!(shoe.contact_reports, 1);
+}
+
+#[test]
 fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize() {
     let dir = std::env::temp_dir().join(format!("katwalk-session-test-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -176,6 +316,7 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
         calibration: &calibration,
         output: &output,
         publisher: &publisher,
+        fitness: None,
     };
 
     let mut session = SensorSession::new();
@@ -217,6 +358,7 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
             role: Role::Direction,
             battery: Some(80),
             firmware: 4,
+            charging: false,
             changed: true,
         },
         last_body + Duration::from_millis(2),

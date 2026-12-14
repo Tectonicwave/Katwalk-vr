@@ -296,3 +296,44 @@ fn resolver_rejects_ambiguous_pinned_serial() {
 
     assert!(resolve_from_config(&devices, "receiver", &config).is_err());
 }
+
+#[test]
+fn unsupported_receiver_pid_is_rejected_before_open() {
+    for pid in [0x2f37, 0x3f37, 0x3f12] {
+        assert!(Decoder::for_receiver(pid).is_some());
+    }
+    for pid in [0, 0x3f58, 0x3f59, 0xbf12, 0xbf13, 0xffff] {
+        assert!(Decoder::for_receiver(pid).is_none());
+    }
+
+    let mut devices = receiver_devices();
+    devices[0].pid = "FFFF".into();
+    devices[1].pid = "3F58".into();
+    devices[1].name = "Generic HID".into();
+    devices[1].role = None;
+    // An empty path would fail with NotFound if open were attempted.
+    for device in &mut devices {
+        device.path = PathBuf::new();
+    }
+    let selected = resolve_unpinned(&devices, "receiver").unwrap();
+    assert_eq!(selected.pid, "3F58");
+    assert_eq!(
+        unsupported_receiver_status(0x3f58),
+        "Unsupported receiver (PID 0x3F58). KAT Walk Core 3 isn't supported yet."
+    );
+    assert_eq!(
+        open_verified_hid(&selected).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+
+    let pinned = serde_json::json!({"receiver": {"serial": "receiver-a"}});
+    let selected = resolve_from_config(&devices, "receiver", &pinned)
+        .unwrap()
+        .unwrap();
+    let pid = u16::from_str_radix(&selected.pid, 16).unwrap();
+    assert!(Decoder::for_receiver(pid).is_none());
+    assert_eq!(
+        open_verified_hid(&selected).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+}

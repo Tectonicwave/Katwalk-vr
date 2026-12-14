@@ -1,4 +1,4 @@
-//! Receiver channels are assigned dynamically. A 0x32 report identifies the
+//! C2 receiver channels are assigned dynamically. A 0x32 report identifies the
 //! sensor on a channel (byte 7: 1 direction, 2 left shoe, 3 right shoe).
 //! Verified on the C2 receiver 2F37 with both ordinary and rotated assignments.
 pub(crate) const HID_PAYLOAD_BYTES: usize = 32;
@@ -13,6 +13,7 @@ const MOTION_REPORT: u8 = 0x30;
 const STATUS_REPORT_BYTES: usize = 12;
 const STATUS_ROLE_OFFSET: usize = 7;
 const STATUS_BATTERY_OFFSET: usize = 10;
+const STATUS_CHARGE_OFFSET: usize = 8;
 const STATUS_FIRMWARE_OFFSET: usize = 11;
 const DIRECTION_REPORT_BYTES: usize = 15;
 const QUATERNION_OFFSET: usize = 7;
@@ -26,6 +27,9 @@ const SHOE_IDLE_OFFSET: usize = 9;
 const SHOE_IDLE_MARKER: [u8; 2] = [0x4e, 0x20];
 const SHOE_X_OFFSET: usize = 21;
 const SHOE_Y_OFFSET: usize = 23;
+// Optical packet fields independently verified in the C2-family driver.
+const SHOE_QUALITY_OFFSET: usize = 26;
+const LEGACY_RECEIVER_PID: u16 = 0x3f12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -53,6 +57,13 @@ impl Role {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpticalReading {
+    pub displacement: (i16, i16),
+    pub metadata: i16,
+    pub quality: u8,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Frame {
     Body {
@@ -63,23 +74,45 @@ pub enum Frame {
         role: Role,
         pos: Option<(i16, i16)>,
         idle: bool,
+        optical: Option<OpticalReading>,
     },
     Status {
         role: Role,
         battery: Option<u8>,
         firmware: u8,
+        charging: bool,
         changed: bool,
     },
     Other,
 }
 
-#[derive(Default)]
 pub struct Decoder {
     slots: [Option<Role>; 3],
     direction_button: Option<bool>,
 }
 
+#[cfg(test)]
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::for_receiver(LEGACY_RECEIVER_PID).unwrap()
+    }
+}
+
 impl Decoder {
+    pub(crate) fn supports_receiver(pid: u16) -> bool {
+        matches!(pid, 0x2f37 | 0x3f37 | LEGACY_RECEIVER_PID)
+    }
+
+    pub fn for_receiver(pid: u16) -> Option<Self> {
+        if !Self::supports_receiver(pid) {
+            return None;
+        }
+        Some(Self {
+            slots: [None; 3],
+            direction_button: None,
+        })
+    }
+
     pub fn parse(&mut self, bytes: &[u8]) -> Option<Frame> {
         let header_offset = bytes
             .windows(REPORT_MAGIC.len())
@@ -128,6 +161,7 @@ impl Decoder {
             battery: (report[STATUS_BATTERY_OFFSET] <= 100)
                 .then_some(report[STATUS_BATTERY_OFFSET]),
             firmware: report[STATUS_FIRMWARE_OFFSET],
+            charging: report[STATUS_CHARGE_OFFSET] & 1 != 0,
             changed,
         })
     }
@@ -169,6 +203,25 @@ impl Decoder {
                     pos,
                     idle: report[SHOE_IDLE_OFFSET..SHOE_IDLE_OFFSET + SHOE_IDLE_MARKER.len()]
                         == SHOE_IDLE_MARKER,
+                    optical: report
+                        .get(SHOE_QUALITY_OFFSET)
+                        .map(|quality| OpticalReading {
+                            displacement: (
+                                i16::from_le_bytes([
+                                    report[SHOE_X_OFFSET],
+                                    report[SHOE_X_OFFSET + 1],
+                                ]),
+                                i16::from_le_bytes([
+                                    report[SHOE_Y_OFFSET],
+                                    report[SHOE_Y_OFFSET + 1],
+                                ]),
+                            ),
+                            metadata: i16::from_le_bytes([
+                                report[SHOE_IDLE_OFFSET],
+                                report[SHOE_IDLE_OFFSET + 1],
+                            ]),
+                            quality: *quality,
+                        }),
                 })
             }
             _ => Some(Frame::Other),
@@ -255,6 +308,7 @@ mod tests {
                     role,
                     battery: Some(battery),
                     firmware,
+                    charging: false,
                     changed: true
                 })
             );
@@ -264,6 +318,7 @@ mod tests {
                     role,
                     battery: Some(battery),
                     firmware,
+                    charging: false,
                     changed: false
                 })
             );
@@ -274,7 +329,12 @@ mod tests {
             Some(Frame::Foot {
                 role: Role::Left,
                 pos: Some((0, 0)),
-                idle: true
+                idle: true,
+                optical: Some(OpticalReading {
+                    displacement: (0, 0),
+                    metadata: 0x204e,
+                    quality: 7
+                }),
             })
         );
         assert_eq!(
@@ -282,7 +342,12 @@ mod tests {
             Some(Frame::Foot {
                 role: Role::Right,
                 pos: Some((0, 0)),
-                idle: false
+                idle: false,
+                optical: Some(OpticalReading {
+                    displacement: (0, 0),
+                    metadata: 0x4507,
+                    quality: 36
+                }),
             })
         );
 

@@ -2,6 +2,29 @@ use super::*;
 use crate::runtime::LiveState;
 
 #[test]
+fn quaternion_heading_is_invariant_to_valid_norm_and_sign() {
+    // Compose yaw around Y with pitch around X; yaw is well defined below
+    // the singularity and the expected angle is known independently.
+    for pitch in [-80.0_f64, -45.0, 0.0, 45.0, 80.0] {
+        let (sp, cp) = (pitch.to_radians() / 2.0).sin_cos();
+        for yaw in [
+            -180.0_f64, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0,
+        ] {
+            let (sy, cy) = (yaw.to_radians() / 2.0).sin_cos();
+            let q = [cy * cp, cy * sp, sy * cp, -sy * sp];
+            for scale in [-1.099, -0.901, 0.901, 1.0, 1.099] {
+                let scaled = q.map(|v| v * scale);
+                assert!(crate::sensors::valid_quaternion(scaled));
+                assert!(
+                    angle_delta(quaternion_heading(scaled), yaw).abs() < 1e-9,
+                    "pitch={pitch} yaw={yaw} scale={scale}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn recenter_sets_forward_and_preserves_directional_offsets() {
     let mut model = Model {
         heading: -78.0,
@@ -322,6 +345,51 @@ fn gait_sustained_slowdown_releases_old_running_energy() {
     }
 
     assert!(model.out_speed >= 0.99 && model.out_speed < 1.2);
+}
+
+#[test]
+fn gait_restart_after_stop_preserves_immediate_small_lateral_step() {
+    let params = Params {
+        pace_model: 1.0,
+        ..Params::default()
+    };
+
+    for period in [4, 7, 11, 17] {
+        let start = Instant::now();
+        let mut model = Model::default();
+        for ms in (0..1750_u64).step_by(period) {
+            let v = if (500..1500).contains(&ms) { 700 } else { 0 };
+            model.update_at(
+                &Sample {
+                    time: start + Duration::from_millis(ms),
+                    q: [1.0, 0.0, 0.0, 0.0],
+                    left: Some((0, v)),
+                    right: Some((0, v)),
+                    gl: true,
+                    gr: true,
+                    fresh_left: true,
+                    fresh_right: true,
+                },
+                &params,
+            );
+        }
+        assert_eq!(model.out_speed, 0.0, "period={period}");
+        model.update_at(
+            &Sample {
+                time: start + Duration::from_millis(1750),
+                q: [1.0, 0.0, 0.0, 0.0],
+                left: Some((100, 0)),
+                right: Some((0, 0)),
+                gl: true,
+                gr: true,
+                fresh_left: true,
+                fresh_right: true,
+            },
+            &params,
+        );
+        let (x, y) = model.stick_for_game(None, &params);
+        assert!(x < -0.025 && y.abs() < 1e-8, "period={period}: {x},{y}");
+    }
 }
 
 #[test]

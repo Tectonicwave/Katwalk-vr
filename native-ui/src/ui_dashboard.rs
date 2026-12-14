@@ -1,275 +1,248 @@
-//! Page rendering and page-specific controls.
-
+//! Live tracking and local activity. All metrics use the journal or fresh device reports.
 use super::*;
+use egui::{Align2, FontId, Rect, pos2, vec2};
 
 impl KatwalkApp {
     pub(super) fn dashboard_page(
         &mut self,
         ui: &mut egui::Ui,
         live: &LiveState,
-        _ctx: &egui::Context,
+        ctx: &egui::Context,
     ) {
-        let roomy = ui_height(ui) >= 720.0;
         let today = activity::today();
         let totals =
             activity::Totals::from(self.activity.sessions.iter().filter(|s| s.day == today));
-        let history_unknown = self.activity.error.is_some() && self.activity.sessions.is_empty();
-        let gap = if roomy { SP_L } else { SP_S };
+        let unknown = self.activity.error.is_some() && self.activity.sessions.is_empty();
+        let h = ui.available_height().min(1070.);
 
-        if !roomy {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.spacing_mut().interact_size.y = 24.0;
-        }
-
-        ui.horizontal(|ui| {
-            ui.label(emphasis("Today", 17.0));
-            ui.label(weak(&today));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.link("Walk history").clicked() {
-                    self.selected_day = None;
-                    self.profile_mode = 0;
-                    self.page = Page::Profile;
-                }
-            });
-        });
-
-        settings_card(ui, |ui| {
-            if history_unknown {
-                ui.label(weak("Activity history unavailable"));
-                ui.columns(4, |cols| {
-                    for (col, label) in cols.iter_mut().zip([
-                        "Est. steps",
-                        "Active time",
-                        "Est. distance",
-                        "Est. calories",
-                    ]) {
-                        col.label(weak(label));
-                        col.label(emphasis("—", 23.0));
+        ui.spacing_mut().item_spacing.y = 0.;
+        let error_height = if let Some(error) = &self.activity.error {
+            let response = ui
+                .add(egui::Label::new(RichText::new(error).color(warn())).truncate())
+                .on_hover_text(error);
+            ui.add_space(6.);
+            response.rect.height() + 6.
+        } else {
+            0.
+        };
+        let height = (h - error_height).max(400.);
+        let compact = height < 570.;
+        let gap = if compact { 10. } else { 18. };
+        let hero = (height * 0.395)
+            .clamp(148., 360.)
+            .min(ui.available_width() / 3.)
+            .min(height - 282.);
+        self.tracking_banner(ui, live, ctx, hero);
+        let row = if compact { 56. } else { 72. };
+        self.session_row(ui, live, row);
+        ui.add_space(gap);
+        let heading = if compact { 30. } else { 36. };
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), heading),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(emphasis("Today", if compact { 18. } else { 21. }));
+                let count = match totals.count {
+                    1 => "1 walk".into(),
+                    n => format!("{n} walks"),
+                };
+                ui.label(weak(if unknown {
+                    "History unavailable".into()
+                } else {
+                    format!("{}   ·   {count}   ·   Local activity", today)
+                }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.link("Walk history").clicked() {
+                        self.selected_day = None;
+                        self.profile_mode = 0;
+                        self.page = Page::Profile;
                     }
                 });
-            } else {
-                activity_measurements(ui, &totals);
-            }
-
-            ui.label(weak(
-                (if history_unknown {
-                    "Walk count unavailable".into()
-                } else {
-                    format!(
-                        "{} {}",
-                        totals.count,
-                        if totals.count == 1 {
-                            "walk today"
-                        } else {
-                            "walks today"
-                        }
-                    )
-                })
-                .to_string(),
-            ));
-        });
+            },
+        );
+        let metrics = if compact { 65. } else { 86. };
+        measurements(ui, &totals, unknown, metrics);
         ui.add_space(gap);
-        settings_card(ui, |ui| {
-            let width = ui.available_width();
-
-            if width >= 520.0 {
-                let separation = 20.0;
-                let left = (width - separation) * 0.62;
-                let right = width - separation - left;
-
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = separation;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(left);
-                            self.fitness_week(ui, &today, roomy, history_unknown);
-                        },
-                    );
-
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(right, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(right);
-                            self.dashboard_goal(ui, &totals);
-                        },
-                    );
-                });
-            } else {
-                self.fitness_week(ui, &today, false, history_unknown);
-                ui.separator();
-                self.dashboard_goal(ui, &totals);
-            }
-        });
-        ui.add_space(gap);
-        self.dashboard_tracking(ui, live);
-        self.dashboard_session(ui, live);
-
-        if let Some(error) = &self.activity.error {
-            ui.label(RichText::new(error).color(warn()));
-        }
+        let bottom = (height - hero - row - heading - metrics - 2. * gap - 3.).max(108.);
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), bottom), egui::Sense::hover());
+        let split = rect.left() + rect.width() * 0.64;
+        let week = Rect::from_min_max(rect.min, pos2(split - gap, rect.bottom()));
+        let goal = Rect::from_min_max(pos2(split, rect.top()), rect.max);
+        self.week(ui, week, &today, unknown);
+        self.goal(ui, goal, &totals, unknown);
     }
 
-    pub(super) fn dashboard_chart(&mut self, ui: &mut egui::Ui, today: &str) {
-        settings_card(ui, |ui| {
-            ui.label(emphasis("Activity by hour", 17.0));
-            let mut metric = self.activity_metric;
-
-            if segmented(
-                ui,
-                "daily_metric",
-                &["Steps", "Distance", "Calories"],
-                &mut metric,
-            ) {
-                self.activity_metric = metric;
+    fn tracking_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        live: &LiveState,
+        ctx: &egui::Context,
+        height: f32,
+    ) {
+        let texture = self.panorama.get_or_insert_with(|| {
+            let img = image::load_from_memory(include_bytes!("../assets/ridgeline.png"))
+                .expect("bundled panorama");
+            let max = ctx.input(|i| i.max_texture_side) as u32;
+            let mut img = if img.width() > max {
+                img.thumbnail(max, max)
+            } else {
+                img
             }
-
-            ui.label(weak("Estimated totals by session start hour"));
-            let mut values = [0.0_f64; 24];
-            let mut missing = false;
-
-            for session in self.activity.sessions.iter().filter(|s| s.day == today) {
-                let value = match metric {
-                    0 => Some(session.steps),
-                    1 => session.distance_km,
-                    _ => session.calories_kcal,
-                };
-
-                match (activity::hour(session.start), value) {
-                    (Some(hour), Some(value)) => values[hour] += value,
-                    _ => missing = true,
+            .into_rgba8();
+            // Keep the action and readiness message legible over the mountain.
+            let w = img.width() as f32;
+            for (x, _, pixel) in img.enumerate_pixels_mut() {
+                let weight = ((x as f32 / w - 0.28) * 3.7).clamp(0., 1.);
+                for v in &mut pixel.0[..3] {
+                    *v = (*v as f32 * (0.56 + weight * 0.44)) as u8;
                 }
             }
-            if missing {
-                ui.label(weak(
-                    "Some sessions lack this metric; chart shows recorded estimates only.",
-                ));
-            }
-
-            hourly_chart(
-                ui,
-                &values,
-                match metric {
-                    0 => "steps",
-                    1 => "km",
-                    _ => "kcal",
-                },
-            );
-
-            if let Some((hour, value)) = values
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .filter(|(_, v)| **v > 0.0)
-            {
-                ui.label(
-                    RichText::new(format!(
-                        "Most active start hour  ·  {hour:02}:00  ({value:.1})"
-                    ))
-                    .color(accent())
-                    .size(12.0),
-                );
-            } else {
-                ui.label(weak("No recorded activity for this metric yet."));
-            }
+            ctx.load_texture(
+                "ridgeline",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width() as usize, img.height() as usize],
+                    &img,
+                ),
+                egui::TextureOptions::LINEAR,
+            )
         });
-    }
-
-    fn dashboard_session(&mut self, ui: &mut egui::Ui, live: &LiveState) {
-        let name = self.running_name(live);
-        let id = self.running_id(live);
-        let preset = self.with_store(|store| store.active.clone());
-        ui.separator();
-        ui.horizontal(|ui| {
-            let (r, p) = ui.allocate_painter(Vec2::splat(26.0), egui::Sense::hover());
-            paint_nav_icon(&p, Page::Games, r.rect.center(), muted());
-            let width = (ui.available_width() - 186.0).max(80.0);
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    let name = name.as_deref().unwrap_or("No game running");
-                    ui.add(egui::Label::new(emphasis(name, 15.0)).truncate())
-                        .on_hover_text(name);
-                    ui.add(
-                        egui::Label::new(weak(format!("Movement profile: {preset}"))).truncate(),
-                    );
-                },
-            );
-            if pill_button(ui, "Configure movement", false, true).clicked() {
-                self.settings_game = id.clone();
-                self.settings_mode = 1;
-                self.page = Page::Settings;
-            }
-        });
-    }
-
-    fn dashboard_goal(&mut self, ui: &mut egui::Ui, totals: &activity::Totals) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(emphasis("Daily goal", 17.0));
-
-            if self.activity.profile.goal().is_some() && ui.link("Edit goal").clicked() {
-                self.profile_mode = 1;
-                self.page = Page::Profile;
-            }
-        });
-        if let Some(goal) = self.activity.profile.goal() {
-            if self.activity.error.is_some() && self.activity.sessions.is_empty() {
-                ui.label(emphasis("—", 30.0));
-                ui.label(weak(format!("Target: {goal:.0} min")));
-                ui.label(weak("Progress unavailable"));
-
-                return;
-            }
-
-            let minutes = totals.seconds / 60.0;
-            let progress = (minutes / goal).clamp(0.0, 1.0) as f32;
-            ui.add_space(SP_S);
-            ui.horizontal(|ui| {
-                ui.label(emphasis(format!("{minutes:.1}"), 30.0));
-                ui.label(weak(format!("/ {goal:.0} min")));
-            });
-
-            ui.label(weak("Active time today"));
-            ui.add_space(SP_S);
-            progress_track(ui, progress);
-            ui.label(
-                RichText::new(if minutes < goal {
-                    format!("{:.0} min remaining", (goal - minutes).ceil())
-                } else {
-                    "Goal reached".into()
-                })
-                .size(13.0)
-                .color(if minutes >= goal { good() } else { muted() }),
-            );
+        let (r, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+        let crop = (3. * height / r.width()).min(1.);
+        let y = (1. - crop) * 0.54;
+        egui::Image::from_texture(&*texture)
+            .uv(Rect::from_min_max(pos2(0., y), pos2(1., y + crop)))
+            .corner_radius(12.)
+            .paint_at(ui, r);
+        let ready = ui_device::ready_count(live);
+        let compact = height < 205. || r.width() < 1000.;
+        let left = r.left() + if compact { 24. } else { 34. };
+        let top = r.center().y - if compact { 55. } else { 73. };
+        let p = ui.painter();
+        let title = if ready < 3 {
+            "Waiting for sensors"
+        } else if live.sprinting {
+            "Running"
+        } else if live.moving {
+            "Walking"
         } else {
-            ui.add_space(SP_S);
-            ui.label(weak(
-                "Choose an active-time target to track your daily progress.",
-            ));
-
-            if ui.link("Set goal").clicked() {
-                self.profile_mode = 1;
-                self.page = Page::Profile;
-            }
+            "Ready to walk"
+        };
+        let sub = if ready == 3 {
+            format!(
+                "3/3 ready    ·    {} spm    ·    {:.0}% game input",
+                live.cadence_spm,
+                live.stick[0].hypot(live.stick[1]) * 100.
+            )
+        } else if !live.connected {
+            format!("{ready}/3 ready    ·    Wake the sensors and check USB.")
+        } else {
+            format!("{ready}/3 ready    ·    Move your shoes on the platform.")
+        };
+        p.text(
+            pos2(left, top),
+            Align2::LEFT_TOP,
+            title,
+            display_font(if compact { 27. } else { 34. }),
+            Color32::WHITE,
+        );
+        let line = top + if compact { 48. } else { 62. };
+        p.circle_filled(
+            pos2(left + 4., line),
+            3.5,
+            if ready == 3 { good() } else { warn() },
+        );
+        p.text(
+            pos2(left + 16., line),
+            Align2::LEFT_CENTER,
+            sub,
+            FontId::proportional(if compact { 13. } else { 14. }),
+            Color32::from_rgb(225, 233, 242),
+        );
+        let rect = Rect::from_min_size(
+            pos2(left, top + if compact { 74. } else { 101. }),
+            vec2(138., if compact { 34. } else { 39. }),
+        );
+        if ui
+            .place(
+                rect,
+                egui::Button::new(emphasis("View devices", 14.).color(bg_top()))
+                    .fill(accent())
+                    .stroke(Stroke::NONE)
+                    .corner_radius(7.),
+            )
+            .clicked()
+        {
+            self.page = Page::Device;
         }
     }
 
-    /// Actual recorded active time for the last seven local calendar days.
-    fn fitness_week(&self, ui: &mut egui::Ui, today: &str, roomy: bool, unknown: bool) {
-        ui.label(emphasis("Last 7 days", 17.0));
+    fn session_row(&mut self, ui: &mut egui::Ui, live: &LiveState, h: f32) {
+        let name = self.running_name(live);
+        let preset = self.with_store(|s| s.active.clone());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
+        let p = ui.painter();
+        p.hline(rect.x_range(), rect.bottom(), Stroke::new(1., border()));
+        let mid = rect.center().y;
+        paint_nav_icon(p, Page::Games, pos2(rect.left() + 12., mid), muted());
+        let width = rect.width() - 404.;
+        let name = name.as_deref().unwrap_or("No game running");
+        let g = elide_text(p, name, semibold_font(15.), text_main(), width);
+        let label = Rect::from_min_size(pos2(rect.left() + 34., mid - g.size().y / 2.), g.size());
+        p.galley(label.min, g, text_main());
+        if ui
+            .interact(label, ui.scope_id().with("session"), egui::Sense::click())
+            .on_hover_text(format!("{name} · Open library"))
+            .clicked()
+        {
+            self.page = Page::Games;
+        }
+        let profile = format!("Profile: {preset}");
+        let g = elide_text(p, &profile, FontId::proportional(13.), muted(), 166.);
+        let label = Rect::from_min_size(
+            pos2(rect.right() - 202. - g.size().x, mid - g.size().y / 2.),
+            g.size(),
+        );
+        p.galley(label.min, g, muted());
+        ui.interact(label, ui.scope_id().with("preset"), egui::Sense::hover())
+            .on_hover_text(profile);
+        if ui
+            .place(
+                Rect::from_center_size(rect.right_center() - vec2(91., 0.), vec2(182., 34.)),
+                egui::Button::new("Configure movement"),
+            )
+            .clicked()
+        {
+            self.settings_game = self.running_id(live);
+            self.settings_mode = 1;
+            self.page = Page::Settings;
+        }
+    }
 
+    fn week(&mut self, ui: &mut egui::Ui, r: Rect, today: &str, unknown: bool) {
+        let p = ui.painter();
+        p.rect_filled(r, 10., surface());
+        let pad = if r.height() < 145. { 14. } else { 20. };
+        let r = r.shrink2(vec2(pad, pad * 0.72));
+        p.text(
+            r.left_top(),
+            Align2::LEFT_TOP,
+            "Last 7 days",
+            semibold_font(16.),
+            text_main(),
+        );
         if unknown {
-            ui.label(weak("Activity history unavailable"));
-
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Activity unavailable",
+                FontId::proportional(13.),
+                muted(),
+            );
             return;
         }
-
-        let entries: Vec<_> = activity::recent_days(today, 7)
+        let days: Vec<_> = activity::recent_days(today, 7)
             .into_iter()
             .rev()
             .map(|day| {
@@ -280,564 +253,268 @@ impl KatwalkApp {
                     .filter(|s| s.day == day)
                     .map(|s| s.seconds)
                     .sum::<f64>();
-
                 (day, seconds)
             })
             .collect();
-        let seconds = entries.iter().map(|(_, seconds)| *seconds).sum::<f64>();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(emphasis(activity::duration_label(seconds), 23.0));
-            ui.label(weak("active time"));
-        });
-        let (response, painter) = ui.allocate_painter(
-            Vec2::new(ui.available_width(), if roomy { 132.0 } else { 96.0 }),
-            egui::Sense::hover(),
+        let seconds = days.iter().map(|(_, s)| *s).sum();
+        p.text(
+            r.right_top() + vec2(0., 2.),
+            Align2::RIGHT_TOP,
+            format!("{} active", activity::duration_label(seconds)),
+            FontId::proportional(13.),
+            muted(),
         );
-        let chart_rect = response.rect;
-        let plot = egui::Rect::from_min_max(
-            chart_rect.min + Vec2::new(2.0, 18.0),
-            chart_rect.max - Vec2::new(2.0, 21.0),
-        );
-        let peak = entries
-            .iter()
-            .map(|(_, seconds)| *seconds)
-            .fold(60.0_f64, f64::max);
-        let slot = plot.width() / entries.len().max(1) as f32;
-        painter.line_segment(
-            [plot.left_bottom(), plot.right_bottom()],
-            Stroke::new(1.0, border()),
-        );
-
-        for (i, (day, seconds)) in entries.iter().enumerate() {
+        let plot = Rect::from_min_max(r.min + vec2(0., 39.), r.max - vec2(0., 23.));
+        let peak = days.iter().map(|(_, s)| *s).fold(60.0_f64, f64::max);
+        let slot = plot.width() / days.len().max(1) as f32;
+        for f in [0., 0.5, 1.] {
+            if seconds == 0. && f > 0. {
+                continue;
+            }
+            p.hline(
+                plot.x_range(),
+                plot.bottom() - f * plot.height(),
+                Stroke::new(1., if f == 0. { border() } else { fa(border(), 120) }),
+            );
+        }
+        for (i, (day, s)) in days.iter().enumerate() {
             let x = plot.left() + (i as f32 + 0.5) * slot;
-            let bar_height = ((*seconds / peak) as f32).clamp(0.0, 1.0) * plot.height();
-            let color = if day == today {
+            let cell = Rect::from_min_size(
+                pos2(x - slot / 2., plot.top() - 16.),
+                vec2(slot, plot.height() + 39.),
+            );
+            let resp = ui
+                .interact(cell, ui.scope_id().with(("day", day)), egui::Sense::click())
+                .on_hover_text(format!(
+                    "{day}  ·  {} active\nOpen walk history",
+                    activity::duration_label(*s)
+                ));
+            if resp.clicked() {
+                self.selected_day = if day == today {
+                    None
+                } else {
+                    Some(day.clone())
+                };
+                self.profile_mode = 0;
+                self.page = Page::Profile;
+            }
+            let selected = resp.hovered() || resp.has_focus();
+            if selected {
+                p.rect_filled(cell.shrink(1.), 5., fa(accent(), 26));
+            }
+            let color = if day == today || selected {
                 accent()
             } else {
-                fa(accent(), 135)
+                muted()
             };
-
-            if bar_height > 0.0 {
-                let half = (slot * 0.24).min(18.0);
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x - half, plot.bottom() - bar_height),
-                        egui::pos2(x + half, plot.bottom()),
-                    ),
-                    3.0_f32.min(bar_height / 2.0),
-                    color,
+            if *s > 0. {
+                let h = (*s / peak) as f32 * plot.height();
+                let w = (slot * 0.44).min(38.);
+                p.rect_filled(
+                    Rect::from_center_size(pos2(x, plot.bottom() - h / 2.), vec2(w, h)),
+                    4f32.min(h / 2.),
+                    if day == today || selected {
+                        accent()
+                    } else {
+                        mix(surface(), accent(), 0.65)
+                    },
+                );
+                p.text(
+                    pos2(x, plot.bottom() - h - 2.),
+                    Align2::CENTER_BOTTOM,
+                    if *s < 60. {
+                        "<1m".into()
+                    } else {
+                        format!("{:.0}m", s / 60.)
+                    },
+                    FontId::proportional(11.),
+                    text_main(),
                 );
             }
-
-            let minutes = if *seconds == 0.0 {
-                "0".to_owned()
-            } else if *seconds < 60.0 {
-                "<1".to_owned()
-            } else {
-                format!("{:.0}", seconds / 60.0)
-            };
-            painter.text(
-                egui::pos2(x, plot.bottom() - bar_height - 3.0),
-                egui::Align2::CENTER_BOTTOM,
-                minutes,
-                egui::FontId::proportional(11.0),
-                text_main(),
-            );
-            painter.text(
-                egui::pos2(x, plot.bottom() + 7.0),
-                egui::Align2::CENTER_TOP,
+            p.text(
+                pos2(x, r.bottom()),
+                Align2::CENTER_BOTTOM,
                 if day == today {
                     "Today"
                 } else {
-                    day.get(5..).unwrap_or(day)
+                    weekday(day).unwrap_or(day)
                 },
-                egui::FontId::proportional(11.0),
-                if day == today { accent() } else { muted() },
+                FontId::proportional(12.),
+                color,
             );
         }
-        if let Some(pos) = response.hover_pos().filter(|pos| plot.contains(*pos)) {
-            let index = ((pos.x - plot.left()) / slot).floor() as usize;
-
-            if let Some((day, seconds)) = entries.get(index) {
-                response.on_hover_text(format!("{day} · {}", activity::duration_label(*seconds)));
-            }
-        }
-
-        ui.label(weak("Recorded active minutes per day"));
-    }
-
-    fn dashboard_tracking(&mut self, ui: &mut egui::Ui, live: &LiveState) {
-        let ready = usize::from(live.connected)
-            + usize::from(live.left_ready)
-            + usize::from(live.right_ready);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(emphasis("Tracking", 15.0));
-            state_badge(
-                ui,
-                &format!("{ready}/3 sensors ready"),
-                if ready == 3 { good() } else { muted() },
-            );
-
-            if ready == 3 {
-                ui.label(weak(if live.sprinting {
-                    "Running"
-                } else if live.moving {
-                    "Moving"
-                } else {
-                    "Idle"
-                }));
-                ui.label(weak(format!("{} spm", live.cadence_spm)));
-                ui.label(weak(format!(
-                    "{:.0}% game input",
-                    live.stick[0].hypot(live.stick[1]) * 100.0
-                )));
-            } else {
-                ui.label(weak("Waiting for tracking"));
-            }
-            if ui.link("Device details").clicked() {
-                self.page = Page::Device;
-            }
-        });
-    }
-
-    pub(super) fn activity_page(&mut self, ui: &mut egui::Ui) {
-        let today = activity::today();
-        let selected = self.selected_day.clone().unwrap_or_else(|| today.clone());
-        let mut days = activity::recent_days(&today, 30);
-        days.extend(self.activity.sessions.iter().map(|s| s.day.clone()));
-        days.sort();
-        days.dedup();
-        days.reverse();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("‹ Previous")
-                .on_hover_text("Previous calendar day")
-                .clicked()
-            {
-                self.selected_day = activity::shift_day(&selected, -1);
-            }
-            egui::ComboBox::from_id_salt("walk_day")
-                .width(180.0_f32.min(ui.available_width()))
-                .selected_text(if selected == today {
-                    format!("Today · {today}")
-                } else {
-                    selected.clone()
-                })
-                .show_ui(ui, |ui| {
-                    for day in &days {
-                        let count = activity::combined_walks(
-                            self.activity.sessions.iter().filter(|s| s.day == *day),
-                        )
-                        .len();
-                        let label = if day == &today {
-                            format!("Today · {count} walks")
-                        } else {
-                            format!("{day} · {count} walks")
-                        };
-
-                        if ui.selectable_label(day == &selected, label).clicked() {
-                            self.selected_day = if day == &today {
-                                None
-                            } else {
-                                Some(day.clone())
-                            };
-                        }
-                    }
-                });
-
-            if ui
-                .add_enabled(selected < today, egui::Button::new("Next ›"))
-                .on_hover_text("Next calendar day")
-                .clicked()
-            {
-                self.selected_day = activity::shift_day(&selected, 1).filter(|d| d < &today);
-            }
-            if ui
-                .add_enabled(selected != today, egui::Button::new("Today"))
-                .clicked()
-            {
-                self.selected_day = None;
-            }
-        });
-        let selected = self.selected_day.clone().unwrap_or_else(|| today.clone());
-        ui.add_space(SP_M);
-        let width = ui.available_width();
-
-        if width >= 680.0 {
-            let date_rail_width = 158.0;
-            let gap = 16.0;
-
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(date_rail_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(date_rail_width);
-                        self.recent_activity_dates(ui, &today, &selected);
-                    },
-                );
-
-                ui.allocate_ui_with_layout(
-                    Vec2::new(width - date_rail_width - gap, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(width - date_rail_width - gap);
-                        let day = self.selected_day.clone().unwrap_or_else(|| today.clone());
-                        self.day_journal(ui, &day);
-                    },
-                );
-            });
-        } else {
-            self.day_journal(ui, &selected);
-        }
-    }
-
-    fn recent_activity_dates(&mut self, ui: &mut egui::Ui, today: &str, selected: &str) {
-        ui.label(emphasis("Recent dates", 14.0));
-        ui.add_space(SP_XS);
-
-        for day in activity::recent_days(today, 7) {
-            let count =
-                activity::combined_walks(self.activity.sessions.iter().filter(|s| s.day == day))
-                    .len();
-            let unknown = self.activity.error.is_some() && self.activity.sessions.is_empty();
-            let title = if day == today {
-                "Today".into()
-            } else {
-                day.clone()
-            };
-            let subtitle = if unknown {
-                "History unavailable".into()
-            } else {
-                format!("{count} {}", if count == 1 { "walk" } else { "walks" })
-            };
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), egui::Sense::click());
-            let active = day == selected;
-            let painter = ui.painter();
-
-            if active || response.hovered() {
-                painter.rect_filled(rect, 6.0, surface_hi());
-            }
-            if active || response.has_focus() {
-                painter.rect_stroke(
-                    rect,
-                    6.0,
-                    Stroke::new(
-                        1.0,
-                        if response.has_focus() {
-                            accent()
-                        } else {
-                            border()
-                        },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-            }
-
-            let title_color = if active { accent() } else { text_main() };
-            painter.text(
-                rect.min + Vec2::new(9.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                title,
-                semibold_font(13.0),
-                title_color,
-            );
-            painter.text(
-                rect.min + Vec2::new(9.0, 24.0),
-                egui::Align2::LEFT_TOP,
-                subtitle,
-                egui::FontId::proportional(11.5),
+        if seconds == 0. {
+            p.text(
+                plot.center() - vec2(0., 4.),
+                Align2::CENTER_CENTER,
+                "No active minutes recorded this week",
+                FontId::proportional(13.),
                 muted(),
             );
-
-            if response.clicked()
-                || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            {
-                self.selected_day = if day == today { None } else { Some(day) };
-            }
         }
     }
 
-    fn day_journal(&mut self, ui: &mut egui::Ui, selected: &str) {
-        let totals =
-            activity::Totals::from(self.activity.sessions.iter().filter(|s| s.day == selected));
-        let unavailable = self.activity.error.is_some() && self.activity.sessions.is_empty();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(emphasis("Recorded walks", 18.0));
-            ui.label(weak(selected));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(weak(if unavailable {
-                    "Unavailable".into()
+    fn goal(&mut self, ui: &mut egui::Ui, r: Rect, totals: &activity::Totals, unknown: bool) {
+        let p = ui.painter();
+        p.rect_filled(r, 10., surface());
+        let pad = if r.height() < 145. { 14. } else { 20. };
+        let inner = r.shrink2(vec2(pad, pad * 0.72));
+        p.text(
+            inner.left_top(),
+            Align2::LEFT_TOP,
+            "Daily goal",
+            semibold_font(16.),
+            text_main(),
+        );
+        let goal = self.activity.profile.goal();
+        let edit = Rect::from_min_size(inner.right_top() - vec2(60., 4.), vec2(60., 28.));
+        if ui
+            .place(
+                edit,
+                egui::Link::new(if goal.is_some() {
+                    "Edit goal"
                 } else {
-                    format!(
-                        "{} {}",
-                        totals.count,
-                        if totals.count == 1 { "walk" } else { "walks" }
-                    )
-                }));
-            });
-        });
-        if unavailable {
-            settings_card(ui, |ui| {
-                ui.label(emphasis("Walk history unavailable", 15.0));
-                ui.label(weak("The activity records could not be read."));
-            });
+                    "Set goal"
+                }),
+            )
+            .clicked()
+        {
+            self.profile_mode = 1;
+            self.page = Page::Profile;
         }
-        if totals.count > 0 {
-            ui.add_space(SP_S);
-            ui.separator();
-            ui.label(emphasis("Day totals", 14.0));
-            let values = [
-                ("Active time", activity::duration_label(totals.seconds)),
-                ("Est. steps", format!("{:.0}", totals.steps)),
-                (
-                    "Est. distance",
-                    activity::distance_label(totals.distance_km),
-                ),
-                (
-                    "Est. calories",
-                    activity::calories_label(totals.calories_kcal),
-                ),
-            ];
-            let columns = if ui.available_width() >= 470.0 { 4 } else { 2 };
-
-            for group in values.chunks(columns) {
-                ui.columns(columns, |cols| {
-                    for ((label, value), col) in group.iter().zip(cols.iter_mut()) {
-                        stat(col, label, value.clone());
-                    }
-                });
-            }
-        }
-        if !unavailable {
-            ui.add_space(SP_S);
-            let walks = activity::combined_walks(
-                self.activity.sessions.iter().filter(|s| s.day == selected),
-            );
-
-            if walks.is_empty() {
-                session_rows(ui, walks.iter());
+        let p = ui.painter();
+        if let Some(goal) = goal {
+            let minutes = totals.seconds / 60.;
+            let fraction = if unknown {
+                0.
             } else {
-                ui.label(weak(
-                    "All walking counts together, whether a game is running or not.",
-                ));
-                egui::CollapsingHeader::new(format!("Individual walks ({})", walks.len()))
-                    .id_salt(("individual_walks", selected))
-                    .default_open(false)
-                    .show(ui, |ui| session_rows(ui, walks.iter().rev()));
-            }
-        }
-
-        ui.add_space(SP_M);
-
-        if !unavailable {
-            egui::CollapsingHeader::new("Activity trends")
-                .default_open(false)
-                .show(ui, |ui| {
-                    self.profile_weekly_activity(ui, selected);
-
-                    if totals.count > 0 {
-                        ui.add_space(SP_M);
-                        self.dashboard_chart(ui, selected);
-                    } else {
-                        ui.label(weak("No hourly activity recorded for the selected day."));
-                    }
-                });
-        }
-        if let Some(error) = &self.activity.error {
-            ui.label(RichText::new(error).color(warn()));
-        }
-
-        egui::CollapsingHeader::new("How activity is estimated")
-            .default_open(false)
-            .show(ui, |ui| activity_note(ui, None));
-    }
-
-    fn profile_weekly_activity(&self, ui: &mut egui::Ui, selected: &str) {
-        let week = activity::recent_days(selected, 7);
-        let entries: Vec<_> = week
-            .iter()
-            .rev()
-            .map(|day| {
-                (
-                    day,
-                    activity::Totals::from(self.activity.sessions.iter().filter(|s| s.day == *day))
-                        .seconds
-                        / 60.0,
-                )
-            })
-            .collect();
-
-        if !entries.iter().any(|(_, minutes)| *minutes > 0.0) {
-            ui.label(weak("No walking time recorded in these seven days."));
-
-            return;
-        }
-
-        settings_card(ui, |ui| {
-            ui.label(emphasis("Activity by day", 17.0));
-            ui.label(weak("Observed walking time · seven calendar days"));
-            let max = entries.iter().map(|(_, m)| *m).fold(1.0_f64, f64::max);
-
-            for (day, minutes) in entries {
-                ui.horizontal(|ui| {
-                    ui.label(day);
-                    ui.add(
-                        egui::ProgressBar::new((minutes / max) as f32)
-                            .text(format!("{minutes:.1} min")),
-                    );
-                });
-            }
-        });
-    }
-
-    pub(super) fn user_profile_page(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let (r, p) = ui.allocate_painter(Vec2::splat(34.0), egui::Sense::hover());
-            p.circle_filled(r.rect.center(), 17.0, surface_hi());
-            let initial = self
-                .activity
-                .profile
-                .name
-                .chars()
-                .next()
-                .unwrap_or('?')
-                .to_uppercase()
-                .to_string();
-            p.text(
-                r.rect.center(),
-                egui::Align2::CENTER_CENTER,
-                initial,
-                egui::FontId::proportional(16.0),
-                accent(),
+                (minutes / goal).clamp(0., 1.) as f32
+            };
+            let center = inner.center().y - 3.;
+            let title = if unknown {
+                "—".into()
+            } else {
+                format!("{minutes:.1}")
+            };
+            let a = p.text(
+                pos2(inner.left(), center),
+                Align2::LEFT_CENTER,
+                title,
+                display_font(if r.height() < 145. { 21. } else { 28. }),
+                text_main(),
             );
-            ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(truncate(&self.activity.profile.name, 24))
-                            .size(17.0)
-                            .strong(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&self.activity.profile.name);
-                ui.label(weak("Walk journal and fitness details"));
-            });
-            ui.add_space(SP_M);
-            let mut mode = self.profile_mode;
-
-            if segmented(
-                ui,
-                "profile_mode",
-                &["Walk history", "Personal details"],
-                &mut mode,
-            ) {
-                self.profile_mode = mode;
+            p.text(
+                pos2(a.right() + 7., center + 2.),
+                Align2::LEFT_CENTER,
+                format!("/ {goal:.0} min"),
+                FontId::proportional(14.),
+                muted(),
+            );
+            let y = inner.bottom() - 24.;
+            let track = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 6.));
+            p.rect_filled(track, 3., border());
+            if fraction > 0. {
+                p.rect_filled(
+                    Rect::from_min_size(track.min, vec2(track.width() * fraction, 6.)),
+                    3.,
+                    accent(),
+                );
             }
-        });
-        ui.add_space(SP_M);
-
-        if self.profile_mode == 0 {
-            self.activity_page(ui);
-            ui.add_space(SP_S);
-            egui::CollapsingHeader::new("Lifetime activity")
-                .default_open(false)
-                .show(ui, |ui| {
-                    if self.activity.error.is_some() && self.activity.sessions.is_empty() {
-                        ui.label(weak("Lifetime history unavailable"));
-                    } else {
-                        ui.push_id("lifetime_totals", |ui| {
-                            activity_tiles(
-                                ui,
-                                &activity::Totals::from(self.activity.sessions.iter()),
-                            )
-                        });
-                    }
-                });
+            p.text(
+                inner.left_bottom() + vec2(0., 4.),
+                Align2::LEFT_BOTTOM,
+                if unknown {
+                    "Progress unavailable".into()
+                } else if minutes >= goal {
+                    "Goal reached".into()
+                } else {
+                    format!("{:.0} min remaining", (goal - minutes).ceil())
+                },
+                FontId::proportional(12.),
+                if !unknown && minutes >= goal {
+                    good()
+                } else {
+                    muted()
+                },
+            );
         } else {
-            self.profile_editor(ui);
+            p.text(
+                inner.left_center() + vec2(0., 8.),
+                Align2::LEFT_CENTER,
+                "Set a daily active-time target.",
+                FontId::proportional(13.),
+                muted(),
+            );
         }
     }
+}
 
-    fn profile_editor(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width().min(580.0);
+/// Gregorian weekday for a local ISO calendar date, independent of UTC and DST.
+fn weekday(day: &str) -> Option<&'static str> {
+    let mut year = day.get(..4)?.parse::<usize>().ok()?;
+    let month = day.get(5..7)?.parse::<usize>().ok()?;
+    let d = day.get(8..10)?.parse::<usize>().ok()?;
+    let offset = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4].get(month.checked_sub(1)?)?;
+    if month < 3 {
+        year = year.checked_sub(1)?;
+    }
+    Some(
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            [(year + year / 4 - year / 100 + year / 400 + offset + d) % 7],
+    )
+}
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(width);
-                self.profile_editor_form(ui);
-            },
+fn measurements(ui: &mut egui::Ui, totals: &activity::Totals, unknown: bool, height: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+    let p = ui.painter();
+    for (i, (title, value)) in [
+        ("Est. steps", format!("{:.0}", totals.steps)),
+        ("Active time", activity::duration_label(totals.seconds)),
+        (
+            "Est. distance",
+            activity::distance_label(totals.distance_km),
+        ),
+        (
+            "Est. calories",
+            activity::calories_label(totals.calories_kcal),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = r.left() + i as f32 * r.width() / 4.;
+        if i > 0 {
+            p.vline(
+                x - 18.,
+                r.center().y - 20. ..=r.center().y + 20.,
+                Stroke::new(1., border()),
+            );
+        }
+        let y = r.center().y;
+        p.text(
+            pos2(x, y - 16.),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.),
+            muted(),
+        );
+        p.text(
+            pos2(x, y + 9.),
+            Align2::LEFT_CENTER,
+            if unknown { "—" } else { &value },
+            display_font(if height < 70. { 23. } else { 28. }),
+            text_main(),
         );
     }
+}
 
-    fn profile_editor_form(&mut self, ui: &mut egui::Ui) {
-        settings_card(ui, |ui| {
-            ui.label(emphasis("Personal details", 17.0));
-            ui.label(weak(
-                "These values are used to estimate your walking activity.",
-            ));
-            ui.add_space(SP_L);
-            ui.label(weak("Display name"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.profile_draft.name)
-                    .hint_text("Your name")
-                    .desired_width(ui.available_width()),
-            );
-            ui.add_space(SP_S);
-            ui.columns(2, |cols| {
-                profile_field(
-                    &mut cols[0],
-                    "Height (cm)",
-                    &mut self.profile_draft.height_cm,
-                    "Optional",
-                );
-                profile_field(
-                    &mut cols[1],
-                    "Weight (kg)",
-                    &mut self.profile_draft.weight_kg,
-                    "Optional",
-                );
-            });
-
-            ui.columns(2, |cols| {
-                profile_field(
-                    &mut cols[0],
-                    "Step length (cm)",
-                    &mut self.profile_draft.step_cm,
-                    "Optional · measured",
-                );
-                profile_field(
-                    &mut cols[1],
-                    "Daily walking goal (min)",
-                    &mut self.profile_draft.goal_minutes,
-                    "Optional",
-                );
-            });
-
-            ui.label(weak("Measured step length improves distance estimates. Height estimates step length for calories when unmeasured."));
-            ui.add_space(SP_M);
-
-            if pill_button(ui, "Save profile", true, false).clicked() {
-                match self.activity.save_profile(self.profile_draft.clone()) {
-                    Ok(()) => {
-                        self.profile_error = None;
-                        self.notify("Profile saved", ui.input(|i| i.time));
-                    }
-                    Err(e) => self.profile_error = Some(e),
-                }
-            }
-            if let Some(e) = &self.profile_error {
-                ui.label(RichText::new(e).color(warn()));
-            }
-        });
-
-        activity_note(ui, self.activity.error.as_deref());
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn local_day_labels_cover_year_boundaries_and_leap_years() {
+        assert_eq!(super::weekday("2026-12-12"), Some("Sat"));
+        assert_eq!(super::weekday("2024-02-29"), Some("Thu"));
+        assert_eq!(super::weekday("2025-01-01"), Some("Wed"));
+        assert_eq!(super::weekday("2026-00-01"), None);
     }
 }

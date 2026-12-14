@@ -12,28 +12,21 @@ impl KatwalkApp {
 
         self.scope_card(ui, live, now);
         ui.add_space(SP_M);
-        ui.horizontal_wrapped(|ui| {
-            for (i, label) in TUNING_TABS.iter().enumerate() {
-                if ui
-                    .selectable_label(self.settings_mode == 1 && self.tuning_tab == i, *label)
-                    .clicked()
-                {
-                    self.settings_mode = 1;
-                    self.tuning_tab = i;
-                }
-            }
-
-            ui.separator();
-
-            if ui
-                .selectable_label(self.settings_mode == 0, "Auto calibration")
-                .clicked()
-            {
+        let mut tab = if self.settings_mode == 0 {
+            TUNING_TABS.len()
+        } else {
+            self.tuning_tab
+        };
+        let mut labels = TUNING_TABS.to_vec();
+        labels.push("Calibration");
+        if segmented(ui, "tuning", &labels, &mut tab) {
+            if tab == TUNING_TABS.len() {
                 self.settings_mode = 0;
+            } else {
+                self.settings_mode = 1;
+                self.tuning_tab = tab;
             }
-        });
-        ui.add_space(SP_S);
-        ui.separator();
+        }
         ui.add_space(SP_M);
 
         if self.settings_mode == 0 {
@@ -72,7 +65,7 @@ impl KatwalkApp {
             usize::from(self.with_store(|s| s.effective(appid.as_deref()).heading_mode) >= 0.5);
 
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Movement heading").strong());
+            ui.label(emphasis("Movement heading", 17.));
 
             if segmented(
                 ui,
@@ -167,7 +160,7 @@ impl KatwalkApp {
         };
 
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Movement model").strong());
+            ui.label(emphasis("Movement model", 17.));
 
             if segmented(
                 ui,
@@ -207,7 +200,7 @@ impl KatwalkApp {
                 });
             }
 
-            ui.label(weak("Off: send every new measured input immediately. On: also refresh the latest measured input at the chosen software cadence. No invented motion."));
+            ui.label(weak("New input is always sent immediately. High-rate output also repeats the last measured input at the selected rate."));
 
             if enabled {
                 let setting = SETTINGS
@@ -243,7 +236,7 @@ impl KatwalkApp {
         });
         let mut chosen = current as usize;
         ui.label(emphasis("Walking vibration", 17.0));
-        ui.label(weak("Short platform vibrations triggered by real foot movement, at walking or running pace. Preserves the receiver’s existing enable state; no automatic toggle."));
+        ui.label(weak("Short vibrations follow foot movement while walking or running. The receiver’s enable state stays unchanged."));
         ui.add_space(SP_S);
         settings_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -315,7 +308,7 @@ impl KatwalkApp {
 
         settings_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(emphasis("Apply settings to", 14.0));
+                ui.label(emphasis("Apply to", 14.0));
                 let scope = self
                     .settings_game
                     .as_deref()
@@ -344,6 +337,9 @@ impl KatwalkApp {
                         }
                     });
 
+                if self.settings_game.is_none() && ui.button("Manage profiles").clicked() {
+                    self.manage_profiles = !self.manage_profiles;
+                }
                 if let Some(id) = self.settings_game.clone() {
                     let has_overrides = self
                         .with_store(|s| s.game_overrides.get(&id).is_some_and(|v| !v.is_empty()));
@@ -359,8 +355,6 @@ impl KatwalkApp {
                     }
                 }
             });
-            ui.add_space(SP_XS);
-
             if self.settings_game.is_some() {
                 ui.label(weak(
                     if self.running_id(live).as_deref() == self.settings_game.as_deref() {
@@ -370,12 +364,16 @@ impl KatwalkApp {
                     },
                 ));
             } else {
-                ui.label(weak(
-                    "Games inherit these values unless a setting has been overridden.",
-                ));
-                ui.collapsing("Manage default profiles", |ui| {
-                    self.profile_controls(ui, now)
+                ui.horizontal_wrapped(|ui| {
+                    let active = self.with_store(|s| s.active.clone());
+                    ui.label(weak(format!(
+                        "Profile: {}   ·   Games inherit these values unless overridden.",
+                        truncate(&active, 30)
+                    )));
                 });
+                if self.manage_profiles {
+                    self.profile_controls(ui, now);
+                }
             }
         });
     }
@@ -388,8 +386,10 @@ impl KatwalkApp {
         keys: &[&str],
         now: f64,
     ) {
-        ui.label(emphasis(title, 17.0));
-        ui.label(weak(description));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(emphasis(title, 18.0));
+            ui.label(weak(description));
+        });
         ui.add_space(SP_S);
         settings_card(ui, |ui| {
             let mut first = true;
@@ -428,38 +428,47 @@ impl KatwalkApp {
                 ui.label(weak(setting.hint));
             };
             let mut control = |ui: &mut egui::Ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format_setting_value(setting, value))
-                            .size(15.0)
-                            .strong(),
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    let control_width = (width - 96.).max(90.);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(control_width, 30.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            if deck_slider(
+                                ui,
+                                &mut value,
+                                setting.min,
+                                setting.max,
+                                setting.step as f32,
+                            )
+                            .changed()
+                            {
+                                changed = true;
+                            }
+                        },
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(emphasis(format_setting_value(setting, value), 15.));
+                    });
+                });
+                if appid.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(id) = appid.as_ref() {
+                            if inherited {
+                                ui.label(weak("Inherited")).on_hover_text(format!(
+                                    "Shared default: {}",
+                                    format_setting_value(setting, default)
+                                ));
+                            } else {
+                                ui.label(weak("Custom"));
 
-                    if let Some(id) = appid.as_ref() {
-                        if inherited {
-                            ui.label(weak("Inherited")).on_hover_text(format!(
-                                "Shared default: {}",
-                                format_setting_value(setting, default)
-                            ));
-                        } else {
-                            ui.label(weak("Custom"));
-
-                            if ui.small_button("Reset").clicked() {
-                                self.reset_game_override(id, setting.key);
+                                if ui.small_button("Reset").clicked() {
+                                    self.reset_game_override(id, setting.key);
+                                }
                             }
                         }
-                    }
-                });
-                if deck_slider(
-                    ui,
-                    &mut value,
-                    setting.min,
-                    setting.max,
-                    setting.step as f32,
-                )
-                .changed()
-                {
-                    changed = true;
+                    });
                 }
             };
 

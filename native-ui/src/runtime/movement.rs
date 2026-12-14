@@ -57,7 +57,7 @@ pub(crate) const SPRINT_RELEASE_RATIO: f64 = 0.95;
 const PAIR_WINDOW: Duration = Duration::from_millis(700);
 const PAIR_DIRECTION_LIMIT: f64 = 45.0;
 
-fn quaternion_heading(quaternion: [f64; 4]) -> f64 {
+pub(super) fn quaternion_heading(quaternion: [f64; 4]) -> f64 {
     let [w, x, y, z] = quaternion;
     let norm = w * w + x * x + y * y + z * z;
     let pitch_test = x * w - y * z;
@@ -67,7 +67,7 @@ fn quaternion_heading(quaternion: [f64; 4]) -> f64 {
         (-2.0 * y.atan2(x)).to_degrees()
     } else {
         (2.0 * (w * y + x * z))
-            .atan2(1.0 - 2.0 * (x * x + y * y))
+            .atan2(norm - 2.0 * (x * x + y * y))
             .to_degrees()
     }
 }
@@ -932,6 +932,11 @@ impl Model {
             self.energy = 0.0;
             self.gait_peaks.clear();
             self.last_motion = None;
+            // A completed stop ends the gait episode. Do not classify the next small
+            // step using the previous episode's coarse or bilateral activity.
+            self.last_coarse_motion = None;
+            self.last_active_l = None;
+            self.last_active_r = None;
             self.amp = 0.0;
             self.speed = 0.0;
         } else if precision_step {

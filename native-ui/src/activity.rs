@@ -1,4 +1,4 @@
-//! Local activity estimates derived from UI cadence snapshots.
+//! Local activity history: cadence estimates and explicitly sourced event deltas.
 
 use std::{
     fs, io,
@@ -28,20 +28,6 @@ impl Default for Profile {
 }
 
 impl Profile {
-    pub fn stride(&self) -> Option<f64> {
-        positive(&self.step_cm)
-    }
-
-    /// Step length in centimetres for calorie estimates, preferring a measured value.
-    pub fn calorie_stride(&self) -> Option<f64> {
-        self.stride()
-            .or_else(|| positive(&self.height_cm).map(|height| height * 0.414))
-    }
-
-    pub fn weight(&self) -> Option<f64> {
-        positive(&self.weight_kg)
-    }
-
     pub fn goal(&self) -> Option<f64> {
         positive(&self.goal_minutes)
     }
@@ -143,12 +129,6 @@ pub fn recent_days(end: &str, n: usize) -> Vec<String> {
     (0..n).filter_map(|i| shift_day(end, -(i as i32))).collect()
 }
 
-pub fn time_label(epoch: u64) -> String {
-    local_parts(epoch)
-        .map(|t| format!("{:02}:{:02}", t.tm_hour, t.tm_min))
-        .unwrap_or_else(|| "—".into())
-}
-
 pub fn duration_label(seconds: f64) -> String {
     let rounded_seconds = seconds.round() as u64;
 
@@ -173,10 +153,78 @@ pub fn calories_label(kcal: Option<f64>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-// Net level-walking estimate from steps and step length: 0.5 kcal/kg/km.
-// Not calibrated for a low-friction VR treadmill.
-fn active_calories(steps: f64, weight_kg: f64, stride_cm: f64) -> f64 {
-    0.5 * weight_kg * (steps * stride_cm / 100_000.0)
+// Gateway 2.4.3 C2 base fitness arithmetic, without the optional armband
+// heart-rate correction. Local step counts remain unvalidated estimates.
+const GATEWAY_KM_PER_STEP: f64 = 0.7 / 1000.0;
+const GATEWAY_KCAL_PER_STEP: f64 = 60.0 * 1.2 / 1000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservedSource {
+    /// Locally observed integer step events supplied by the caller.
+    /// This does not establish equivalence to the official Gateway counter.
+    ShoeGroundEvents,
+}
+
+impl ObservedSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ShoeGroundEvents => "shoe_ground_events",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "shoe_ground_events" => Some(Self::ShoeGroundEvents),
+            _ => None,
+        }
+    }
+}
+
+/// Exact half-open coverage interval and integer count. The public Session
+/// fields remain compatible with the existing journal display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedDelta {
+    pub start_epoch_ms: u64,
+    pub end_epoch_ms: u64,
+    pub count: u64,
+    pub active_duration: Duration,
+    pub source: ObservedSource,
+}
+
+impl ObservedDelta {
+    fn valid(self) -> bool {
+        // The existing f64 display must be able to represent the integer
+        // exactly; retain the integer itself in the persisted provenance.
+        self.start_epoch_ms < self.end_epoch_ms
+            && self.count <= (1_u64 << 53)
+            && (self.count != 0 || !self.active_duration.is_zero())
+            && self.active_duration
+                <= Duration::from_millis(self.end_epoch_ms - self.start_epoch_ms)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FitnessMethod {
+    LegacyCadence,
+    GatewayFormulaCadence,
+    ObservedShoeEvents(ObservedDelta),
+}
+
+impl FitnessMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacyCadence => "legacy_cadence",
+            Self::GatewayFormulaCadence => "gateway_formula_cadence",
+            Self::ObservedShoeEvents(_) => "observed",
+        }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "legacy_cadence" => Some(Self::LegacyCadence),
+            "gateway_formula_cadence" => Some(Self::GatewayFormulaCadence),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +237,29 @@ pub struct Session {
     pub steps: f64,
     pub distance_km: Option<f64>,
     pub calories_kcal: Option<f64>,
+    pub method: FitnessMethod,
 }
+
+impl Session {
+    fn coverage_ms(&self) -> (u128, u128) {
+        match self.method {
+            FitnessMethod::ObservedShoeEvents(delta) => {
+                (delta.start_epoch_ms.into(), delta.end_epoch_ms.into())
+            }
+            // Historical timestamps have only second precision. Conservatively
+            // include the whole last second rather than assume exact boundaries.
+            _ => (
+                u128::from(self.start) * 1000,
+                (u128::from(self.end) + 1) * 1000,
+            ),
+        }
+    }
+
+    fn observed(&self) -> bool {
+        matches!(self.method, FitnessMethod::ObservedShoeEvents(_))
+    }
+}
+
 // Walks are independent of the active game. Keep short interruptions within
 // one walk, without counting those interruptions as active time.
 const WALK_GAP: Duration = Duration::from_secs(60);
@@ -198,18 +268,18 @@ const WALK_GAP: Duration = Duration::from_secs(60);
 /// intervals unchanged for hourly activity charts and data recovery.
 pub fn combined_walks<'a>(rows: impl Iterator<Item = &'a Session>) -> Vec<Session> {
     let mut ordered: Vec<_> = rows.collect();
-    ordered.sort_by(|a, b| (&a.day, a.start, a.end).cmp(&(&b.day, b.start, b.end)));
+    ordered.sort_by(|a, b| (&a.day, a.coverage_ms()).cmp(&(&b.day, b.coverage_ms())));
     let mut walks: Vec<Session> = Vec::new();
 
     for row in ordered {
-        if let Some(walk) = walks.last_mut().filter(|walk| {
-            walk.day == row.day
-                && row.start >= walk.end
-                && row.start - walk.end < WALK_GAP.as_secs()
+        if let Some((walk, method)) = walks.last_mut().and_then(|walk| {
+            let method = combined_method(walk, row)?;
+            Some((walk, method))
         }) {
             walk.end = row.end;
             walk.seconds += row.seconds;
             walk.steps += row.steps;
+            walk.method = method;
             walk.distance_km = walk.distance_km.zip(row.distance_km).map(|(a, b)| a + b);
             walk.calories_kcal = walk
                 .calories_kcal
@@ -223,6 +293,39 @@ pub fn combined_walks<'a>(rows: impl Iterator<Item = &'a Session>) -> Vec<Sessio
     }
 
     walks
+}
+
+fn combined_method(walk: &Session, row: &Session) -> Option<FitnessMethod> {
+    if walk.day != row.day {
+        return None;
+    }
+    match (walk.method, row.method) {
+        (FitnessMethod::ObservedShoeEvents(a), FitnessMethod::ObservedShoeEvents(b))
+            if a.source == b.source
+                && b.start_epoch_ms >= a.end_epoch_ms
+                && b.start_epoch_ms - a.end_epoch_ms < WALK_GAP.as_millis() as u64 =>
+        {
+            let combined = ObservedDelta {
+                end_epoch_ms: b.end_epoch_ms,
+                count: a.count.checked_add(b.count)?,
+                active_duration: a.active_duration.checked_add(b.active_duration)?,
+                ..a
+            };
+            combined
+                .valid()
+                .then_some(FitnessMethod::ObservedShoeEvents(combined))
+        }
+        (a, b)
+            if !walk.observed()
+                && !row.observed()
+                && a == b
+                && row.start >= walk.end
+                && row.start - walk.end < WALK_GAP.as_secs() =>
+        {
+            Some(a)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -261,13 +364,13 @@ impl Totals {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 struct Sample {
     instant: Instant,
     epoch: u64,
     day: String,
     cadence: f64,
-    stride: Option<f64>,
 }
 
 pub struct Activity {
@@ -275,13 +378,17 @@ pub struct Activity {
     pub sessions: Vec<Session>,
     pub error: Option<String>,
     directory: PathBuf,
+    #[cfg(test)]
     previous: Option<Sample>,
+    #[cfg(test)]
     active: Option<usize>,
+    #[cfg(test)]
     last_active: Option<Instant>,
     last_save: Instant,
     dirty: bool,
     history_writable: bool,
     profile_writable: bool,
+    observed_end_ms: u64,
 }
 
 impl Activity {
@@ -291,13 +398,17 @@ impl Activity {
             sessions: Vec::new(),
             error: None,
             directory,
+            #[cfg(test)]
             previous: None,
+            #[cfg(test)]
             active: None,
+            #[cfg(test)]
             last_active: None,
             last_save: Instant::now(),
             dirty: false,
             history_writable: true,
             profile_writable: true,
+            observed_end_ms: 0,
         };
 
         match read_optional(&activity.directory.join("fitness_profile.tsv")) {
@@ -316,7 +427,17 @@ impl Activity {
         }
         match read_optional(&activity.directory.join("walk_history.tsv")) {
             Ok(Some(text)) => match parse_sessions(&text) {
-                Ok(rows) => activity.sessions = rows,
+                Ok(rows) => {
+                    activity.observed_end_ms = rows
+                        .iter()
+                        .filter_map(|row| match row.method {
+                            FitnessMethod::ObservedShoeEvents(delta) => Some(delta.end_epoch_ms),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    activity.sessions = rows;
+                }
                 Err(e) => {
                     activity.history_writable = false;
                     activity.error = Some(e);
@@ -349,17 +470,156 @@ impl Activity {
         atomic_write(&self.directory.join("fitness_profile.tsv"), &data)
             .map_err(|e| format!("Profile save failed: {e}"))?;
         self.profile = profile;
-        self.previous = None;
-        self.active = None;
+        #[cfg(test)]
+        {
+            self.previous = None;
+            self.active = None;
+        }
 
         Ok(())
     }
 
-    pub fn sample(&mut self, connected: bool, cadence: f64) {
-        self.sample_at(Instant::now(), now_epoch(), connected, cadence);
+    /// Record a caller-supplied event count, not a cadence estimate or a
+    /// cumulative counter. Caller must split at local calendar-hour boundaries and
+    /// provide the actual active duration for the half-open interval.
+    /// Replays and overlapping coverage are rejected, including after reload.
+    /// No official step definition, speed classification or native parity is
+    /// inferred. The receiver supplies ordered optical-event estimates.
+    /// The persistence owner must call flush after ingestion.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
     }
 
+    pub(crate) fn flush_completed(&mut self) -> Result<(), String> {
+        self.flush();
+        if self.dirty || !self.history_writable {
+            return Err("Cannot complete session: activity history was not persisted".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_verified_interval(
+        &mut self,
+        interval: &crate::session::journal::ObservedInterval,
+    ) -> Result<(), String> {
+        let (start, end, count, active) = interval.parts();
+        self.record_observed_delta(
+            start,
+            end,
+            count,
+            Duration::from_millis(active),
+            ObservedSource::ShoeGroundEvents,
+        )
+    }
+
+    fn record_observed_delta(
+        &mut self,
+        start_epoch_ms: u64,
+        end_epoch_ms: u64,
+        count: u64,
+        active_duration: Duration,
+        source: ObservedSource,
+    ) -> Result<(), String> {
+        if !self.history_writable {
+            return Err("History file could not be read safely; original preserved.".into());
+        }
+        let delta = ObservedDelta {
+            start_epoch_ms,
+            end_epoch_ms,
+            count,
+            active_duration,
+            source,
+        };
+        if !delta.valid() {
+            return Err("Invalid observed step delta or active duration.".into());
+        }
+        let start = start_epoch_ms / 1000;
+        let end = (end_epoch_ms - 1) / 1000;
+        let day = date(start);
+        if day == "Unknown date"
+            || date(end) != day
+            || hour(start).is_none()
+            || hour(start) != hour(end)
+        {
+            return Err("Observed interval must be within one local calendar hour.".into());
+        }
+        // An observed stream is append-only. The first accepted delta cannot
+        // overlap any existing estimate, including coarse historical seconds.
+        if start_epoch_ms < self.observed_end_ms
+            || (self.observed_end_ms == 0
+                && self
+                    .sessions
+                    .iter()
+                    .any(|row| row.coverage_ms().1 > u128::from(start_epoch_ms)))
+        {
+            return Err(
+                "Observed interval overlaps or precedes recorded activity; no steps added.".into(),
+            );
+        }
+        #[cfg(test)]
+        {
+            self.previous = None;
+            self.active = None;
+            self.last_active = None;
+        }
+        let merged = self
+            .sessions
+            .last_mut()
+            .and_then(|row| {
+                let FitnessMethod::ObservedShoeEvents(previous) = row.method else {
+                    return None;
+                };
+                if previous.source != source
+                    || previous.end_epoch_ms != start_epoch_ms
+                    || row.day != day
+                    || hour(row.start) != hour(start)
+                {
+                    return None;
+                }
+                let combined = ObservedDelta {
+                    end_epoch_ms,
+                    count: previous.count.checked_add(count)?,
+                    active_duration: previous.active_duration.checked_add(active_duration)?,
+                    ..previous
+                };
+                if !combined.valid() {
+                    return None;
+                }
+                row.end = end;
+                row.steps = combined.count as f64;
+                row.seconds = combined.active_duration.as_secs_f64();
+                row.distance_km = Some(row.steps * GATEWAY_KM_PER_STEP);
+                row.calories_kcal = Some(row.steps * GATEWAY_KCAL_PER_STEP);
+                row.method = FitnessMethod::ObservedShoeEvents(combined);
+                Some(())
+            })
+            .is_some();
+        if !merged {
+            self.sessions.push(Session {
+                start,
+                end,
+                day,
+                game: "Walk".into(),
+                seconds: active_duration.as_secs_f64(),
+                steps: count as f64,
+                distance_km: Some(count as f64 * GATEWAY_KM_PER_STEP),
+                calories_kcal: Some(count as f64 * GATEWAY_KCAL_PER_STEP),
+                method: FitnessMethod::ObservedShoeEvents(delta),
+            });
+        }
+        self.dirty = true;
+        self.observed_end_ms = self.observed_end_ms.max(end_epoch_ms);
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn sample_at(&mut self, instant: Instant, epoch: u64, connected: bool, cadence: f64) {
+        // Once observed coverage exists, never fill its gaps with estimates.
+        // This also holds after reload; production uses cadence only until
+        // a verified producer supplies the first observed delta.
+        if self.observed_end_ms != 0 {
+            return;
+        }
         let cadence = if connected && cadence.is_finite() {
             cadence.max(0.0)
         } else {
@@ -370,7 +630,6 @@ impl Activity {
             epoch,
             day: date(epoch),
             cadence,
-            stride: self.profile.stride(),
         };
 
         if self.history_writable
@@ -384,11 +643,13 @@ impl Activity {
                 && current.cadence > 0.0
                 && elapsed_seconds <= 1.0
                 && previous.day == current.day
+                && epoch >= previous.epoch
             {
                 self.record_interval(&previous, &current, instant, epoch, elapsed_seconds);
             } else if !connected
                 || elapsed_seconds > 1.0
                 || previous.day != current.day
+                || epoch < previous.epoch
                 || self
                     .last_active
                     .is_some_and(|t| instant.duration_since(t) >= WALK_GAP)
@@ -403,6 +664,7 @@ impl Activity {
         }
     }
 
+    #[cfg(test)]
     fn record_interval(
         &mut self,
         previous: &Sample,
@@ -413,6 +675,7 @@ impl Activity {
     ) {
         let existing_session = self.active.filter(|&i| {
             self.sessions[i].day == current.day
+                && self.sessions[i].method == FitnessMethod::GatewayFormulaCadence
                 && self
                     .last_active
                     .is_some_and(|t| instant.duration_since(t) < WALK_GAP)
@@ -425,12 +688,9 @@ impl Activity {
                 game: "Walk".into(),
                 seconds: 0.0,
                 steps: 0.0,
-                distance_km: current.stride.map(|_| 0.0),
-                calories_kcal: self
-                    .profile
-                    .calorie_stride()
-                    .zip(self.profile.weight())
-                    .map(|_| 0.0),
+                distance_km: Some(0.0),
+                calories_kcal: Some(0.0),
+                method: FitnessMethod::GatewayFormulaCadence,
             });
 
             self.sessions.len() - 1
@@ -442,12 +702,8 @@ impl Activity {
         row.end = epoch;
         row.seconds += elapsed_seconds;
         row.steps += steps;
-        let distance = current.stride.map(|s| steps * s / 100_000.0);
-        row.distance_km = row.distance_km.zip(distance).map(|(a, b)| a + b);
-        row.calories_kcal = row
-            .calories_kcal
-            .zip(self.profile.calorie_stride().zip(self.profile.weight()))
-            .map(|(total, (stride_cm, kg))| total + active_calories(steps, kg, stride_cm));
+        row.distance_km = Some(row.steps * GATEWAY_KM_PER_STEP);
+        row.calories_kcal = Some(row.steps * GATEWAY_KCAL_PER_STEP);
         self.dirty = true;
     }
 
@@ -457,7 +713,8 @@ impl Activity {
         }
 
         self.last_save = Instant::now();
-        let mut text = String::from("v2\n");
+        let has_observed = self.sessions.iter().any(Session::observed);
+        let mut text = String::from(if has_observed { "v4\n" } else { "v3\n" });
 
         for session in &self.sessions {
             let distance = session
@@ -469,7 +726,7 @@ impl Activity {
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 session.start,
                 session.end,
                 session.day,
@@ -477,8 +734,24 @@ impl Activity {
                 session.seconds,
                 session.steps,
                 distance,
-                calories
+                calories,
+                session.method.as_str()
             ));
+            if has_observed {
+                if let FitnessMethod::ObservedShoeEvents(delta) = session.method {
+                    text.push_str(&format!(
+                        "\t{}\t{}\t{}\t{}\t{}",
+                        delta.start_epoch_ms,
+                        delta.end_epoch_ms,
+                        delta.count,
+                        delta.active_duration.as_nanos(),
+                        delta.source.as_str()
+                    ));
+                } else {
+                    text.push_str("\t\t\t\t\t");
+                }
+            }
+            text.push('\n');
         }
         match atomic_write(&self.directory.join("walk_history.tsv"), &text) {
             Ok(()) => {
@@ -550,17 +823,19 @@ fn parse_sessions(text: &str) -> Result<Vec<Session>, String> {
     let version = match lines.next() {
         Some("v1") => 1,
         Some("v2") => 2,
+        Some("v3") => 3,
+        Some("v4") => 4,
         _ => return Err("Unknown history format; original preserved.".into()),
     };
 
-    lines
+    let rows: Vec<Session> = lines
         .enumerate()
         .map(|(row_index, line)| {
             let row_error =
                 || format!("Invalid history row {}; original preserved.", row_index + 2);
             let fields: Vec<_> = line.split('\t').collect();
 
-            if fields.len() != (if version == 1 { 7 } else { 8 }) {
+            if fields.len() != (if version == 4 { 14 } else { 6 + version }) {
                 return Err(row_error());
             }
 
@@ -591,6 +866,36 @@ fn parse_sessions(text: &str) -> Result<Vec<Session>, String> {
                 return Err(row_error());
             }
 
+            let method = if version == 4 && fields[8] == "observed" {
+                let nanos = fields[12].parse::<u128>().map_err(|_| row_error())?;
+                let duration = Duration::new(
+                    u64::try_from(nanos / 1_000_000_000).map_err(|_| row_error())?,
+                    (nanos % 1_000_000_000) as u32,
+                );
+                let delta = ObservedDelta {
+                    start_epoch_ms: fields[9].parse().map_err(|_| row_error())?,
+                    end_epoch_ms: fields[10].parse().map_err(|_| row_error())?,
+                    count: fields[11].parse().map_err(|_| row_error())?,
+                    active_duration: duration,
+                    source: ObservedSource::parse(fields[13]).ok_or_else(row_error)?,
+                };
+                if !delta.valid()
+                    || start != delta.start_epoch_ms / 1000
+                    || end != (delta.end_epoch_ms - 1) / 1000
+                    || steps != delta.count as f64
+                    || seconds != duration.as_secs_f64()
+                {
+                    return Err(row_error());
+                }
+                FitnessMethod::ObservedShoeEvents(delta)
+            } else if version >= 3 {
+                if version == 4 && fields[9..].iter().any(|field| !field.is_empty()) {
+                    return Err(row_error());
+                }
+                FitnessMethod::parse(fields[8]).ok_or_else(row_error)?
+            } else {
+                FitnessMethod::LegacyCadence
+            };
             Ok(Session {
                 start,
                 end,
@@ -600,14 +905,242 @@ fn parse_sessions(text: &str) -> Result<Vec<Session>, String> {
                 steps,
                 distance_km,
                 calories_kcal,
+                method,
             })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    if version == 4 {
+        // Preserve historical estimate-estimate overlaps. Once observed
+        // rows start, require append order and no later estimate fallback.
+        let mut last_end = 0;
+        let mut observed_started = false;
+        for row in &rows {
+            let (start, end) = row.coverage_ms();
+            if (row.observed() && start < last_end) || (observed_started && !row.observed()) {
+                return Err("Overlapping observed activity; original history preserved.".into());
+            }
+            last_end = last_end.max(end);
+            observed_started |= row.observed();
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
 mod calendar_tests {
     use super::*;
+
+    #[test]
+    fn observed_integer_events_roundtrip_and_reject_overlap_in_both_directions() {
+        let dir =
+            std::env::temp_dir().join(format!("katwalk-observed-test-{}", std::process::id()));
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("walk_history.tsv");
+        let epoch = 1796990000_u64;
+        let ms = epoch * 1000;
+        let day = date(epoch);
+        // Preserve an old fractional estimate and missing calorie field.
+        fs::write(
+            &path,
+            format!(
+                "v2\n{}\t{}\t{}\tWalk\t0.5\t1.25\t0.001\t\n",
+                epoch - 2,
+                epoch - 2,
+                day
+            ),
+        )
+        .unwrap();
+        let mut activity = Activity::load(dir.clone());
+        let source = ObservedSource::ShoeGroundEvents;
+        assert!(
+            activity
+                .record_observed_delta(ms - 1950, ms - 1900, 1, Duration::from_millis(40), source)
+                .is_err()
+        );
+        assert!(
+            activity
+                .record_observed_delta(ms + 100, ms + 200, 3, Duration::from_millis(101), source)
+                .is_err()
+        );
+        assert!(
+            activity
+                .record_observed_delta(ms + 100, ms + 100, 3, Duration::ZERO, source)
+                .is_err()
+        );
+        activity
+            .record_observed_delta(
+                ms + 100,
+                ms + 200,
+                3,
+                Duration::from_nanos(90_123_456),
+                source,
+            )
+            .unwrap();
+        activity
+            .record_observed_delta(ms + 200, ms + 300, 2, Duration::from_millis(75), source)
+            .unwrap();
+        assert!(
+            activity
+                .record_observed_delta(ms + 150, ms + 250, 9, Duration::from_millis(50), source)
+                .is_err()
+        );
+        assert_eq!(activity.sessions.len(), 2);
+        let t = Instant::now();
+        activity.sample_at(t, epoch, true, 120.0);
+        activity.sample_at(t + Duration::from_millis(100), epoch, true, 120.0);
+        assert_eq!(activity.sessions.len(), 2);
+        // No estimate fallback even after observed coverage ends.
+        activity.sample_at(t + Duration::from_secs(1), epoch + 1, true, 120.0);
+        activity.sample_at(t + Duration::from_millis(1100), epoch + 1, true, 120.0);
+        assert_eq!(activity.sessions.len(), 2);
+        assert!(
+            activity
+                .record_observed_delta(ms, ms + 50, 1, Duration::from_millis(50), source)
+                .is_err()
+        );
+        activity
+            .record_observed_delta(ms + 1500, ms + 1600, 1, Duration::from_millis(50), source)
+            .unwrap();
+        assert_eq!(activity.sessions.len(), 3); // gap preserved
+        activity.flush();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("v4\n"));
+        let mut reloaded = Activity::load(dir.clone());
+        assert!(reloaded.error.is_none());
+        assert_eq!(reloaded.sessions.len(), 3);
+        assert_eq!(reloaded.sessions[0].steps, 1.25);
+        assert_eq!(reloaded.sessions[0].distance_km, Some(0.001));
+        assert_eq!(reloaded.sessions[0].calories_kcal, None);
+        assert_eq!(
+            reloaded.sessions[1].method,
+            FitnessMethod::ObservedShoeEvents(ObservedDelta {
+                start_epoch_ms: ms + 100,
+                end_epoch_ms: ms + 300,
+                count: 5,
+                active_duration: Duration::from_nanos(165_123_456),
+                source,
+            })
+        );
+        assert!(
+            reloaded
+                .record_observed_delta(
+                    ms + 100,
+                    ms + 200,
+                    3,
+                    Duration::from_nanos(90_123_456),
+                    source
+                )
+                .is_err()
+        );
+        let grouped = combined_walks(reloaded.sessions.iter());
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[1].steps, 6.0);
+        assert_eq!(
+            reloaded.sessions[1].distance_km,
+            Some(5.0 * GATEWAY_KM_PER_STEP)
+        );
+        assert_eq!(
+            reloaded.sessions[1].calories_kcal,
+            Some(5.0 * GATEWAY_KCAL_PER_STEP)
+        );
+        assert_eq!(
+            grouped[1].method,
+            FitnessMethod::ObservedShoeEvents(ObservedDelta {
+                start_epoch_ms: ms + 100,
+                end_epoch_ms: ms + 1600,
+                count: 6,
+                active_duration: Duration::from_nanos(215_123_456),
+                source,
+            })
+        );
+        reloaded.sample_at(t + Duration::from_secs(2), epoch + 2, true, 120.0);
+        reloaded.sample_at(t + Duration::from_millis(2100), epoch + 2, true, 120.0);
+        assert_eq!(reloaded.sessions.len(), 3);
+        reloaded.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        // Corrupt overlap on disk must fail closed and preserve bytes.
+        let row = saved.lines().nth(2).unwrap();
+        let corrupt = format!("{saved}{row}\n");
+        fs::write(&path, &corrupt).unwrap();
+        let mut broken = Activity::load(dir.clone());
+        assert!(broken.error.is_some());
+        assert!(
+            broken
+                .record_observed_delta(ms + 3000, ms + 3100, 1, Duration::from_millis(50), source)
+                .is_err()
+        );
+        broken.flush();
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn observed_intervals_reject_calendar_boundary_and_preserve_gaps() {
+        let dir =
+            std::env::temp_dir().join(format!("katwalk-observed-hour-test-{}", std::process::id()));
+        assert!(!dir.exists());
+        let mut activity = Activity::load(dir.clone());
+        let source = ObservedSource::ShoeGroundEvents;
+        let t = 1796990000_u64;
+        // Find an actual hour transition in the current timezone.
+        let boundary = (t + 1..t + 7201).find(|&s| hour(s) != hour(s - 1)).unwrap() * 1000;
+        assert!(
+            activity
+                .record_observed_delta(
+                    boundary - 100,
+                    boundary + 100,
+                    2,
+                    Duration::from_millis(100),
+                    source
+                )
+                .is_err()
+        );
+        activity
+            .record_observed_delta(
+                boundary - 100,
+                boundary,
+                1,
+                Duration::from_millis(80),
+                source,
+            )
+            .unwrap();
+        activity
+            .record_observed_delta(
+                boundary + 10,
+                boundary + 110,
+                2,
+                Duration::from_millis(50),
+                source,
+            )
+            .unwrap();
+        assert_eq!(activity.sessions[0].end, boundary / 1000 - 1);
+        assert_eq!(activity.sessions[1].start, boundary / 1000);
+        assert_eq!(Totals::from(activity.sessions.iter()).steps, 3.0);
+        assert!((Totals::from(activity.sessions.iter()).seconds - 0.13).abs() < 1e-12);
+        assert!(
+            activity
+                .record_observed_delta(boundary + 200, boundary + 300, 0, Duration::ZERO, source)
+                .is_err()
+        );
+        activity
+            .record_observed_delta(
+                boundary + 60_200,
+                boundary + 60_300,
+                1,
+                Duration::from_millis(10),
+                source,
+            )
+            .unwrap();
+        assert_eq!(
+            combined_walks(activity.sessions.iter())
+                .last()
+                .unwrap()
+                .steps,
+            1.0
+        );
+        assert!(!dir.exists()); // ingestion alone does not perform persistence I/O.
+    }
 
     fn fragment(day: &str, start: u64, end: u64, game: &str, seconds: f64, steps: f64) -> Session {
         Session {
@@ -619,6 +1152,7 @@ mod calendar_tests {
             steps,
             distance_km: Some(steps * 0.00075),
             calories_kcal: Some(steps * 0.04),
+            method: FitnessMethod::LegacyCadence,
         }
     }
 
@@ -727,5 +1261,52 @@ mod calendar_tests {
         );
         assert_eq!(shift_day("2024-03-01", -1).as_deref(), Some("2024-02-29"));
         assert_eq!(shift_day("2026-01-01", -1).as_deref(), Some("2025-12-31"));
+    }
+
+    #[test]
+    fn gateway_formula_and_legacy_history_remain_distinct() {
+        let dir = std::env::temp_dir().join(format!(
+            "katwalk-fitness-method-test-{}",
+            std::process::id()
+        ));
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("walk_history.tsv");
+        fs::write(
+            &path,
+            "v2\n100\t160\t2026-12-12\tWalk\t60\t100\t0.075\t3.75\n",
+        )
+        .unwrap();
+        let mut activity = Activity::load(dir.clone());
+        assert_eq!(activity.sessions[0].method, FitnessMethod::LegacyCadence);
+        let t = Instant::now();
+        let epoch = 1796990000;
+        activity.sample_at(t, epoch, true, 120.0);
+        activity.sample_at(t + Duration::from_millis(500), epoch, true, 120.0);
+        assert_eq!(activity.sessions.len(), 2);
+        let new = &activity.sessions[1];
+        assert_eq!(new.method, FitnessMethod::GatewayFormulaCadence);
+        assert_eq!(new.steps, 1.0);
+        assert_eq!(new.distance_km, Some(0.0007));
+        assert_eq!(new.calories_kcal, Some(0.072));
+        activity.flush();
+        let reloaded = Activity::load(dir.clone());
+        assert_eq!(reloaded.sessions.len(), 2);
+        assert_eq!(reloaded.sessions[0].method, FitnessMethod::LegacyCadence);
+        assert_eq!(reloaded.sessions[0].distance_km, Some(0.075));
+        assert_eq!(reloaded.sessions[0].calories_kcal, Some(3.75));
+        assert_eq!(
+            reloaded.sessions[1].method,
+            FitnessMethod::GatewayFormulaCadence
+        );
+        assert_eq!(reloaded.sessions[1].calories_kcal, Some(0.072));
+        let v1 = parse_sessions("v1\n100\t160\t2026-12-12\tWalk\t60\t100\t0.075\n").unwrap();
+        assert_eq!(v1[0].method, FitnessMethod::LegacyCadence);
+        assert_eq!(v1[0].calories_kcal, None);
+        assert!(
+            parse_sessions("v3\n100\t160\t2026-12-12\tWalk\t60\t100\t0.075\t3.75\tunknown\n")
+                .is_err()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }
