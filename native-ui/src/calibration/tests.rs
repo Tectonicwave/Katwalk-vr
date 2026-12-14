@@ -1239,6 +1239,7 @@ fn personal_shoe_steering_calibration_varied_gaits() {
                 run.samples.push(Recorded {
                     stage,
                     second: t,
+                    gait_contact: Some(ground),
                     sample: Sample {
                         time: start + Duration::from_secs_f64(elapsed + t),
                         q: [yaw.cos(), 0., yaw.sin(), 0.],
@@ -1630,6 +1631,7 @@ fn synthetic(same_pace: bool, rotate: bool) -> Run {
             samples.push(Recorded {
                 stage: i,
                 second: sec,
+                gait_contact: Some([true, true]),
                 sample: Sample {
                     time: start + Duration::from_secs_f64(15.0 + t + sec),
                     q,
@@ -1950,13 +1952,13 @@ fn capture_mutes_and_rejects_invalid() {
     let mut capture = Capture::default();
     let mut sample = synthetic(false, true).samples[0].sample;
 
-    assert!(!capture.observe(sample));
+    assert!(!capture.observe(sample, [true, false]));
 
     capture.begin(0);
     sample.time = Instant::now();
     sample.fresh_left = false;
 
-    assert!(capture.observe(sample));
+    assert!(capture.observe(sample, [true, false]));
     assert!(capture.run.as_ref().unwrap().samples.is_empty());
     assert_eq!(capture.run.as_ref().unwrap().rejected_samples.len(), 1);
     assert_eq!(capture.run.as_ref().unwrap().rejected[0].left, 1);
@@ -1967,4 +1969,117 @@ fn capture_mutes_and_rejects_invalid() {
         fit(capture.run.as_ref().unwrap(), &Params::default()).unwrap_err(),
         "channel changed"
     );
+}
+
+#[test]
+fn recorded_contacts_follow_live_model_and_survive_serialization() {
+    let mut run = synthetic(false, true);
+    let r = &mut run.samples[0];
+    r.sample.gl = false;
+    r.sample.gr = true;
+    r.gait_contact = Some([true, false]);
+    let legacy = Params::default();
+    let gait = Params {
+        pace_model: 1.0,
+        ..legacy.clone()
+    };
+    assert_eq!(
+        (r.sample_for(&legacy).gl, r.sample_for(&legacy).gr),
+        (false, true)
+    );
+    assert_eq!(
+        (r.sample_for(&gait).gl, r.sample_for(&gait).gr),
+        (true, false)
+    );
+    let (restored, _) = run.snapshot(&legacy).into_run().unwrap();
+    let r = &restored.samples[0];
+    assert_eq!(r.gait_contact, Some([true, false]));
+    assert_eq!(
+        (r.sample_for(&gait).gl, r.sample_for(&gait).gr),
+        (true, false)
+    );
+}
+
+#[test]
+fn selected_candidate_meets_training_sprint_duty() {
+    let run = synthetic(false, true);
+    let (candidate, _) = select_pace_candidate(&run.samples, &Params::default(), [5.0, 15.0, 20.0]);
+    let candidate = candidate.expect("separable synthetic gait");
+    let (walk, run) = sprint_duty(&candidate.replay, false);
+    assert!(walk <= MAX_WALK_SPRINT_DUTY && run >= MIN_RUN_SPRINT_DUTY);
+}
+
+#[test]
+fn learned_training_reconstruction_excludes_every_held_sample() {
+    let mut changed = synthetic(false, true);
+    let original = combined::training_traces(&changed.samples);
+    for r in &mut changed.samples {
+        if r.second >= STAGES[r.stage].seconds as f64 / 2.0 {
+            r.sample.left = Some((i16::MAX, i16::MIN));
+            r.sample.right = None;
+            r.sample.gl = false;
+            r.sample.gr = false;
+            r.gait_contact = Some([false, false]);
+        }
+    }
+    let after = combined::training_traces(&changed.samples);
+    assert_eq!(original.len(), 3);
+    for (a, b) in original.iter().zip(&after) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!(x.stage, y.stage);
+            assert_eq!(x.second, y.second);
+            assert_eq!(x.sample.left, y.sample.left);
+            assert_eq!(x.sample.right, y.sample.right);
+            assert_eq!(x.gait_contact, y.gait_contact);
+            assert_eq!(x.sample.q, y.sample.q);
+            assert_eq!(
+                x.sample.time.duration_since(a[0].sample.time),
+                y.sample.time.duration_since(b[0].sample.time)
+            );
+        }
+    }
+}
+
+#[test]
+fn learned_writeback_is_atomic_and_preserves_manual_preferences() {
+    let mut baseline = Store::default();
+    baseline.set_value(None, "speed_headroom", 1.2);
+    baseline.set_value(None, "turn_slowdown", 0.25);
+    baseline.set_value(Some("game-a"), "walking_vibration", 5.0);
+    baseline.set_value(Some("game-b"), "speed_multiplier", 0.75);
+    let base = baseline.effective(Some("game-a"));
+    let params = Params {
+        pace_model: 1.0,
+        pace_cadence_weight: 0.75,
+        pace_cadence_gate: 1.0,
+        pace_cadence_floor: 2.0,
+        sprint_reference_scale: 0.7,
+        sprint_classifier_enabled: 1.0,
+        sprint_classifier_floor: 1.0,
+        sprint_classifier_cut: -0.2,
+        sprint_speed_mid: 3.5,
+        sprint_speed_scale: 1.0,
+        sprint_speed_weight: 1.0,
+        sprint_cadence_mid: 2.5,
+        sprint_cadence_scale: 0.5,
+        sprint_cadence_weight: 1.0,
+        ..base.clone()
+    };
+    assert!(params.valid_calibration_model());
+    assert_eq!(effective_candidate(&base, &params).unwrap(), params);
+    let applied = calibrated_store(&baseline, Some("game-a"), &params);
+    assert_eq!(applied.effective(Some("game-a")), params);
+    assert_eq!(applied.profiles, baseline.profiles);
+    assert_eq!(
+        applied.effective(Some("game-b")),
+        baseline.effective(Some("game-b"))
+    );
+    assert_eq!(params.speed_headroom, 1.2);
+    assert_eq!(params.turn_slowdown, 0.25);
+    let cleared = combined::without_learned(&params);
+    let next = calibrated_store(&applied, Some("game-a"), &cleared);
+    assert_eq!(next.effective(Some("game-a")), cleared);
+    assert_eq!(cleared.pace_cadence_weight, 0.0);
+    assert_eq!(cleared.sprint_classifier_enabled, 0.0);
 }

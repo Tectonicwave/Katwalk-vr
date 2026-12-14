@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=KAT Walk for Linux
+Comment=VR treadmill controller
+Exec=katwalk
+Type=Application
+Icon=katwalk
+Categories=Game;Utility;
+Terminal=false

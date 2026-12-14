@@ -519,14 +519,7 @@ impl KatwalkApp {
     }
 
     fn reset_game_override(&self, appid: &str, key: &str) {
-        self.mutate_store(|store| {
-            if let Some(values) = store.game_overrides.get_mut(appid) {
-                values.remove(key);
-                if values.is_empty() {
-                    store.game_overrides.remove(appid);
-                }
-            }
-        });
+        self.mutate_store(|store| store.reset_game_override(appid, key));
     }
 
     pub(super) fn cruise_group(&mut self, ui: &mut egui::Ui, now: f64) {

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+ulimit -c 0
+cd "$(dirname "$0")"
+unset KATWALK_APPIMAGE
+# APPIMAGE is supplied by the Type 2 runtime. Extracted directories do not
+# advertise an installable image. The updater independently validates ownership,
+# permissions, file type and the running executable's location.
+case "${APPIMAGE:-}" in
+    /*)
+        image=$(realpath -e -- "$APPIMAGE") || image=
+        if [ -n "$image" ] && [ "$image" = "$APPIMAGE" ] && [ ! -L "$APPIMAGE" ] && [ -f "$image" ] && [ -x "$image" ] && [ "$(stat -c %u -- "$image")" = "$(id -u)" ]; then
+            export KATWALK_APPIMAGE="$image"
+        fi
+        ;;
+esac
+exec ./run "$@"

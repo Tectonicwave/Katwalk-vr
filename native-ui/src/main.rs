@@ -450,6 +450,7 @@ struct KatwalkApp {
     recenter_pending: Option<(u32, f64)>,
     last_recenter_seen: u32,
     stop: Arc<AtomicBool>,
+    restart: Arc<AtomicBool>,
     page: Page,
     games: Vec<steam::Game>,
     settings_game: Option<String>,
@@ -498,6 +499,7 @@ struct AppDependencies {
     active_custom_game: Arc<RwLock<Option<String>>>,
     recenter: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    restart: Arc<AtomicBool>,
     calibration: Arc<Mutex<calibration::Capture>>,
     fitness_journal: Arc<fitness_journal::FitnessJournal>,
 }
@@ -511,6 +513,7 @@ impl KatwalkApp {
             active_custom_game,
             recenter,
             stop,
+            restart,
             calibration,
             fitness_journal,
         } = dependencies;
@@ -525,6 +528,7 @@ impl KatwalkApp {
             recenter_pending: None,
             last_recenter_seen: 0,
             stop,
+            restart,
             page: Page::Live,
             games,
             settings_game: None,
@@ -860,7 +864,17 @@ impl eframe::App for KatwalkApp {
         self.updates.poll(&ctx);
         self.profile_ui.update(self.page);
         self.render_shell(root, &live, now);
-        self.updates.dialog(&ctx);
+        let can_install = !self.stop.load(Ordering::Acquire)
+            && !self.calibration.active()
+            && !live.moving
+            && !live.sprinting
+            && self.running_id(&live).is_none();
+        self.updates.dialog(&ctx, can_install);
+        if self.updates.take_restart_request() {
+            self.restart.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         if self.page == Page::Games {
             self.add_game_dialog(&ctx, now);
@@ -955,6 +969,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
+    let restart = Arc::new(AtomicBool::new(false));
+    let app_restart = restart.clone();
     let app_stop = stop.clone();
     let app_fitness = fitness_journal.clone();
     let result = eframe::run_native(
@@ -970,6 +986,7 @@ fn main() -> eframe::Result {
                     active_custom_game,
                     recenter,
                     stop: app_stop,
+                    restart: app_restart,
                     calibration,
                     fitness_journal: app_fitness,
                 },
@@ -979,6 +996,11 @@ fn main() -> eframe::Result {
     stop.store(true, Ordering::Release);
     let _ = reader_thread.join();
     fitness_journal.shutdown();
+    if result.is_ok() && restart.load(Ordering::Acquire) {
+        // The launcher restarts the verified image only after every child exits.
+        drop(lock);
+        std::process::exit(76);
+    }
 
     result
 }

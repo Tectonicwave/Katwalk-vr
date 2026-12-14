@@ -399,6 +399,10 @@ impl CalibrationUi {
                 }
                 let next =
                     calibration::calibrated_store(&current, target.game.as_deref(), &fit.params);
+                if next.effective(target.game.as_deref()) != fit.params {
+                    self.error = Some("Saved scope would differ from the validated calibration. No settings changed.".into());
+                    return;
+                }
 
                 match transaction.save(&next) {
                     Ok(()) => {

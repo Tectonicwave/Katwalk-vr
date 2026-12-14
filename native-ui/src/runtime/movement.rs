@@ -5,6 +5,9 @@ use crate::store::Params;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+pub(crate) mod sprint_classifier;
+use sprint_classifier::{Classifier, ClassifierState, FeaturePoint};
+
 /// Linear response for small steps, with a quadratic shoulder that still reaches full stick
 /// deflection.
 pub(crate) fn pace_to_stick(speed: f64, headroom: f64) -> f64 {
@@ -22,6 +25,12 @@ pub(crate) fn pace_to_stick(speed: f64, headroom: f64) -> f64 {
     let blend = (raw_magnitude - knee) / (max_headroom - knee);
 
     knee + (1.0 - knee) * (2.0 * blend - blend * blend)
+}
+
+pub(crate) fn cadence_feature(optical: f64, cadence: f64, floor: f64, gate: f64) -> f64 {
+    // Product of two nonnegative monotone hinges; zero at optical <= gate.
+    ((optical - gate.max(0.0)) / gate.max(0.25)).clamp(0.0, 1.0)
+        * (cadence - floor.max(0.0)).max(0.0)
 }
 
 fn stick_from_state(direction: f64, speed: f64, headroom: f64) -> (f64, f64) {
@@ -249,6 +258,62 @@ impl DirectionResponse {
     }
 }
 
+// Keep the calibrated timing stream independent from legacy cadence telemetry.
+// Its equations are the same as the tested estimator, with explicit reset on
+// stop or missing shoe freshness.
+#[derive(Default)]
+struct CadenceState {
+    hz: f64,
+    last_step: Option<Instant>,
+    last_foot: Option<bool>,
+    prev_l: bool,
+    prev_r: bool,
+}
+impl CadenceState {
+    fn update(
+        &mut self,
+        now: Instant,
+        left_grounded: bool,
+        right_grounded: bool,
+        legacy_steps: f64,
+    ) {
+        let landed_foot = if left_grounded && !self.prev_l {
+            Some(true)
+        } else if right_grounded && !self.prev_r {
+            Some(false)
+        } else {
+            None
+        };
+        self.prev_l = left_grounded;
+        self.prev_r = right_grounded;
+        if let Some(foot) = landed_foot
+            && self.last_foot != Some(foot)
+        {
+            if let Some(last) = self.last_step {
+                let step_interval = now.saturating_duration_since(last).as_secs_f64();
+                if step_interval > 0.15 {
+                    self.hz += 0.5 * (4.0f64.min(1.0 / step_interval) - self.hz);
+                }
+            }
+            self.last_step = Some(now);
+            self.last_foot = Some(foot);
+        }
+        if self
+            .last_step
+            .is_none_or(|last| now.saturating_duration_since(last).as_secs_f64() > 1.5)
+        {
+            self.hz *= 0.9_f64.powf(legacy_steps);
+            self.last_step = None;
+            self.last_foot = None;
+        }
+    }
+    fn end_episode(&mut self) {
+        self.hz = 0.0;
+        self.last_step = None;
+        self.last_foot = None;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Model {
     pub(crate) heading: f64,
@@ -277,17 +342,27 @@ pub(crate) struct Model {
     responsive_mode: bool,
     sprint_since: Option<Instant>,
     pub(super) cadence: f64,
-    last_step: Option<Instant>,
-    last_foot: Option<bool>,
-    prev_l: bool,
-    prev_r: bool,
+    contact_score: Option<f64>,
+    stride_start: [Option<Instant>; 2],
+    stride_integral: [f64; 2],
+    stride_prev: [f64; 2],
+    stride_complete: [Option<(Instant, f64)>; 2],
+    stride_score: Option<f64>,
+    pub(crate) fit_optical: f64,
+    pub(crate) fit_cadence: f64,
+    legacy_cadence: CadenceState,
+    calibration_cadence: CadenceState,
     cruise_on: bool,
     cruise_since: Option<Instant>,
     pub(super) cal_heading: f64,
     pub(super) cal_hmd: Option<f64>,
     pub(super) recenter_seq: u32,
-    pub(super) moving: bool,
+    pub(crate) moving: bool,
     pub(crate) sprinting: bool,
+    // Shadow has no classifier or boost; update_core cannot construct a shadow.
+    sprint_reference: Option<Box<Model>>,
+    sprint_classifier_state: ClassifierState,
+    calibrated_params: Option<Params>,
 }
 
 impl Model {
@@ -300,6 +375,29 @@ impl Model {
         self.recenter_seq = recenter_seq;
     }
 
+    pub(crate) fn stride_score(&self) -> Option<f64> {
+        self.stride_score
+    }
+    pub(crate) fn contact_score(&self) -> Option<f64> {
+        self.contact_score
+    }
+    pub(crate) fn cadence_hz(&self) -> f64 {
+        self.calibration_cadence.hz
+    }
+
+    pub(crate) fn classifier_features(&self, fresh: bool, time: Instant) -> FeaturePoint {
+        FeaturePoint {
+            t: time,
+            x: [
+                Some(self.out_speed),
+                Some(self.cadence_hz()),
+                self.contact_score(),
+                self.stride_score(),
+            ],
+            moving: self.moving,
+            fresh,
+        }
+    }
     pub(crate) fn recenter(&mut self, hmd: Option<f64>) {
         self.cal_heading = self.heading;
         self.cal_hmd = hmd;
@@ -344,6 +442,64 @@ impl Model {
         params: &Params,
         response: DirectionResponse,
     ) {
+        let valid = params.valid_calibration_model();
+        let gait = (0.5..1.5).contains(&params.pace_model);
+        let enabled = gait
+            && params.walk_speed_type < 0.5
+            && params.cruise_enabled < 0.5
+            && (params.sprint_classifier_enabled != 0.0 || params.pace_cadence_weight != 0.0);
+        if !valid {
+            // A direct in-memory malformed configuration must not generate
+            // movement or sprint; persisted settings are rejected at load/save.
+            self.reset_motion();
+            return;
+        }
+        if (enabled || self.calibrated_params.is_some())
+            && self.calibrated_params.as_ref() != enabled.then_some(params)
+        {
+            self.reset_motion();
+        }
+        self.update_core(sample, params, response);
+        if !enabled {
+            return;
+        }
+        // update_core may reset on time gaps. Restore the parameter identity
+        // only after that call so the next observation does not reset again.
+        self.calibrated_params = Some(params.clone());
+        let classifier = Classifier::from_params(params);
+        let needs_reference = classifier.is_some() || params.sprint_reference_scale > 0.0;
+        if needs_reference {
+            let mut reference_params = params.clone();
+            if params.sprint_reference_scale > 0.0 {
+                reference_params.speed_scale = params.sprint_reference_scale;
+            }
+            reference_params.pace_cadence_weight = 0.0;
+            reference_params.sprint_classifier_enabled = 0.0;
+            reference_params.sprint_reference_scale = 0.0;
+            let reference = self
+                .sprint_reference
+                .get_or_insert_with(|| Box::new(Model::default()));
+            reference.update_core(sample, &reference_params, response);
+            if !sample.fresh_left || !sample.fresh_right {
+                reference.sprinting = false;
+                reference.sprint_since = None;
+            }
+            if let Some(classifier) = classifier {
+                let point = reference
+                    .classifier_features(sample.fresh_left && sample.fresh_right, sample.time);
+                self.sprinting = self.sprint_classifier_state.update(&point, &classifier);
+            } else {
+                self.sprinting = reference.sprinting;
+            }
+        }
+        if !sample.fresh_left || !sample.fresh_right || !self.moving {
+            self.sprinting = false;
+            self.sprint_since = None;
+            self.sprint_classifier_state = ClassifierState::default();
+        }
+    }
+
+    fn update_core(&mut self, sample: &Sample, params: &Params, response: DirectionResponse) {
         let Sample {
             time: now,
             q: quaternion,
@@ -391,7 +547,15 @@ impl Model {
         self.heading = -sensor_heading;
         let turn_rate = self.update_turn_rate(now, previous_heading, gait_mode, params);
 
-        self.update_cadence(now, left_grounded, right_grounded, legacy_steps);
+        self.legacy_cadence
+            .update(now, left_grounded, right_grounded, legacy_steps);
+        self.cadence = self.legacy_cadence.hz;
+        if sample.fresh_left && sample.fresh_right {
+            self.calibration_cadence
+                .update(now, left_grounded, right_grounded, legacy_steps);
+        } else {
+            self.calibration_cadence = CadenceState::default();
+        }
 
         let left_motion = if left_grounded && sample.fresh_left {
             left.unwrap_or((0, 0))
@@ -726,12 +890,47 @@ impl Model {
         }
 
         self.moving = self.amp > 0.03;
+        self.fit_optical = if self.moving { self.amp } else { 0.0 };
+        // Causal alternating-contact cadence, with expiry and precision bypass.
+        // These fields are diagnostic features, independent of fitted weight.
+        self.fit_cadence = if self.moving
+            && gait_mode
+            && !precision
+            && !single_foot
+            && sample.fresh_left
+            && sample.fresh_right
+        {
+            let age = self
+                .calibration_cadence
+                .last_step
+                .map_or(f64::INFINITY, |t| {
+                    now.saturating_duration_since(t).as_secs_f64()
+                });
+            self.calibration_cadence.hz * ((0.85 - age) / 0.35).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if gait_mode && !self.moving {
+            self.calibration_cadence.end_episode();
+        }
+
         let target_speed = if !self.moving {
             0.0
         } else if params.walk_speed_type >= 0.5 {
             (params.constant_speed * params.speed_multiplier) as f64
         } else {
-            self.amp * params.speed_scale as f64 * params.speed_multiplier as f64
+            let optical = self.amp * f64::from(params.speed_scale);
+            let cadence = if gait_mode && params.cruise_enabled < 0.5 {
+                cadence_feature(
+                    self.fit_optical,
+                    self.fit_cadence,
+                    f64::from(params.pace_cadence_floor),
+                    f64::from(params.pace_cadence_gate),
+                ) * f64::from(params.pace_cadence_weight).max(0.0)
+            } else {
+                0.0
+            };
+            (optical + cadence) * f64::from(params.speed_multiplier)
         };
 
         if responsive_mode {
@@ -805,6 +1004,56 @@ impl Model {
 
         self.apply_directional_gain(params, movement_angle, turn_factor);
 
+        if sample.fresh_left && sample.fresh_right {
+            let contact = f64::from(u8::from(left_grounded) + u8::from(right_grounded));
+            let alpha = -(-elapsed_seconds / 0.35).exp_m1();
+            let old = self.contact_score.unwrap_or(contact);
+            self.contact_score = Some(old + alpha * (contact - old));
+        } else {
+            self.contact_score = None;
+        }
+        for (i, motion) in [left_motion, right_motion].into_iter().enumerate() {
+            let fresh = [sample.fresh_left, sample.fresh_right][i];
+            let strength = f64::from(motion.0).hypot(f64::from(motion.1));
+            let active = fresh && strength >= 40.0;
+            if !fresh || elapsed_seconds > 0.10 {
+                self.stride_start[i] = None;
+                self.stride_integral[i] = 0.;
+                self.stride_prev[i] = 0.;
+                self.stride_complete[i] = None;
+            } else if active {
+                if self.stride_start[i].is_none() {
+                    self.stride_start[i] = Some(now);
+                    self.stride_integral[i] = 0.;
+                } else {
+                    self.stride_integral[i] +=
+                        0.5 * (self.stride_prev[i] + strength) * elapsed_seconds;
+                }
+                self.stride_prev[i] = strength;
+            } else if let Some(start) = self.stride_start[i].take() {
+                let duration = now.saturating_duration_since(start).as_secs_f64();
+                if (0.06..=1.2).contains(&duration) {
+                    self.stride_complete[i] = Some((now, self.stride_integral[i]));
+                }
+                self.stride_integral[i] = 0.;
+                self.stride_prev[i] = 0.;
+            }
+        }
+        if !self.moving || !sample.fresh_left || !sample.fresh_right {
+            self.stride_start = [None; 2];
+            self.stride_complete = [None; 2];
+            self.stride_integral = [0.; 2];
+            self.stride_prev = [0.; 2];
+        }
+        let mut sum = 0.;
+        let mut count = 0;
+        for item in self.stride_complete.iter().flatten() {
+            if now.saturating_duration_since(item.0).as_secs_f64() <= 0.85 {
+                sum += item.1;
+                count += 1;
+            }
+        }
+        self.stride_score = (count == 2).then(|| sum / 2.);
         self.update_sprint(now, gait_mode, params);
     }
 
@@ -1040,47 +1289,6 @@ impl Model {
         }
     }
 
-    fn update_cadence(
-        &mut self,
-        now: Instant,
-        left_grounded: bool,
-        right_grounded: bool,
-        legacy_steps: f64,
-    ) {
-        let landed_foot = if left_grounded && !self.prev_l {
-            Some(true)
-        } else if right_grounded && !self.prev_r {
-            Some(false)
-        } else {
-            None
-        };
-        self.prev_l = left_grounded;
-        self.prev_r = right_grounded;
-
-        if let Some(foot) = landed_foot
-            && self.last_foot != Some(foot)
-        {
-            if let Some(last) = self.last_step {
-                let step_interval = now.duration_since(last).as_secs_f64();
-
-                if step_interval > 0.15 {
-                    self.cadence += 0.5 * (4.0f64.min(1.0 / step_interval) - self.cadence);
-                }
-            }
-
-            self.last_step = Some(now);
-            self.last_foot = Some(foot);
-        }
-        if self
-            .last_step
-            .is_none_or(|last_step| now.duration_since(last_step).as_secs_f64() > 1.5)
-        {
-            self.cadence *= 0.9_f64.powf(legacy_steps);
-            self.last_step = None;
-            self.last_foot = None;
-        }
-    }
-
     fn update_cruise(&mut self, now: Instant, params: &Params) {
         if params.cruise_enabled >= 0.5 {
             let cosine = self.move_offset.to_radians().cos();
@@ -1137,3 +1345,6 @@ impl Model {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod calibrated_tests;

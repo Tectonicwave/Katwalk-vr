@@ -21,6 +21,8 @@ pub(crate) mod stage_index {
 
 use stage_index::{BRISK, FINE, RUN, STILL, STOP, TURN, WALK};
 
+mod combined;
+
 const WALKING_STAGES: [usize; 4] = [FINE, WALK, TURN, BRISK];
 const FORWARD_GAIT_STAGES: [usize; 4] = [FINE, WALK, BRISK, RUN];
 pub(crate) const MOVEMENT_STAGES: [usize; 5] = [FINE, WALK, TURN, BRISK, RUN];
@@ -154,6 +156,29 @@ pub struct Recorded {
     pub stage: usize,
     pub second: f64,
     pub sample: Sample,
+    // Preserve both contact filters: older captures only have legacy confidence.
+    pub gait_contact: Option<[bool; 2]>,
+}
+
+impl Recorded {
+    fn gait_sample(&self) -> Sample {
+        match self.gait_contact {
+            Some([gl, gr]) => Sample {
+                gl,
+                gr,
+                ..self.sample
+            },
+            None => self.sample,
+        }
+    }
+
+    fn sample_for(&self, params: &Params) -> Sample {
+        if params.pace_model >= 0.5 {
+            self.gait_sample()
+        } else {
+            self.sample
+        }
+    }
 }
 
 pub struct Run {
@@ -184,6 +209,8 @@ struct SavedSample {
     gr: bool,
     fresh_left: bool,
     fresh_right: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gait_contact: Option<[bool; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,6 +274,7 @@ impl Run {
             gr: r.sample.gr,
             fresh_left: r.sample.fresh_left,
             fresh_right: r.sample.fresh_right,
+            gait_contact: r.gait_contact,
         };
 
         SavedRun {
@@ -302,6 +330,7 @@ impl SavedRun {
                 stage: r.stage,
                 second: r.second,
                 sample,
+                gait_contact: r.gait_contact,
             });
         }
 
@@ -361,6 +390,9 @@ fn latest_saved_run() -> Result<Run, String> {
 
     let (_, path) = latest.ok_or_else(|| "No saved calibration recording found.".to_owned())?;
     let (run, _) = load_saved(&path)?;
+    if run.samples.iter().any(|r| r.gait_contact.is_none()) {
+        return Err("This older capture lacks the live gait contact flags. Record a fresh guided calibration before applying settings.".into());
+    }
     eprintln!("Replaying saved calibration: {}", path.display());
 
     Ok(run)
@@ -397,7 +429,7 @@ impl Capture {
         }
     }
 
-    pub fn observe(&mut self, sample: Sample) -> bool {
+    pub fn observe(&mut self, sample: Sample, gait_contact: [bool; 2]) -> bool {
         let Some(run) = &mut self.run else {
             return false;
         };
@@ -409,6 +441,7 @@ impl Capture {
                 stage,
                 second: STAGES[stage].seconds as f64 - left,
                 sample,
+                gait_contact: Some(gait_contact),
             };
 
             if sample.valid() {
@@ -427,7 +460,7 @@ impl Capture {
     }
 }
 
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 34] = [
     "pace_model",
     "deadzone",
     "accuracy",
@@ -437,16 +470,68 @@ pub const KEYS: [&str; 9] = [
     "sprint_threshold",
     "walk_speed_type",
     "cruise_enabled",
+    "pace_cadence_floor",
+    "pace_cadence_gate",
+    "pace_cadence_weight",
+    "sprint_reference_scale",
+    "sprint_classifier_cut",
+    "sprint_classifier_release",
+    "sprint_classifier_delay",
+    "sprint_classifier_floor",
+    "sprint_speed_mid",
+    "sprint_speed_scale",
+    "sprint_speed_direction",
+    "sprint_speed_weight",
+    "sprint_cadence_mid",
+    "sprint_cadence_scale",
+    "sprint_cadence_direction",
+    "sprint_cadence_weight",
+    "sprint_contact_mid",
+    "sprint_contact_scale",
+    "sprint_contact_direction",
+    "sprint_contact_weight",
+    "sprint_stride_mid",
+    "sprint_stride_scale",
+    "sprint_stride_direction",
+    "sprint_stride_weight",
+    "sprint_classifier_enabled",
 ];
-/// A calibration only changes the explicitly fitted settings in its selected scope.
+
+/// Apply the validated calibration atomically to its selected scope. The manual
+/// slider setter invalidates learned models; it is not a calibration transaction.
 pub fn calibrated_store(baseline: &Store, game: Option<&str>, params: &Params) -> Store {
     let mut next = baseline.clone();
-
-    for key in KEYS {
-        next.set_value(game, key, params.get(key));
+    if let Some(id) = game {
+        let overrides = next.game_overrides.entry(id.to_owned()).or_default();
+        for key in KEYS {
+            overrides.insert(key.to_owned(), params.get(key));
+        }
+    } else {
+        let profile = next.profiles.entry(next.active.clone()).or_default();
+        for key in KEYS {
+            profile.set(key, params.get(key));
+        }
     }
-
     next
+}
+
+/// Validate the effective profile that will actually be written, rather than a
+/// hypothetical profile containing settings outside the calibration contract.
+fn effective_candidate(base: &Params, params: &Params) -> Result<Params, String> {
+    let mut baseline = Store::default();
+    baseline
+        .profiles
+        .insert(baseline.active.clone(), base.clone());
+    let global = calibrated_store(&baseline, None, params).effective(None);
+    let game = calibrated_store(&baseline, Some("calibration-check"), params)
+        .effective(Some("calibration-check"));
+    if global != game || global != *params {
+        return Err("Calibration writeback differs from the validated movement profile. No settings changed.".into());
+    }
+    if !global.valid_calibration_model() {
+        return Err("Invalid learned movement parameters. No settings changed.".into());
+    }
+    Ok(global)
 }
 
 #[derive(Clone, Debug)]
@@ -523,8 +608,10 @@ fn validate_capture(run: &Run) -> Result<f64, String> {
             }
         }
         if (FINE..STOP).contains(&i)
-            && quantile(part.iter().map(|r| r.sample.magnitude()).collect(), 0.75)
-                < MIN_CAPTURE_MOTION_COUNTS
+            && quantile(
+                part.iter().map(|r| r.gait_sample().magnitude()).collect(),
+                0.75,
+            ) < MIN_CAPTURE_MOTION_COUNTS
         {
             return Err(format!("Not enough movement during {}.", STAGES[i].name));
         }
@@ -595,7 +682,7 @@ fn replay(data: &[Recorded], p: &Params) -> Replay {
         };
 
     for r in data {
-        model.update_at(&r.sample, p);
+        model.update_at(&r.sample_for(p), p);
 
         if r.second < 1.0 {
             prev = None;
@@ -708,7 +795,7 @@ fn pace_check(r: &Replay, held: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn sprint_cutoff(r: &Replay) -> Result<f64, String> {
+fn sprint_interval(r: &Replay) -> Result<(f64, f64), String> {
     let walking_quantile = |p| {
         WALKING_STAGES
             .into_iter()
@@ -727,16 +814,43 @@ fn sprint_cutoff(r: &Replay) -> Result<f64, String> {
         ));
     }
 
-    let cutoff = (walk + run) / 2.0;
+    let lower = walk.max(1.0);
+    let upper = run.min(8.0);
 
-    if !(1.0..=8.0).contains(&cutoff) {
+    if lower >= upper {
         return Err(format!(
-            "Sprint cutoff {:.2} is outside the supported settings range",
-            cutoff
+            "Sprint interval {:.2}–{:.2} is outside the supported settings range",
+            walk, run
         ));
     }
 
-    Ok(cutoff)
+    Ok((lower, upper))
+}
+
+// Select only with training observations. A midpoint can satisfy the speed
+// envelope but fail the real sprint debounce/hysteresis duty requirement.
+fn training_sprint_candidate(
+    data: &[Recorded],
+    params: &Params,
+    result: &Replay,
+) -> Result<(Params, Replay, f64), String> {
+    let (lower, upper) = sprint_interval(result)?;
+    let mut last = (0.0, 0.0);
+    for fraction in [0.5, 0.25, 0.75, 0.0, 1.0] {
+        let mut candidate = params.clone();
+        candidate.sprint_threshold = (lower + (upper - lower) * fraction) as f32;
+        let replayed = replay(data, &candidate);
+        last = sprint_duty(&replayed, false);
+        if last.0 <= MAX_WALK_SPRINT_DUTY && last.1 >= MIN_RUN_SPRINT_DUTY {
+            let cutoff = f64::from(candidate.sprint_threshold);
+            return Ok((candidate, replayed, cutoff));
+        }
+    }
+    Err(format!(
+        "No training sprint threshold met both duty requirements (last walking {:.0}%, running {:.0}%)",
+        last.0 * 100.0,
+        last.1 * 100.0
+    ))
 }
 
 fn sprint_check(r: &Replay, cutoff: f64) -> Result<(), String> {
@@ -770,7 +884,7 @@ fn describe(r: &Replay, held: bool) -> String {
 fn stop_response(data: &[Recorded], p: &Params, noise: f64) -> Result<f64, String> {
     let last_motion = data
         .iter()
-        .filter(|r| r.stage == STOP && r.sample.magnitude() > noise)
+        .filter(|r| r.stage == STOP && r.gait_sample().magnitude() > noise)
         .map(|r| r.second)
         .next_back()
         .unwrap_or(0.0);
@@ -783,7 +897,7 @@ fn stop_response(data: &[Recorded], p: &Params, noise: f64) -> Result<f64, Strin
     let mut last_output = last_motion;
 
     for r in data {
-        model.update_at(&r.sample, p);
+        model.update_at(&r.sample_for(p), p);
 
         if r.stage == STOP
             && r.second >= last_motion
@@ -838,13 +952,13 @@ pub fn fit(run: &Run, base: &Params) -> Result<Fit, String> {
     let idle: Vec<_> = data
         .iter()
         .filter(|r| r.stage == STILL && r.second >= 1.0 && r.second < 3.0)
-        .map(|r| r.sample.magnitude())
+        .map(|r| r.gait_sample().magnitude())
         .collect();
     let noise = quantile(idle, 0.99);
     let fine = quantile(
         data.iter()
             .filter(|r| r.stage == FINE && r.second >= 1.0 && r.second < 5.0)
-            .map(|r| r.sample.magnitude())
+            .map(|r| r.gait_sample().magnitude())
             .collect(),
         0.75,
     );
@@ -859,7 +973,42 @@ pub fn fit(run: &Run, base: &Params) -> Result<Fit, String> {
         (base_deadzone + 10.0).min(300.0),
         (fine * 0.25).max(base_deadzone as f64).min(300.0) as f32,
     ];
-    let (best, best_unqualified) = select_pace_candidate(data, base, deadzones);
+    let training = combined::training_traces(data);
+    let clean_base = combined::without_learned(base);
+    let (best, best_unqualified, optical) =
+        select_pace_candidates(&training[0], &clean_base, deadzones);
+
+    // Train a single new candidate without inspecting held-out observations.
+    // Where a legacy candidate already works, compare its training performance
+    // to the new profile before deciding which one to qualify.
+    let reference = best
+        .as_ref()
+        .map(|candidate| &candidate.params)
+        .or(optical.as_ref().map(|(_, params)| params));
+    let learned =
+        reference.and_then(|params| combined::fit_candidate(&training, params, best.is_some()));
+    if let Some(params) = learned {
+        let training_replay = replay(&training[0], &params);
+        let candidate = PaceCandidate {
+            score: loss(&training_replay),
+            sprint_cutoff: f64::from(params.sprint_threshold),
+            params,
+            #[cfg(test)]
+            replay: training_replay,
+        };
+        match qualify_pace_candidate(data, base, candidate, noise, turning_degrees) {
+            Ok(fit) => return Ok(fit),
+            Err(reason) => {
+                eprintln!("Learned movement calibration rejected: {reason}");
+                if best.is_none() {
+                    return Err(reason);
+                }
+            }
+        }
+    }
+
+    // Independently trained legacy calibration is an explicit fallback. It must
+    // still pass every ordinary training/held-out gate on the actual recording.
     let Some(candidate) = best else {
         let detail = best_unqualified
             .map(|rejected| {
@@ -869,10 +1018,8 @@ pub fn fit(run: &Run, base: &Params) -> Result<Fit, String> {
                 )
             })
             .unwrap_or_else(|| "No usable pace candidate".into());
-
         return Err(format!("{detail} No settings changed."));
     };
-
     qualify_pace_candidate(data, base, candidate, noise, turning_degrees)
 }
 
@@ -885,10 +1032,12 @@ fn qualify_pace_candidate(
 ) -> Result<Fit, String> {
     let PaceCandidate {
         mut params,
-        replay: result,
         sprint_cutoff: cutoff,
         ..
     } = candidate;
+    params.sprint_threshold = cutoff as f32;
+    let params = effective_candidate(base, &params)?;
+    let result = replay(data, &params);
     let levels = result.levels(true);
     let validation_error = (FINE..STOP)
         .map(|i| (levels[i] - STAGES[i].target).abs())
@@ -899,20 +1048,55 @@ fn qualify_pace_candidate(
         describe(&result, true),
         cutoff
     );
-    pace_check(&result, true)
-        .and_then(|_| sprint_check(&result, cutoff))
+    pace_check(&result, false)
+        .and_then(|_| pace_check(&result, true))
+        .and_then(|_| {
+            if params.sprint_classifier_enabled >= 0.5 {
+                Ok(())
+            } else {
+                sprint_check(&result, cutoff)
+            }
+        })
         .map_err(|reason| {
             format!(
                 "{reason}. Held-out fit: {}. No settings changed.",
                 describe(&result, true)
             )
         })?;
-    params.sprint_threshold = cutoff as f32;
+    if params.sprint_classifier_enabled >= 0.5 {
+        if [&result.train[STILL], &result.held[STILL]]
+            .into_iter()
+            .any(|part| {
+                part.sprint.iter().any(|&active| active)
+                    || part.stick.iter().any(|&level| level > MAX_IDLE_STICK)
+            })
+        {
+            return Err(
+                "Learned movement was not neutral during measured stillness. No settings changed."
+                    .into(),
+            );
+        }
+        if params.pace_cadence_weight > 0.0 {
+            let mut reference = combined::without_learned(&params);
+            reference.speed_scale = params.sprint_reference_scale;
+            let reference = replay(data, &reference);
+            for held in [false, true] {
+                let target = STAGES[FINE].target;
+                let before = (reference.levels(held)[FINE] - target).abs();
+                let after = (result.levels(held)[FINE] - target).abs();
+                if !before.is_finite() || !after.is_finite() || after > before + 0.005 {
+                    return Err(
+                        "Cadence assistance reduced fine movement accuracy. No settings changed."
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
     eprintln!("Selected params: {:?}", params);
     let stop_response_seconds = stop_response(data, &params, (noise + 5.0).max(5.0))?;
-    let final_replay = replay(data, &params);
-    let (sprint_walk_fraction, sprint_run_fraction) = sprint_duty(&final_replay, true);
-    let (training_walk, training_run) = sprint_duty(&final_replay, false);
+    let (sprint_walk_fraction, sprint_run_fraction) = sprint_duty(&result, true);
+    let (training_walk, training_run) = sprint_duty(&result, false);
 
     if training_walk > MAX_WALK_SPRINT_DUTY || training_run < MIN_RUN_SPRINT_DUTY {
         return Err(format!(
@@ -945,6 +1129,7 @@ fn qualify_pace_candidate(
 struct PaceCandidate {
     score: f64,
     params: Params,
+    #[cfg(test)]
     replay: Replay,
     sprint_cutoff: f64,
 }
@@ -955,11 +1140,26 @@ struct RejectedPaceCandidate {
     levels: String,
 }
 
+#[cfg(test)]
 fn select_pace_candidate(
     data: &[Recorded],
     base: &Params,
     deadzones: [f32; 3],
 ) -> (Option<PaceCandidate>, Option<RejectedPaceCandidate>) {
+    let (best, rejected, _) = select_pace_candidates(data, base, deadzones);
+    (best, rejected)
+}
+
+fn select_pace_candidates(
+    data: &[Recorded],
+    base: &Params,
+    deadzones: [f32; 3],
+) -> (
+    Option<PaceCandidate>,
+    Option<RejectedPaceCandidate>,
+    Option<(f64, Params)>,
+) {
+    let mut optical: Option<(f64, Params)> = None;
     let mut best: Option<PaceCandidate> = None;
     let mut best_unqualified: Option<RejectedPaceCandidate> = None;
 
@@ -993,14 +1193,29 @@ fn select_pace_candidate(
                     if !score.is_finite() {
                         continue;
                     }
+                    // Preserve a pace-only reference even when brisk and run optical
+                    // magnitudes overlap; the cadence feature must earn separation.
+                    if combined::optical_reference_ok(&result)
+                        && optical.as_ref().is_none_or(|(cost, _)| score < *cost)
+                    {
+                        optical = Some((score, candidate.clone()));
+                    }
                     // Select only from candidates that meet progression, idle and sprint
                     // criteria on TRAINING data. Never search on held-out observations.
-                    match pace_check(&result, false).and_then(|_| sprint_cutoff(&result)) {
-                        Ok(cutoff) if best.as_ref().is_none_or(|b| score < b.score) => {
+                    if best.as_ref().is_some_and(|b| score >= b.score) {
+                        continue;
+                    }
+                    match pace_check(&result, false)
+                        .and_then(|_| training_sprint_candidate(data, &candidate, &result))
+                    {
+                        Ok((params, training_replay, cutoff)) => {
+                            #[cfg(not(test))]
+                            let _ = training_replay;
                             best = Some(PaceCandidate {
                                 score,
-                                params: candidate.clone(),
-                                replay: result,
+                                params,
+                                #[cfg(test)]
+                                replay: training_replay,
                                 sprint_cutoff: cutoff,
                             });
                         }
@@ -1019,7 +1234,7 @@ fn select_pace_candidate(
             }
         }
     }
-    (best, best_unqualified)
+    (best, best_unqualified, optical)
 }
 
 pub const SHOE_STEERING_KEYS: [&str; 6] = [
@@ -1081,7 +1296,7 @@ pub fn fit_shoe_steering(run: &Run, profile: &Params) -> Result<[f32; 6], String
     let mut pace: [Vec<f64>; 7] = std::array::from_fn(|_| Vec::new());
 
     for r in &run.samples {
-        model.update_at(&r.sample, &base);
+        model.update_at(&r.sample_for(&base), &base);
 
         if r.second >= 1.0 && r.second < 5.0 {
             pace[r.stage].push(model.unscaled_gait_pace(&base));
@@ -1202,7 +1417,7 @@ fn evaluate_shoe_steering(
         std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
 
     for record in samples {
-        model.update_at(&record.sample, &params);
+        model.update_at(&record.sample_for(&params), &params);
 
         if record.second < 1.0 {
             continue;
@@ -1250,10 +1465,11 @@ fn fit_forward_shoe_biases(samples: &[Recorded]) -> Result<[[f32; 2]; 2], String
                 continue;
             }
 
+            let sample = record.gait_sample();
             let (grounded, foot) = if side == 0 {
-                (record.sample.gl, record.sample.left)
+                (sample.gl, sample.left)
             } else {
-                (record.sample.gr, record.sample.right)
+                (sample.gr, sample.right)
             };
 
             if let (true, Some((a, b))) = (grounded, foot) {

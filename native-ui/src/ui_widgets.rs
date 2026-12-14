@@ -287,7 +287,7 @@ mod display_tests {
         let mut value = 0.0;
         let mut render = |events| {
             let mut response = None;
-            let _ = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -302,6 +302,8 @@ mod display_tests {
                     });
                 },
             );
+            // This input-only test has no texture painter.
+            output.textures_delta.clear();
             response.unwrap()
         };
         let pos = render(vec![]).rect.center();

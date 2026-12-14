@@ -9,6 +9,7 @@ cp "$source_root/run" "$root/run"
 mkdir -p "$root/native-ui/target/release" "$root/cpp-native/bin"
 export XDG_CONFIG_HOME="$root/config"
 export MOCK_DIR="$root"
+unset APPIMAGE APPDIR KATWALK_APPIMAGE
 
 cat > "$root/mock" <<'EOF'
 #!/usr/bin/env bash
@@ -17,21 +18,37 @@ set -eu
 case "$0" in
     */katwalk-ui)
         role=app
-        other=overlay
+        ;;
+    */katwalk-gamepad)
+        role=gamepad
         ;;
     *)
         role=overlay
-        other=app
         ;;
 esac
 
-trap 'printf "stopped\n" > "$MOCK_DIR/$role.stopped"; exit 0' INT TERM
+stop() {
+    printf 'stopping\n' > "$MOCK_DIR/$role.stopping"
+    if [[ ${HOLD_STOP_ROLE:-} == "$role" ]]; then
+        while [[ ! -e "$MOCK_DIR/release-stop" ]]; do sleep .01; done
+    fi
+    printf 'stopped\n' > "$MOCK_DIR/$role.stopped"
+    exit 0
+}
+trap stop INT TERM
+if [[ "$role" == app ]]; then
+    printf '%s' "${KATWALK_APPIMAGE:-}" > "$MOCK_DIR/advertised"
+fi
 printf 'ready\n' > "$MOCK_DIR/$role.ready"
 
-while [[ ! -f "$MOCK_DIR/$other.ready" ]]; do
+while [[ ! -f "$MOCK_DIR/app.ready" || ! -f "$MOCK_DIR/overlay.ready" ||
+         ( ${KATWALK_OUTPUT_MODE:-} == gamepad && ! -f "$MOCK_DIR/gamepad.ready" ) ]]; do
     sleep .01
 done
 
+if [[ "${RESTART_ROLE:-}" == "$role" ]]; then
+    exit 76
+fi
 if [[ "${FAIL_ROLE:-}" == "$role" ]]; then
     exit 17
 fi
@@ -110,6 +127,125 @@ expect_failure 1 'device ownership lock unavailable:' env PATH="$root/path" "$BA
 [[ ! -e "$root/app.ready" && ! -e "$root/overlay.ready" ]]
 
 echo "Launcher exit propagation, sibling shutdown, existing-owner refusal and prerequisites: PASS"
+
+# Restart tests use the real launcher and a harmless executable in a path with spaces.
+install -m 755 "$root/mock" "$root/cpp-native/bin/katwalk-gamepad"
+image="$root/installed image.AppImage"
+cat > "$image" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ -f "$MOCK_DIR/overlay.stopped" ]]
+if [[ "$1" == --gamepad ]]; then [[ -f "$MOCK_DIR/gamepad.stopped" ]]; fi
+[[ $# == 1 && $(pwd -P) == / ]]
+[[ ! -v APPIMAGE && ! -v APPDIR && ! -v ARGV0 && ! -v OWD &&
+   ! -v APPIMAGE_EXTRACT_AND_RUN && ! -v APPIMAGE_TEST_STALE &&
+   ! -v KATWALK_APPIMAGE && ! -v KATWALK_OUTPUT_MODE ]]
+printf '%s\n' "$1" > "$MOCK_DIR/restarted"
+EOF
+chmod 755 "$image"
+
+clear_restart_case() {
+    rm -f "$root/"*.ready "$root/"*.stopped "$root/"*.stopping \
+        "$root/restarted" "$root/release-stop" "$root/advertised"
+}
+
+wait_for_file() {
+    local attempt
+    for ((attempt=0; attempt<300; attempt++)); do
+        [[ -f "$1" ]] && return 0
+        sleep .01
+    done
+    printf 'Timed out waiting for %s\n' "$1" >&2
+    return 1
+}
+
+# Source launch must not advertise or restart an inherited installed path.
+clear_restart_case
+result=0
+APPDIR="$root" APPIMAGE="$image" KATWALK_APPIMAGE="$image" RESTART_ROLE=app \
+    timeout --kill-after=2s 8s bash "$root/run" || result=$?
+[[ "$result" == 76 && ! -e "$root/restarted" && -f "$root/overlay.stopped" &&
+   -f "$root/advertised" && ! -s "$root/advertised" ]]
+
+# CI checks the public launcher independently of the private packaging checkout.
+# Use the real AppRun when present, and an equivalent minimal advertisement fixture otherwise.
+if [[ -f "$source_root/packaging/AppRun" ]]; then
+    install -m 755 "$source_root/packaging/AppRun" "$root/AppRun"
+elif [[ -n ${KATWALK_TEST_APPRUN:-} ]]; then
+    install -m 755 "$KATWALK_TEST_APPRUN" "$root/AppRun"
+else
+    cat > "$root/AppRun" <<'EOF'
+#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+export KATWALK_APPIMAGE="$APPIMAGE"
+exec ./run "$@"
+EOF
+    chmod 755 "$root/AppRun"
+fi
+
+run_packaged() {
+    env APPDIR="$root" APPIMAGE="$image" ARGV0=stale OWD=stale \
+        APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGE_TEST_STALE=1 \
+        timeout --kill-after=2s 8s "$root/AppRun" "$@"
+}
+
+for mode in --vr --gamepad; do
+    clear_restart_case
+    RESTART_ROLE=app run_packaged "$mode"
+    wait_for_file "$root/restarted"
+    [[ $(cat "$root/restarted") == "$mode" && $(cat "$root/advertised") == "$image" ]]
+done
+
+for role in overlay gamepad; do
+    clear_restart_case
+    result=0
+    RESTART_ROLE="$role" run_packaged --gamepad || result=$?
+    [[ "$result" == 76 && ! -e "$root/restarted" && -f "$root/app.stopped" ]]
+done
+
+# Reject symlink targets, including a valid-looking inherited restart marker.
+clear_restart_case
+ln -s "$image" "$root/linked.AppImage"
+result=0
+APPDIR="$root" APPIMAGE="$root/linked.AppImage" KATWALK_APPIMAGE="$root/linked.AppImage" \
+    RESTART_ROLE=app timeout --kill-after=2s 8s bash "$root/run" || result=$?
+[[ "$result" == 76 && ! -e "$root/restarted" && ! -s "$root/advertised" ]]
+
+# An extracted AppDir without the original runtime path cannot self-update.
+clear_restart_case
+result=0
+env -u APPIMAGE APPDIR="$root" KATWALK_APPIMAGE="$image" RESTART_ROLE=app \
+    timeout --kill-after=2s 8s bash "$root/run" || result=$?
+[[ "$result" == 76 && ! -e "$root/restarted" && ! -s "$root/advertised" ]]
+
+# Check the installed path again after teardown, not only at startup.
+clear_restart_case
+env APPDIR="$root" APPIMAGE="$image" KATWALK_APPIMAGE="$image" \
+    RESTART_ROLE=app HOLD_STOP_ROLE=overlay bash "$root/run" --gamepad &
+launcher=$!
+wait_for_file "$root/overlay.stopping"
+chmod 777 "$image"
+touch "$root/release-stop"
+result=0
+wait "$launcher" || result=$?
+chmod 755 "$image"
+[[ "$result" == 76 && ! -e "$root/restarted" && -f "$root/overlay.stopped" &&
+   -f "$root/gamepad.stopped" ]]
+
+# A signal during restart teardown cancels the request, but must still reap both children.
+clear_restart_case
+env APPDIR="$root" APPIMAGE="$image" KATWALK_APPIMAGE="$image" \
+    RESTART_ROLE=app HOLD_STOP_ROLE=overlay bash "$root/run" --gamepad &
+launcher=$!
+wait_for_file "$root/overlay.stopping"
+kill -TERM "$launcher"
+touch "$root/release-stop"
+result=0
+wait "$launcher" || result=$?
+[[ "$result" == 143 && ! -e "$root/restarted" && -f "$root/overlay.stopped" &&
+   -f "$root/gamepad.stopped" ]]
+
+echo "Packaged restart ordering, output mode, stale environment, source/symlink refusal and signal cancellation: PASS"
 
 # Use the actual installers, with a disposable HOME/data directory and mock registration.
 export HOME="$root/home"
