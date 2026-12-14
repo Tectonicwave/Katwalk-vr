@@ -83,8 +83,8 @@ class PosePublisher {
         kat::safety::UniqueFd file(
             ::openat(directory.get(), "poses_openvr",
                      O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
-        if (!file || ::fstat(file.get(), &info) || !S_ISREG(info.st_mode) || info.st_uid != getuid() ||
-            info.st_nlink != 1 || (info.st_mode & 0022))
+        if (!file || ::fstat(file.get(), &info) || !S_ISREG(info.st_mode) ||
+            info.st_uid != getuid() || info.st_nlink != 1 || (info.st_mode & 0022))
             return false;
 
         if (::ftruncate(file.get(), sizeof(KatPoses)))
@@ -105,6 +105,7 @@ class Treadmill final : public ITrackedDeviceServerDriver {
     explicit Treadmill(std::vector<std::string> paths = kat::vr_input_paths(),
                        std::string status_dir = "/tmp/katwalk")
         : input_(std::move(paths)), status_("openvr", std::move(status_dir)) {}
+
     static constexpr const char* serial = "katwalk-linux-Treadmill";
 
     EVRInitError Activate(uint32_t id) override {
@@ -205,10 +206,9 @@ class Treadmill final : public ITrackedDeviceServerDriver {
 
     bool create_input_components(PropertyContainerHandle_t container) {
         const auto create_scalar = [&](const char* path, VRInputComponentHandle_t& handle) {
-            return VRDriverInput()->CreateScalarComponent(container, path, &handle,
-                                                          VRScalarType_Absolute,
-                                                          VRScalarUnits_NormalizedTwoSided) ==
-                       VRInputError_None &&
+            return VRDriverInput()->CreateScalarComponent(
+                       container, path, &handle, VRScalarType_Absolute,
+                       VRScalarUnits_NormalizedTwoSided) == VRInputError_None &&
                    handle != k_ulInvalidInputComponentHandle;
         };
         const auto create_boolean = [&](const char* path, VRInputComponentHandle_t& handle) {
@@ -217,8 +217,7 @@ class Treadmill final : public ITrackedDeviceServerDriver {
                    handle != k_ulInvalidInputComponentHandle;
         };
 
-        return create_scalar("/input/joystick/x", x_) &&
-               create_scalar("/input/joystick/y", y_) &&
+        return create_scalar("/input/joystick/x", x_) && create_scalar("/input/joystick/y", y_) &&
                create_boolean("/input/joystick/touch", touch_) &&
                create_boolean("/input/joystick/click", click_);
     }
@@ -263,6 +262,7 @@ class Provider final : public IServerTrackedDeviceProvider {
     explicit Provider(std::vector<std::string> paths = kat::vr_input_paths(),
                       std::string directory = "/tmp/katwalk")
         : device_(std::move(paths), directory), poses_(std::move(directory)) {}
+
     EVRInitError Init(IVRDriverContext* ctx) override {
         if (!ctx)
             return VRInitError_Init_InterfaceNotFound;
@@ -323,6 +323,7 @@ class Provider final : public IServerTrackedDeviceProvider {
     PosePublisher poses_;
     bool standby_ = false;
 };
+
 Provider provider;
 
 } // namespace

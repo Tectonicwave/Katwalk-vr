@@ -2,16 +2,34 @@
 # Install supported VR output integrations without replacing an existing runtime.
 set -euo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+for tool in dirname mkdir mktemp install mv rm cat; do
+    if ! type -P "$tool" >/dev/null; then
+        echo "VR installer requires $tool (GNU coreutils); install it and retry." >&2
+        exit 1
+    fi
+done
+script_dir=$(dirname -- "${BASH_SOURCE[0]}")
+cd -- "$script_dir"
+: "${HOME:?HOME must be set to locate SteamVR}"
 
 steamvr=no
+steamvr_dir=
 
 for steam in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"; do
-    if [[ -x "$steam/steamapps/common/SteamVR/bin/vrpathreg.sh" ]]; then
+    runtime="$steam/steamapps/common/SteamVR"
+    if [[ -f "$runtime/bin/vrpathreg.sh" && -x "$runtime/bin/vrpathreg.sh" ]]; then
         steamvr=yes
         break
     fi
+    if [[ -d "$runtime" ]]; then
+        steamvr_dir="$runtime"
+    fi
 done
+
+if [[ "$steamvr" == no && -n "$steamvr_dir" ]]; then
+    echo "SteamVR found at $steamvr_dir, but bin/vrpathreg.sh is missing or not executable. Repair SteamVR and retry." >&2
+    exit 1
+fi
 
 if [[ ! -f openxr-driver/bin/libkatwalk_xr_layer.so ]]; then
     echo "Build the OpenXR layer first: make -C openxr-driver" >&2
@@ -22,13 +40,32 @@ if [[ "$steamvr" == yes && ! -f openvr-driver/katwalk/bin/linux64/driver_katwalk
     echo "Build the SteamVR driver first: make -C openvr-driver" >&2
     exit 1
 fi
+if [[ "$steamvr" == yes && ! -f openvr-driver/katwalk/driver.vrdrivermanifest ]]; then
+    echo "SteamVR driver manifest missing: openvr-driver/katwalk/driver.vrdrivermanifest. Restore the source tree." >&2
+    exit 1
+fi
+
+if [[ ! -f openxr-driver/install.sh || ! -x openxr-driver/install.sh ]]; then
+    echo "OpenXR installer missing or not executable: openxr-driver/install.sh" >&2
+    exit 1
+fi
+if [[ "$steamvr" == yes && ( ! -f openvr-driver/install.sh || ! -x openvr-driver/install.sh ) ]]; then
+    echo "SteamVR installer missing or not executable: openvr-driver/install.sh" >&2
+    exit 1
+fi
 
 ./openxr-driver/install.sh
 
 if [[ "$steamvr" == yes ]]; then
-    ./openvr-driver/install.sh
+    if ./openvr-driver/install.sh; then
+        :
+    else
+        status=$?
+        echo "OpenXR layer installed, but SteamVR registration failed. Resolve the error and rerun ./install-vr." >&2
+        exit "$status"
+    fi
 else
-    echo "SteamVR not detected; installed OpenXR only."
+    echo "SteamVR not detected in standard native Steam locations; installed OpenXR only."
 fi
 
 echo "Existing headset runtime selection is unchanged. Restart games/SteamVR when safe."

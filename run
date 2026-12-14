@@ -3,8 +3,6 @@
 # Works with any OpenXR runtime (WiVRn, Monado, SteamVR-OpenXR) - the overlay appears inside
 # whatever OpenXR game you launch. One-time setup (native builds, udev rules, layer install) is in the
 # README. Ctrl-C stops BOTH cleanly (the app sleeps the device) before the prompt returns.
-cd "$(dirname "$0")" || exit 1
-
 case "${1:-}" in
     ""|--vr)
         mode=vr
@@ -27,6 +25,27 @@ if (( $# > 1 )); then
     exit 2
 fi
 
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+    echo "KatWalk launcher requires Bash 5.1 or newer (wait -n -p)." >&2
+    exit 1
+fi
+for tool in dirname mkdir env true flock; do
+    if ! type -P "$tool" >/dev/null; then
+        case "$tool" in
+            flock) package=util-linux ;;
+            *) package='GNU coreutils' ;;
+        esac
+        echo "KatWalk launcher requires $tool ($package); install it and retry." >&2
+        exit 1
+    fi
+done
+if ! env --default-signal=INT,TERM true >/dev/null 2>&1; then
+    echo "KatWalk launcher requires GNU coreutils env with --default-signal support." >&2
+    exit 1
+fi
+script_dir=$(dirname -- "${BASH_SOURCE[0]}") || exit 1
+cd -- "$script_dir" || exit 1
+
 export KATWALK_OUTPUT_MODE="$mode"
 GAMEPAD=cpp-native/bin/katwalk-gamepad
 if [[ "$mode" == gamepad && ! -x "$GAMEPAD" ]]; then
@@ -36,14 +55,14 @@ fi
 
 OVERLAY=cpp-native/bin/katwalk-overlay
 if [ ! -x "$OVERLAY" ]; then
-    echo "Native C++ overlay not built. Build it with:"
-    echo "  make -C cpp-native -j3"
+    echo "Native C++ overlay not built. Build it with:" >&2
+    echo "  make -C cpp-native -j3" >&2
     exit 1
 fi
 
 APP=native-ui/target/release/katwalk-ui
 if [ ! -x "$APP" ]; then
-    echo "Native UI not built. Build it with: cargo build --release --manifest-path native-ui/Cargo.toml"
+    echo "Native UI not built. Build it with: cargo build --locked --release --manifest-path native-ui/Cargo.toml" >&2
     exit 1
 fi
 
@@ -51,8 +70,14 @@ fi
 # The UI itself still takes this lock; this preflight is not the ownership guard.
 config="${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}/katwalk"
 mkdir -p "$config" || exit 1
-if ! flock -n "$config/ui.lock" true; then
-    echo "KatWalk already running (or device ownership lock unavailable)." >&2
+lock_status=0
+flock -n -E 75 "$config/ui.lock" true || lock_status=$?
+if (( lock_status != 0 )); then
+    if (( lock_status == 75 )); then
+        echo "KatWalk already running (device ownership lock held)." >&2
+    else
+        echo "KatWalk device ownership lock unavailable: $config/ui.lock (flock exit $lock_status)." >&2
+    fi
     exit 1
 fi
 

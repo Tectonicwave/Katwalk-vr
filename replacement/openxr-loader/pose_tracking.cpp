@@ -4,25 +4,26 @@
 
 namespace tracking {
 std::optional<Matrix> matrix(const XrSpaceLocation& location) noexcept {
-    constexpr auto required = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT
-                            | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    constexpr auto required =
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
     if ((location.locationFlags & required) != required)
         return {};
     const auto& q = location.pose.orientation;
     const auto& p = location.pose.position;
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return {};
-    const double length = std::hypot(std::hypot(double(q.x), double(q.y)),
-                                     std::hypot(double(q.z), double(q.w)));
+    const double length =
+        std::hypot(std::hypot(double(q.x), double(q.y)), std::hypot(double(q.z), double(q.w)));
     if (!std::isfinite(length) || std::abs(length - 1.0) > 0.01)
         return {};
     const double x = q.x / length, y = q.y / length;
     const double z = q.z / length, w = q.w / length;
-    return Matrix{
-        float(1 - 2 * (y*y + z*z)), float(2 * (x*y - z*w)), float(2 * (x*z + y*w)), p.x,
-        float(2 * (x*y + z*w)), float(1 - 2 * (x*x + z*z)), float(2 * (y*z - x*w)), p.y,
-        float(2 * (x*z - y*w)), float(2 * (y*z + x*w)), float(1 - 2 * (x*x + y*y)), p.z
-    };
+    return Matrix{float(1 - 2 * (y * y + z * z)), float(2 * (x * y - z * w)),
+                  float(2 * (x * z + y * w)),     p.x,
+                  float(2 * (x * y + z * w)),     float(1 - 2 * (x * x + z * z)),
+                  float(2 * (y * z - x * w)),     p.y,
+                  float(2 * (x * z - y * w)),     float(2 * (y * z + x * w)),
+                  float(1 - 2 * (x * x + y * y)), p.z};
 }
 
 bool Spaces::initialize(XrSession session, PFN_xrCreateReferenceSpace create,

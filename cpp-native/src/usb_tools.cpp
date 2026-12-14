@@ -3,6 +3,7 @@
 #include "usb_tools.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cctype>
 #include <chrono>
@@ -96,6 +97,21 @@ std::string usbfs_path_from_sysfs(const fs::path& device_path) {
     return usbfs_path(bus, device);
 }
 
+bool legacy_sleep_product(const std::string& pid) {
+    return legacy_receiver_product(pid) || pid == "BF12" || pid == "BF13";
+}
+
+bool legacy_sleep_descriptor(std::span<const std::uint8_t> descriptor) {
+    if (descriptor.size() != USB_DT_DEVICE_SIZE || descriptor[0] != USB_DT_DEVICE_SIZE ||
+        descriptor[1] != USB_DT_DEVICE || descriptor[8] != 0xf4 || descriptor[9] != 0xc4)
+        return false;
+    const auto product =
+        static_cast<unsigned>(descriptor[10]) | (static_cast<unsigned>(descriptor[11]) << 8);
+    return product == KATWALK_PID_RECEIVER || product == KATWALK_PID_C2_RECEIVER ||
+           product == KATWALK_PID_C2_RECEIVER_ALT || product == KATWALK_PID_BASE ||
+           product == 0xbf13u;
+}
+
 std::vector<std::string> scan_c4f4_usb_nodes(const fs::path& root = "/sys/bus/usb/devices") {
     std::error_code ec;
     fs::directory_iterator current(root, ec), end;
@@ -128,6 +144,10 @@ std::vector<std::string> scan_c4f4_usb_nodes(const fs::path& root = "/sys/bus/us
                                                 [](unsigned char c) { return std::isxdigit(c); }))
             throw std::runtime_error("Cannot read valid KATVR product ID from " +
                                      (entry / "idProduct").string());
+
+        if (!legacy_sleep_product(upper(product)))
+            throw std::runtime_error("USB sleep unsupported for KATVR PID " + product +
+                                     "; no interfaces detached");
 
         const std::string node = usbfs_path_from_sysfs(entry);
         struct stat st{};
@@ -553,6 +573,13 @@ OpenUsbDevice open_usb_device(const std::string& node) {
 
     require_usbfs_identity(S_ISCHR(actual.st_mode), expected.st_rdev, actual.st_rdev, node);
 
+    // usbfs read returns the device descriptor before any configuration data.
+    // Recheck the opened device itself before any detach or class request.
+    std::array<std::uint8_t, USB_DT_DEVICE_SIZE> descriptor{};
+    const auto count = ::read(fd.get(), descriptor.data(), descriptor.size());
+    if (count != static_cast<ssize_t>(descriptor.size()) || !legacy_sleep_descriptor(descriptor))
+        throw std::runtime_error("USB sleep unsupported or unreadable descriptor on " + node);
+
     return {node, std::move(fd)};
 }
 
@@ -720,6 +747,29 @@ static void test_usb_discovery(int& passed, const fs::path& temporary) {
 
     check_usb(passed, incomplete_usb_identity_rejected,
               "incomplete KATVR USB sysfs identity fails closed");
+
+    write_fixture(malformed_usb / "idProduct", "ffff");
+    bool unsupported = false;
+    try {
+        (void)scan_c4f4_usb_nodes(malformed_usb.parent_path());
+    } catch (const std::runtime_error& error) {
+        unsupported = std::string(error.what()).starts_with("USB sleep unsupported");
+    }
+    check_usb(passed, unsupported, "unsupported PID rejected before USB node access");
+
+    std::array<std::uint8_t, USB_DT_DEVICE_SIZE> descriptor{};
+    descriptor[0] = USB_DT_DEVICE_SIZE;
+    descriptor[1] = USB_DT_DEVICE;
+    descriptor[8] = 0xf4;
+    descriptor[9] = 0xc4;
+    descriptor[10] = 0x12;
+    descriptor[11] = 0x3f;
+    check_usb(passed, legacy_sleep_descriptor(descriptor), "legacy USB descriptor allowed");
+    descriptor[10] = 0xff;
+    descriptor[11] = 0xff;
+    check_usb(passed, !legacy_sleep_descriptor(descriptor), "unknown USB descriptor rejected");
+    check_usb(passed, !legacy_sleep_descriptor(std::span(descriptor).first(11)),
+              "truncated USB descriptor rejected");
 }
 
 static void test_hid_parent_mapping(int& passed, const fs::path& temporary) {
@@ -765,9 +815,11 @@ static void test_hid_parent_mapping(int& passed, const fs::path& temporary) {
     try {
         (void)scan_c4f4_usb_nodes(usb_device.parent_path());
     } catch (const std::runtime_error& error) {
-        invalid_device_rejected = std::string(error.what()).starts_with("Cannot read valid USB device number");
+        invalid_device_rejected =
+            std::string(error.what()).starts_with("Cannot read valid USB device number");
     }
-    check_usb(passed, invalid_device_rejected, "reject non-positive USB device number before opening a node");
+    check_usb(passed, invalid_device_rejected,
+              "reject non-positive USB device number before opening a node");
     write_fixture(usb_device / "devnum", "2");
 }
 
@@ -959,14 +1011,17 @@ static void test_formatting_and_duration(int& passed) {
 static void test_pid_parsing(int& passed) {
     check_usb(passed, parse_positive_pid("1") == 1 && parse_positive_pid("12345") == 12345,
               "PID parser accepts positive decimal IDs");
-    check_usb(passed, parse_positive_pid(std::to_string(std::numeric_limits<pid_t>::max())) ==
-                          std::numeric_limits<pid_t>::max(),
+    check_usb(passed,
+              parse_positive_pid(std::to_string(std::numeric_limits<pid_t>::max())) ==
+                  std::numeric_limits<pid_t>::max(),
               "PID parser accepts the largest representable ID");
-    check_usb(passed, !parse_positive_pid("0") && !parse_positive_pid("-1") &&
-                          !parse_positive_pid("") && !parse_positive_pid("12x"),
+    check_usb(passed,
+              !parse_positive_pid("0") && !parse_positive_pid("-1") && !parse_positive_pid("") &&
+                  !parse_positive_pid("12x"),
               "PID parser rejects missing, non-positive and partial IDs");
-    check_usb(passed, !parse_positive_pid(std::to_string(std::numeric_limits<pid_t>::max()) + "0") &&
-                          !parse_positive_pid("9999999999999999999999999999999999"),
+    check_usb(passed,
+              !parse_positive_pid(std::to_string(std::numeric_limits<pid_t>::max()) + "0") &&
+                  !parse_positive_pid("9999999999999999999999999999999999"),
               "PID parser rejects range and conversion overflow");
 }
 

@@ -80,6 +80,7 @@ class WalkInput {
   private:
     struct Source {
         explicit Source(std::string value) : path(std::move(value)) {}
+
         std::string path;
         safety::UniqueFd fd;
         KatInput frame{};

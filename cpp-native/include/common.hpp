@@ -2,6 +2,8 @@
 
 #include "nlohmann/system_json.hpp"
 #include "safety.hpp"
+#include "katwalk_session.h"
+#include "katwalk_protocol.h"
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -130,6 +132,16 @@ struct HidDevice {
     std::string role;
 };
 
+// Only known legacy interfaces may use their existing hardware commands.
+inline bool legacy_receiver_product(const std::string& pid) {
+    return pid == "3F12" || pid == "2F37" || pid == "3F37";
+}
+
+inline bool legacy_role_product(const std::string& role, const std::string& pid) {
+    return (role == "receiver" && legacy_receiver_product(pid)) ||
+           (role == "seat" && pid == "BF12") || (role == "armband" && pid == "BF13");
+}
+
 inline std::vector<HidDevice> scan_devices() {
     std::vector<HidDevice> result;
     std::error_code ec;
@@ -242,6 +254,11 @@ inline std::optional<HidDevice> resolve_device(const std::string& role,
     if (!pid.empty())
         for (const auto& d : devices)
             if (d.pid == pid)
+                return d;
+
+    if (role == "receiver")
+        for (const auto& d : devices)
+            if (legacy_receiver_product(d.pid))
                 return d;
 
     return std::nullopt;

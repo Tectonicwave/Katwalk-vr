@@ -42,11 +42,12 @@ ReadResult read_packet(const std::string& path) {
 
     struct stat metadata{};
     Packet first{}, second{};
-    const bool valid = fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode)
-        && metadata.st_uid == getuid() && metadata.st_size == static_cast<off_t>(first.size())
-        && pread(fd, first.data(), first.size(), 0) == static_cast<ssize_t>(first.size())
-        && pread(fd, second.data(), second.size(), 0) == static_cast<ssize_t>(second.size())
-        && first == second;
+    const bool valid =
+        fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_uid == getuid() &&
+        metadata.st_size == static_cast<off_t>(first.size()) &&
+        pread(fd, first.data(), first.size(), 0) == static_cast<ssize_t>(first.size()) &&
+        pread(fd, second.data(), second.size(), 0) == static_cast<ssize_t>(second.size()) &&
+        first == second;
     close(fd);
     return {false, valid ? std::optional<Packet>{first} : std::nullopt};
 }
@@ -55,8 +56,7 @@ ReadResult read_packet(const std::string& path) {
 SearchPaths input_paths() {
     const char* runtime = std::getenv("XDG_RUNTIME_DIR");
     return {runtime && *runtime == '/' ? std::string(runtime) + "/katwalk/input" : "",
-            "/run/user/" + std::to_string(getuid()) + "/katwalk/input",
-            "/tmp/katwalk/input"};
+            "/run/user/" + std::to_string(getuid()) + "/katwalk/input", "/tmp/katwalk/input"};
 }
 
 void InputReader::reset() noexcept {
@@ -82,13 +82,13 @@ std::optional<Axes> InputReader::sample(const SearchPaths& paths, Clock::time_po
         const Axes axes{scalar(word(packet, 0)), scalar(word(packet, 4))};
         const auto flags = word(packet, 8);
         const auto sequence = word(packet, 12);
-        if ((flags & gamepad_route) || !std::isfinite(axes.x) || !std::isfinite(axes.y)
-            || std::abs(axes.x) > 1 || std::abs(axes.y) > 1) {
+        if ((flags & gamepad_route) || !std::isfinite(axes.x) || !std::isfinite(axes.y) ||
+            std::abs(axes.x) > 1 || std::abs(axes.y) > 1) {
             reset();
             return {};
         }
-        if (path != source_ || !sequence_ || now < observed_at_
-            || now - observed_at_ > maximum_age) {
+        if (path != source_ || !sequence_ || now < observed_at_ ||
+            now - observed_at_ > maximum_age) {
             source_ = path;
             sequence_ = sequence;
             accepted_.reset();

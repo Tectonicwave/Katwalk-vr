@@ -1,5 +1,6 @@
 #pragma once
 #include <string_view>
+
 namespace kat {
 
 // Classify exact runtime-resolved input paths, not action names or substrings.

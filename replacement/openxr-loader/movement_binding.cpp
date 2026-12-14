@@ -11,8 +11,9 @@ constexpr std::string_view left = "/user/hand/left";
 std::string_view path_name(XrInstance instance, XrPath path, PFN_xrPathToString stringify,
                            std::array<char, XR_MAX_PATH_LENGTH>& buffer) {
     uint32_t size = 0;
-    if (stringify(instance, path, static_cast<uint32_t>(buffer.size()), &size, buffer.data()) != XR_SUCCESS
-        || size < 2 || size > buffer.size() || buffer[size - 1] != '\0')
+    if (stringify(instance, path, static_cast<uint32_t>(buffer.size()), &size, buffer.data()) !=
+            XR_SUCCESS ||
+        size < 2 || size > buffer.size() || buffer[size - 1] != '\0')
         return {};
     const std::string_view name(buffer.data(), size - 1);
     return name.find('\0') == std::string_view::npos ? name : std::string_view{};
@@ -43,8 +44,8 @@ Axis resolve_binding(XrInstance instance, XrSession session, const XrActionState
     if (!enumerate || !stringify)
         return Axis::none;
     std::array<char, XR_MAX_PATH_LENGTH> path{};
-    if (info.subactionPath != XR_NULL_PATH
-        && path_name(instance, info.subactionPath, stringify, path) != left)
+    if (info.subactionPath != XR_NULL_PATH &&
+        path_name(instance, info.subactionPath, stringify, path) != left)
         return Axis::none;
 
     XrBoundSourcesForActionEnumerateInfo query{};
@@ -54,14 +55,14 @@ Axis resolve_binding(XrInstance instance, XrSession session, const XrActionState
     if (enumerate(session, &query, 0, &count, nullptr) != XR_SUCCESS || count != 1)
         return Axis::none;
     XrPath source = XR_NULL_PATH;
-    if (enumerate(session, &query, 1, &count, &source) != XR_SUCCESS
-        || count != 1 || source == XR_NULL_PATH)
+    if (enumerate(session, &query, 1, &count, &source) != XR_SUCCESS || count != 1 ||
+        source == XR_NULL_PATH)
         return Axis::none;
     return classify(path_name(instance, source, stringify, path));
 }
 
 float stronger(float controller, float treadmill) noexcept {
-    return std::isfinite(controller) && std::abs(treadmill) > std::abs(controller)
-        ? treadmill : controller;
+    return std::isfinite(controller) && std::abs(treadmill) > std::abs(controller) ? treadmill
+                                                                                   : controller;
 }
 } // namespace movement

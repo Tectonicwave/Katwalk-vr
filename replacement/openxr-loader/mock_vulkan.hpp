@@ -1,4 +1,5 @@
 #pragma once
+
 struct MockVulkanState {
     int copies = 0;
     int submissions = 0;
@@ -8,4 +9,5 @@ struct MockVulkanState {
     bool fail_submit = false;
     bool fail_allocation = false;
 };
+
 using MockStateFunction = MockVulkanState* (*)();

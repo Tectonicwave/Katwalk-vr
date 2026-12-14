@@ -42,8 +42,8 @@ inline int select_host_memory(const VkPhysicalDeviceMemoryProperties& properties
         return -1;
     };
 
-    const int coherent = find(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const int coherent =
+        find(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (coherent >= 0 || policy == HostMemoryPolicy::coherent_readback)
         return coherent;
 
@@ -62,8 +62,8 @@ inline VkBufferImageCopy hud_copy_region(uint32_t width, uint32_t height) {
 }
 
 inline VkImageMemoryBarrier hud_image_barrier(VkImage image, VkAccessFlags source_access,
-                                             VkAccessFlags destination_access,
-                                             VkImageLayout old_layout, VkImageLayout new_layout) {
+                                              VkAccessFlags destination_access,
+                                              VkImageLayout old_layout, VkImageLayout new_layout) {
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.srcAccessMask = source_access;

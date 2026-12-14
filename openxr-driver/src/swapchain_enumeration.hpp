@@ -12,7 +12,7 @@ enum class SwapchainEnumeration { complete, count_failed, values_failed };
 // count beyond capacity or expose partially returned data to the caller.
 template <typename Value, typename Enumerate>
 SwapchainEnumeration enumerate_swapchain_values(Enumerate enumerate, const Value& initial,
-                                               std::vector<Value>& output) {
+                                                std::vector<Value>& output) {
     uint32_t capacity = 0;
     if (!enumerate(0, &capacity, nullptr) || capacity == 0)
         return SwapchainEnumeration::count_failed;

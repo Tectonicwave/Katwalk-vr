@@ -63,6 +63,7 @@ namespace {
 
 // Diagnostics
 std::mutex g_logmtx;
+
 void layer_log(const std::string& msg) {
     static kat::safety::UniqueFile f;
     static bool tried = false;
@@ -140,6 +141,7 @@ struct Dispatch {
     XrPath rightHand = XR_NULL_PATH;
     XrPath leftHand = XR_NULL_PATH;
 };
+
 Dispatch g;
 std::mutex g_mtx;
 // The presence of KATWALK_NO_HUD disables HUD rendering; read at instance creation.
@@ -332,7 +334,7 @@ struct State {
     bool swapchainImageAcquired = false;
     bool swapchainImageWaited = false;
     uint32_t acquiredImageIndex = 0;
-    XrSpace viewSpace = XR_NULL_HANDLE;  // head space, used for the facing-gate math
+    XrSpace viewSpace = XR_NULL_HANDLE; // head space, used for the facing-gate math
     // Submit in local space so runtime reprojection follows the world-space pose.
     XrSpace localSpace = XR_NULL_HANDLE;
     XrSwapchain swapchain = XR_NULL_HANDLE;
@@ -348,10 +350,10 @@ std::mutex g_hmtx;
 // Hand poses and laser input use a separate action set.
 struct HandState {
     XrActionSet actionSet = XR_NULL_HANDLE;
-    XrAction gripPose = XR_NULL_HANDLE;             // panel anchor
-    XrAction aimPose = XR_NULL_HANDLE;              // laser ray (pointing hand)
-    XrAction trigBool = XR_NULL_HANDLE;             // laser click (taps)
-    XrAction sqzBool = XR_NULL_HANDLE;              // laser secondary (reserved)
+    XrAction gripPose = XR_NULL_HANDLE;                      // panel anchor
+    XrAction aimPose = XR_NULL_HANDLE;                       // laser ray (pointing hand)
+    XrAction trigBool = XR_NULL_HANDLE;                      // laser click (taps)
+    XrAction sqzBool = XR_NULL_HANDLE;                       // laser secondary (reserved)
     XrPath hands[hand_count] = {XR_NULL_PATH, XR_NULL_PATH}; // /user/hand/left, /user/hand/right
     XrSpace gripSpace[hand_count] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrSpace aimSpace[hand_count] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
@@ -364,6 +366,7 @@ struct HandState {
     bool dragging = false; // panel is riding the pointing hand (grip held)
     XrPosef dragOff{};     // panel pose relative to the pointing hand's aim pose
 };
+
 HandState g_hand;
 std::atomic<uint32_t> g_syncCalls{0}; // xrSyncActions passing through us (staleness diagnosis)
 
@@ -380,6 +383,7 @@ struct HudCfg {
     int always = 0;                      // 1 = ignore the gate (placement tuning aid)
     int locked = 0;                      // 1 = refuse drag-to-move (SETUP lock button)
 };
+
 HudCfg g_cfg;
 
 // Preserve the configuration's existing zero/nonzero hand selection.
@@ -652,8 +656,8 @@ void makeTestPattern(uint8_t* px, bool bgra) {
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             uint8_t r = 12, g = 16, b = 25; // panel bg
-            if (x < border_pixels || y < border_pixels ||
-                x >= W - border_pixels || y >= H - border_pixels) {
+            if (x < border_pixels || y < border_pixels || x >= W - border_pixels ||
+                y >= H - border_pixels) {
                 r = 34;
                 g = 211;
                 b = 238;
@@ -1276,9 +1280,9 @@ bool createHudSwapchain(XrSession s, bool& debug_readback) {
     std::vector<XrSwapchainImageVulkanKHR> images;
     const auto enumerate = [&](uint32_t capacity, uint32_t* count,
                                XrSwapchainImageVulkanKHR* values) {
-        return g.nextEnumSwImages &&
-               XR_SUCCEEDED(g.nextEnumSwImages(g_h.swapchain, capacity, count,
-                   reinterpret_cast<XrSwapchainImageBaseHeader*>(values)));
+        return g.nextEnumSwImages && XR_SUCCEEDED(g.nextEnumSwImages(
+                                         g_h.swapchain, capacity, count,
+                                         reinterpret_cast<XrSwapchainImageBaseHeader*>(values)));
     };
     const auto result = kat::enumerate_swapchain_values(
         enumerate, XrSwapchainImageVulkanKHR{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR}, images);
@@ -1333,8 +1337,8 @@ bool createHudStaging() {
     if (!createHudBuffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, g_h.staging))
         return false;
 
-    const auto memory = allocateHudBufferMemory(g_h.staging, g_h.stagingMem,
-                                                kat::HostMemoryPolicy::upload);
+    const auto memory =
+        allocateHudBufferMemory(g_h.staging, g_h.stagingMem, kat::HostMemoryPolicy::upload);
     if (memory == HostBufferMemoryResult::no_memory)
         layer_log("HUD: no host-visible memory");
     if (memory != HostBufferMemoryResult::complete)
@@ -1429,10 +1433,9 @@ QueueOperationResult uploadTo(VkImage img) {
     if (!beginHudCommands())
         return QueueOperationResult::safe_failure;
 
-    const auto toDst = kat::hud_image_barrier(
-        img, 0,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const auto toDst =
+        kat::hud_image_barrier(img, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     g_h.vk.CmdPipelineBarrier(g_h.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
 
@@ -1441,9 +1444,8 @@ QueueOperationResult uploadTo(VkImage img) {
                                 &region);
 
     const auto toRead = kat::hud_image_barrier(
-        img, VK_ACCESS_TRANSFER_WRITE_BIT,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     g_h.vk.CmdPipelineBarrier(g_h.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
                               nullptr, 1, &toRead);
@@ -1653,9 +1655,9 @@ QueueOperationResult readbackDump(VkImage img) {
         img, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    g_h.vk.CmdPipelineBarrier(g_h.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+    g_h.vk.CmdPipelineBarrier(
+        g_h.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
 
     const auto region = kat::hud_copy_region(KATWALK_HUD_W, KATWALK_HUD_H);
     g_h.vk.CmdCopyImageToBuffer(g_h.cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_h.readback, 1,
@@ -1674,9 +1676,8 @@ QueueOperationResult readbackDump(VkImage img) {
                               0, 0, nullptr, 1, &hostRead, 0, nullptr);
 
     const auto back = kat::hud_image_barrier(
-        img, VK_ACCESS_TRANSFER_READ_BIT,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        img, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     g_h.vk.CmdPipelineBarrier(g_h.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
                               nullptr, 1, &back);
@@ -1795,8 +1796,7 @@ bool updateHudImage() {
         const QueueOperationResult dump = readbackDump(g_h.images[image_index]);
         if (dump == QueueOperationResult::pending_failure) {
             g_h.failed = true;
-            layer_log(
-                "HUD: readback completion is unconfirmed; retaining image and disabling HUD");
+            layer_log("HUD: readback completion is unconfirmed; retaining image and disabling HUD");
             return false;
         }
         if (dump == QueueOperationResult::safe_failure) {
@@ -1829,16 +1829,14 @@ LaserHit intersectHudPanel(const XrPosef& panelW, const XrSpaceLocation& la) {
     XrVector3f an = qrot(panelW.orientation, {0, 0, 1});
     XrVector3f ro = la.pose.position;
     XrVector3f rd = qrot(la.pose.orientation, {0, 0, -1}); // aim ray = -Z
-    XrVector3f rel{panelW.position.x - ro.x, panelW.position.y - ro.y,
-                   panelW.position.z - ro.z};
+    XrVector3f rel{panelW.position.x - ro.x, panelW.position.y - ro.y, panelW.position.z - ro.z};
     float denom = rd.x * an.x + rd.y * an.y + rd.z * an.z;
     LaserHit hit_result;
     if (std::fabs(denom) > ray_parallel_epsilon) {
         float t = (rel.x * an.x + rel.y * an.y + rel.z * an.z) / denom;
         // In front of the hand, within reach.
         if (t > min_laser_distance_m && t < max_laser_distance_m) {
-            XrVector3f hit{ro.x + rd.x * t - panelW.position.x,
-                           ro.y + rd.y * t - panelW.position.y,
+            XrVector3f hit{ro.x + rd.x * t - panelW.position.x, ro.y + rd.y * t - panelW.position.y,
                            ro.z + rd.z * t - panelW.position.z};
             float hw = g_cfg.width * 0.5f;
             float hh = hw * (float)KATWALK_HUD_H / (float)KATWALK_HUD_W;
@@ -1855,14 +1853,13 @@ LaserHit intersectHudPanel(const XrPosef& panelW, const XrSpaceLocation& la) {
     return hit_result;
 }
 
-void updateHudDrag(bool sqz, uint32_t onPanel, const XrPosef& panelW,
-                   const XrSpaceLocation& la, bool anchorOk, const XrSpaceLocation& locW) {
+void updateHudDrag(bool sqz, uint32_t onPanel, const XrPosef& panelW, const XrSpaceLocation& la,
+                   bool anchorOk, const XrSpaceLocation& locW) {
     // Hold grip to move the panel, then release to save its placement.
     if (sqz && !g_hand.lastSqz && onPanel && !g_hand.dragging && !g_cfg.locked) {
         // capture the panel pose relative to the pointing hand: panel = aim o dragOff
         XrQuaternionf qi = qconj(la.pose.orientation);
-        XrVector3f d{panelW.position.x - la.pose.position.x,
-                     panelW.position.y - la.pose.position.y,
+        XrVector3f d{panelW.position.x - la.pose.position.x, panelW.position.y - la.pose.position.y,
                      panelW.position.z - la.pose.position.z};
         g_hand.dragOff.orientation = qmul(qi, panelW.orientation);
         g_hand.dragOff.position = qrot(qi, d);
@@ -1887,8 +1884,8 @@ void updateHudDrag(bool sqz, uint32_t onPanel, const XrPosef& panelW,
 }
 
 // Called with g_hmtx held, after the panel's local-space pose is resolved.
-void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW,
-                 bool anchorOk, const XrSpaceLocation& locW) {
+void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW, bool anchorOk,
+                 const XrSpaceLocation& locW) {
     // Intersect the pointing hand's aim ray with the panel in local space.
     XrSpace aim = g_hand.aimSpace[pointing_hand_index()]; // opposite of the anchor hand
     if (aim == XR_NULL_HANDLE || !g.nextGetBool)
@@ -1917,8 +1914,7 @@ void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW,
         laserEvent(trig ? KATWALK_LASER_DOWN : KATWALK_LASER_UP, KATWALK_BTN_TRIGGER, px, py,
                    onPanel);
     else if (sqz != g_hand.lastSqz)
-        laserEvent(sqz ? KATWALK_LASER_DOWN : KATWALK_LASER_UP, KATWALK_BTN_GRIP, px, py,
-                   onPanel);
+        laserEvent(sqz ? KATWALK_LASER_DOWN : KATWALK_LASER_UP, KATWALK_BTN_GRIP, px, py, onPanel);
     else if (onPanel)
         laserEvent(KATWALK_LASER_MOVE, KATWALK_BTN_TRIGGER, px, py, onPanel);
 
@@ -1930,8 +1926,8 @@ void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW,
     if ((ldbg++ % diagnostic_interval_frames) == 0) {
         char m[128];
         std::snprintf(m, sizeof m,
-                      "HUD: laser aim_ok=1 on_panel=%u px=%.0f,%.0f trig=%d sqz=%d seq=%u",
-                      onPanel, px, py, (int)trig, (int)sqz, g_laserSeq);
+                      "HUD: laser aim_ok=1 on_panel=%u px=%.0f,%.0f trig=%d sqz=%d seq=%u", onPanel,
+                      px, py, (int)trig, (int)sqz, g_laserSeq);
         layer_log(m);
     }
 }
@@ -2001,8 +1997,8 @@ bool updateHudVisibility(XrSpace grip, XrTime displayTime) {
     return true;
 }
 
-bool locateHudPanel(XrSpace grip, XrTime displayTime, XrSpaceLocation& locW,
-                    bool& anchorOk, XrPosef& panelW) {
+bool locateHudPanel(XrSpace grip, XrTime displayTime, XrSpaceLocation& locW, bool& anchorOk,
+                    XrPosef& panelW) {
     // Submit the panel in local space so runtime reprojection uses its world pose.
     anchorOk = XR_SUCCEEDED(g.nextLocateSpace(grip, g_h.localSpace, displayTime, &locW)) &&
                (locW.locationFlags & required_pose_flags) == required_pose_flags;
@@ -2057,7 +2053,8 @@ const XrCompositionLayerBaseHeader* makeHudQuad(const XrPosef& panelW) {
         layer_log(m);
     }
 
-    if ((++submitted % submission_report_frames) == 0) { // ~ every 5-10 s: confirms it keeps submitting
+    if ((++submitted % submission_report_frames) ==
+        0) { // ~ every 5-10 s: confirms it keeps submitting
         char m[64];
         std::snprintf(m, sizeof m, "HUD: %llu quads submitted so far",
                       (unsigned long long)submitted);
@@ -2147,7 +2144,8 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(XrSession session,
     const XrCompositionLayerBaseHeader* quad =
         frameEndInfo ? hud::prepareFrame(session, frameEndInfo->displayTime) : nullptr;
     static uint32_t dbgN = 0;
-    bool dbg = (dbgN++ % hud::diagnostic_interval_frames) == 0; // 1/s: what the app submits + whether we appended
+    bool dbg = (dbgN++ % hud::diagnostic_interval_frames) ==
+               0; // 1/s: what the app submits + whether we appended
     if (quad && frameEndInfo && g.nextEndFrame) {
         std::vector<const XrCompositionLayerBaseHeader*> layers(
             frameEndInfo->layers, frameEndInfo->layers + frameEndInfo->layerCount);
@@ -2231,9 +2229,8 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrSyncActions(XrSession session,
     return g.nextSyncActions ? g.nextSyncActions(session, si) : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
-XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(XrSession session,
-                                                                const XrActionStateGetInfo* action_info,
-                                                                XrActionStateVector2f* state) {
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(
+    XrSession session, const XrActionStateGetInfo* action_info, XrActionStateVector2f* state) {
     const XrResult result =
         g.nextGetV2f ? g.nextGetV2f(session, action_info, state) : XR_ERROR_FUNCTION_UNSUPPORTED;
     if (result != XR_SUCCESS || !action_info || !state)
@@ -2262,11 +2259,10 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(XrSession sessio
     return result;
 }
 
-XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateFloat(XrSession session,
-                                                             const XrActionStateGetInfo* action_info,
-                                                             XrActionStateFloat* state) {
-    const XrResult result =
-        g.nextGetFloat ? g.nextGetFloat(session, action_info, state) : XR_ERROR_FUNCTION_UNSUPPORTED;
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateFloat(
+    XrSession session, const XrActionStateGetInfo* action_info, XrActionStateFloat* state) {
+    const XrResult result = g.nextGetFloat ? g.nextGetFloat(session, action_info, state)
+                                           : XR_ERROR_FUNCTION_UNSUPPORTED;
     if (result != XR_SUCCESS || !action_info || !state || !state->isActive)
         return result;
 
@@ -2343,11 +2339,13 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetInstanceProcAddr(XrInstance instance
                                                              PFN_xrVoidFunction* function) {
     if (name && function) {
         enum class HookGate { always, float_supported, destroy_action_supported, hud_enabled };
+
         struct Hook {
             const char* name;
             PFN_xrVoidFunction function;
             HookGate gate;
         };
+
         static const Hook hooks[] = {
             {"xrGetActionStateVector2f",
              reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrGetActionStateVector2f),
@@ -2355,32 +2353,25 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetInstanceProcAddr(XrInstance instance
             {"xrGetActionStateFloat",
              reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrGetActionStateFloat),
              HookGate::float_supported},
-            {"xrDestroyAction",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroyAction),
+            {"xrDestroyAction", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroyAction),
              HookGate::destroy_action_supported},
             {"xrSuggestInteractionProfileBindings",
              reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrSuggestInteractionProfileBindings),
              HookGate::always},
-            {"xrDestroyInstance",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroyInstance),
+            {"xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroyInstance),
              HookGate::always},
-            {"xrPollEvent",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrPollEvent),
+            {"xrPollEvent", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrPollEvent),
              HookGate::always},
             {"xrAttachSessionActionSets",
              reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrAttachSessionActionSets),
              HookGate::always},
-            {"xrDestroySession",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroySession),
+            {"xrDestroySession", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroySession),
              HookGate::always},
-            {"xrCreateSession",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrCreateSession),
+            {"xrCreateSession", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrCreateSession),
              HookGate::hud_enabled},
-            {"xrEndFrame",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrEndFrame),
+            {"xrEndFrame", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrEndFrame),
              HookGate::hud_enabled},
-            {"xrSyncActions",
-             reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrSyncActions),
+            {"xrSyncActions", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrSyncActions),
              HookGate::hud_enabled},
         };
 

@@ -9,13 +9,15 @@
 namespace {
 constexpr char name[] = "XR_APILAYER_KATWALK_loader_candidate";
 
-#define CHECK(condition) do { if (!(condition)) { \
-    std::cerr << __FILE__ << ':' << __LINE__ << ": " << #condition << '\n'; \
-    std::exit(1); \
-} } while (false)
+#define CHECK(condition)                                                                           \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            std::cerr << __FILE__ << ':' << __LINE__ << ": " << #condition << '\n';                \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (false)
 
-template<class T>
-T header(XrLoaderInterfaceStructs type, uint32_t version) {
+template <class T> T header(XrLoaderInterfaceStructs type, uint32_t version) {
     T value{};
     value.structType = type;
     value.structVersion = version;
@@ -33,7 +35,10 @@ struct Mock {
     XrResult destroy_lookup_result = XR_SUCCESS;
     bool null_instance = false;
     bool null_destroy = false;
-    XrInstance handle() { return reinterpret_cast<XrInstance>(&token); }
+
+    XrInstance handle() {
+        return reinterpret_cast<XrInstance>(&token);
+    }
 };
 
 Mock mock[2];
@@ -43,10 +48,9 @@ const XrInstanceCreateInfo* expected_info;
 const XrApiLayerCreateInfo* original_chain;
 const XrApiLayerNextInfo* expected_tail;
 
-template<int N>
+template <int N>
 XrResult XRAPI_CALL downstream_create(const XrInstanceCreateInfo* info,
-                                     const XrApiLayerCreateInfo* chain,
-                                     XrInstance* instance) {
+                                      const XrApiLayerCreateInfo* chain, XrInstance* instance) {
     auto& state = mock[N];
     ++state.create_calls;
     CHECK(info == expected_info);
@@ -64,30 +68,30 @@ XrResult XRAPI_CALL downstream_create(const XrInstanceCreateInfo* info,
     return state.create_result;
 }
 
-template<int N>
-XrResult XRAPI_CALL downstream_destroy(XrInstance instance) {
+template <int N> XrResult XRAPI_CALL downstream_destroy(XrInstance instance) {
     auto& state = mock[N];
     CHECK(instance == state.handle());
     ++state.destroy_calls;
     return state.destroy_result;
 }
 
-template<int N>
+template <int N>
 XrResult XRAPI_CALL runtime_properties(XrInstance instance, XrInstanceProperties* properties) {
     CHECK(instance == mock[N].handle());
     properties->runtimeVersion = XR_MAKE_VERSION(1, N, 0);
     return XR_SUCCESS;
 }
 
-template<int N>
+template <int N>
 XrResult XRAPI_CALL downstream_lookup(XrInstance instance, const char* command,
-                                     PFN_xrVoidFunction* function) {
+                                      PFN_xrVoidFunction* function) {
     auto& state = mock[N];
     CHECK(instance == state.handle());
     ++state.lookup_calls;
     if (std::strcmp(command, "xrDestroyInstance") == 0) {
-        *function = state.null_destroy ? nullptr :
-            reinterpret_cast<PFN_xrVoidFunction>(downstream_destroy<N>);
+        *function = state.null_destroy
+                        ? nullptr
+                        : reinterpret_cast<PFN_xrVoidFunction>(downstream_destroy<N>);
         return state.destroy_lookup_result;
     }
     if (std::strcmp(command, "xrGetInstanceProperties") == 0 ||
@@ -124,11 +128,11 @@ XrNegotiateApiLayerRequest negotiate(PFN_xrNegotiateLoaderApiLayerInterface entr
     CHECK(request.layerApiVersion == XR_CURRENT_API_VERSION);
 
     const auto valid = loader;
-    const auto reject = [&](const XrNegotiateLoaderInfo* input,
-                            const char* layer_name,
+    const auto reject = [&](const XrNegotiateLoaderInfo* input, const char* layer_name,
                             XrNegotiateApiLayerRequest* output) {
         CHECK(entry(input, layer_name, output) == XR_ERROR_INITIALIZATION_FAILED);
-        if (output) CHECK(!output->getInstanceProcAddr && !output->createApiLayerInstance);
+        if (output)
+            CHECK(!output->getInstanceProcAddr && !output->createApiLayerInstance);
     };
 
     request = fresh;
@@ -180,7 +184,7 @@ struct Creation {
         : chain(header<XrApiLayerCreateInfo>(XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO,
                                              XR_API_LAYER_CREATE_INFO_STRUCT_VERSION)),
           link(header<XrApiLayerNextInfo>(XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO,
-                                         XR_API_LAYER_NEXT_INFO_STRUCT_VERSION)),
+                                          XR_API_LAYER_NEXT_INFO_STRUCT_VERSION)),
           tail(link) {
         info.type = XR_TYPE_INSTANCE_CREATE_INFO;
         info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
@@ -192,8 +196,7 @@ struct Creation {
         route<0>(true);
     }
 
-    template<int N>
-    void route(bool with_tail) {
+    template <int N> void route(bool with_tail) {
         link.next = with_tail ? &tail : nullptr;
         link.nextGetInstanceProcAddr = downstream_lookup<N>;
         link.nextCreateApiLayerInstance = downstream_create<N>;
@@ -322,8 +325,8 @@ void exercise_lifecycle(const XrNegotiateApiLayerRequest& layer) {
 
     // A duplicate downstream handle must not overwrite the first route.
     auto duplicate = initial_handle;
-    CHECK(layer.createApiLayerInstance(&creation.info, &creation.chain, &duplicate)
-          == XR_ERROR_RUNTIME_FAILURE);
+    CHECK(layer.createApiLayerInstance(&creation.info, &creation.chain, &duplicate) ==
+          XR_ERROR_RUNTIME_FAILURE);
 
     const auto lookup = layer.getInstanceProcAddr;
     auto destroy = exercise_lookup(lookup, first, 0);

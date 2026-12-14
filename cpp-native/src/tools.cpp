@@ -631,8 +631,8 @@ void record_capture_report(FILE* file, OpenedHid& handle, const Bytes& packet,
                          std::to_string(packet.size()), harness_capture::raw_hex(packet)});
 }
 
-void record_capture_reports(FILE* file, std::vector<OpenedHid>& handles,
-                            Clock::time_point start, std::uint64_t& sequence) {
+void record_capture_reports(FILE* file, std::vector<OpenedHid>& handles, Clock::time_point start,
+                            std::uint64_t& sequence) {
     auto last_print = start;
     bool stop = false;
 
@@ -668,8 +668,8 @@ void record_capture_reports(FILE* file, std::vector<OpenedHid>& handles,
         if (now - last_print >= std::chrono::seconds(1)) {
             flush_capture(file);
             const double elapsed = std::chrono::duration<double>(now - start).count();
-            std::cout << '\r' << std::fixed << std::setprecision(1) << elapsed << "s | "
-                      << sequence << " reports" << std::flush;
+            std::cout << '\r' << std::fixed << std::setprecision(1) << elapsed << "s | " << sequence
+                      << " reports" << std::flush;
             last_print = now;
         }
     }
@@ -702,9 +702,9 @@ void require_complete_capture(const std::exception_ptr& capture_failure,
             try {
                 std::rethrow_exception(capture_failure);
             } catch (const std::exception& error) {
-                throw std::runtime_error(std::string(error.what()) +
-                                         "; capture finalization also failed: " +
-                                         finalization_failure);
+                throw std::runtime_error(
+                    std::string(error.what()) +
+                    "; capture finalization also failed: " + finalization_failure);
             } catch (...) {
                 throw std::runtime_error("capture failed; finalization also failed: " +
                                          finalization_failure);
@@ -1046,25 +1046,27 @@ void test_capture_options(int& passed) {
         return parse_test_arguments(parse_capture_options, std::move(arguments));
     };
     const auto defaults = parse({"harness-capture"});
-    check_protocol(passed, defaults && defaults->purpose == "harness" &&
-                               defaults->output == "captures/harness" && !defaults->probe_only,
+    check_protocol(passed,
+                   defaults && defaults->purpose == "harness" &&
+                       defaults->output == "captures/harness" && !defaults->probe_only,
                    "capture CLI uses harness defaults");
     const auto recenter = parse({"harness-capture", "--purpose", "recenter"});
     check_protocol(passed, recenter && recenter->output == "captures/recenter",
                    "capture CLI derives the recenter output directory");
-    const auto custom = parse({"harness-capture", "--output-dir", "custom", "--purpose", "recenter"});
+    const auto custom =
+        parse({"harness-capture", "--output-dir", "custom", "--purpose", "recenter"});
     check_protocol(passed, custom && custom->output == "custom" && custom->purpose == "recenter",
                    "explicit capture directory survives a later purpose option");
     const auto probe = parse({"harness-capture", "--probe", "--output-dir", ""});
-    check_protocol(passed, probe && probe->probe_only && probe->output.empty(),
-                   "probe flag and explicitly empty output directory remain distinct from defaults");
+    check_protocol(
+        passed, probe && probe->probe_only && probe->output.empty(),
+        "probe flag and explicitly empty output directory remain distinct from defaults");
     check_protocol(passed, !parse({"harness-capture", "--help", "--invalid"}),
                    "capture help short-circuits later options");
-    const std::vector<std::vector<std::string>> invalid{
-        {"harness-capture", "--purpose", "unknown"},
-        {"harness-capture", "--purpose"},
-        {"harness-capture", "--output-dir"},
-        {"harness-capture", "--invalid", "--help"}};
+    const std::vector<std::vector<std::string>> invalid{{"harness-capture", "--purpose", "unknown"},
+                                                        {"harness-capture", "--purpose"},
+                                                        {"harness-capture", "--output-dir"},
+                                                        {"harness-capture", "--invalid", "--help"}};
     for (const auto& arguments : invalid) {
         bool rejected = false;
         try {
@@ -1285,8 +1287,10 @@ void test_capture_file(int& passed, const fs::path& temporary) {
     auto capture = create_capture_csv(temporary, "harness");
     OpenedHid handle{{"/dev/hidraw-test", "3F12", "receiver, test", "SERIAL", "receiver"}, Fd{}, 0};
     std::uint64_t sequence = 0;
-    record_capture_report(capture.file.get(), handle, Bytes{0x00, 0xab, 0xff}, Clock::now(), sequence);
-    check_protocol(passed, sequence == 1 && handle.count == 1, "capture counts each recorded report");
+    record_capture_report(capture.file.get(), handle, Bytes{0x00, 0xab, 0xff}, Clock::now(),
+                          sequence);
+    check_protocol(passed, sequence == 1 && handle.count == 1,
+                   "capture counts each recorded report");
     check_protocol(passed, finalize_capture_file(capture.file).empty() && !capture.file,
                    "capture finalization flushes and closes the file");
     std::ifstream saved(capture.path);
@@ -1294,15 +1298,22 @@ void test_capture_file(int& passed, const fs::path& temporary) {
     std::string row;
     std::getline(saved, header);
     std::getline(saved, row);
-    check_protocol(passed, header == "sequence,elapsed_ns,wall_time_ns,device_path,vendor_id,product_id,role,device_name,serial,length,raw_hex",
-                   "capture preserves the CSV schema");
-    check_protocol(passed, row.starts_with("1,") && row.ends_with(",/dev/hidraw-test,C4F4,3F12,receiver,\"receiver, test\",SERIAL,3,00abff"),
-                   "capture writes device metadata, escaped names and raw bytes");
+    check_protocol(
+        passed,
+        header ==
+            "sequence,elapsed_ns,wall_time_ns,device_path,vendor_id,product_id,role,device_name,serial,length,raw_hex",
+        "capture preserves the CSV schema");
+    check_protocol(
+        passed,
+        row.starts_with("1,") &&
+            row.ends_with(
+                ",/dev/hidraw-test,C4F4,3F12,receiver,\"receiver, test\",SERIAL,3,00abff"),
+        "capture writes device metadata, escaped names and raw bytes");
 
     require_complete_capture({}, {}, sequence);
     const auto expect_failure = [&](const std::exception_ptr& recording_failure,
-                                    const std::string& finalization_failure,
-                                    std::uint64_t reports, const std::string& expected) {
+                                    const std::string& finalization_failure, std::uint64_t reports,
+                                    const std::string& expected) {
         bool matched = false;
         try {
             require_complete_capture(recording_failure, finalization_failure, reports);
@@ -1315,7 +1326,8 @@ void test_capture_file(int& passed, const fs::path& temporary) {
     expect_failure({}, {}, 0, "Recording contained no reports.");
     expect_failure(read_error, {}, 1, "read failed");
     expect_failure({}, "close failed", 1, "capture finalization failed: close failed");
-    expect_failure(read_error, "close failed", 1, "read failed; capture finalization also failed: close failed");
+    expect_failure(read_error, "close failed", 1,
+                   "read failed; capture finalization also failed: close failed");
 }
 
 void test_device_ownership(int& passed) {
@@ -1559,8 +1571,9 @@ void test_vibration_options(int& passed) {
         return parse_test_arguments(parse_vibration_options, std::move(arguments));
     };
     const auto defaults = parse({"vibration-test"});
-    check_protocol(passed, defaults && !defaults->live && defaults->level == 1 &&
-                               defaults->duration_ms == 250 && defaults->enable_state == "preserve",
+    check_protocol(passed,
+                   defaults && !defaults->live && defaults->level == 1 &&
+                       defaults->duration_ms == 250 && defaults->enable_state == "preserve",
                    "vibration CLI defaults remain dry-run with preserved enable state");
     const auto live = parse({"vibration-test", "--live", "--level", "5", "--duration-ms", "100"});
     check_protocol(passed, live && live->live && live->level == 5 && live->duration_ms == 100,
@@ -1686,7 +1699,8 @@ int vibration_test_command(int argc, char** argv) {
     std::cout << "DRY RUN: no hardware opened; no commands sent.\n";
     std::cout << "Enable state: " << options->enable_state << " (no toggle sent).\n";
     std::cout << std::left << std::setw(18) << ("level " + std::to_string(options->level))
-              << spaced_hex(vibration_protocol::report(vibration_protocol::level_command(options->level)))
+              << spaced_hex(
+                     vibration_protocol::report(vibration_protocol::level_command(options->level)))
               << '\n'
               << std::left << std::setw(18) << "motor off"
               << spaced_hex(vibration_protocol::report(vibration_protocol::motor_off_command()))

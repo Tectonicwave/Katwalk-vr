@@ -4,7 +4,7 @@
 
 namespace hud {
 class Upload {
-public:
+  public:
     virtual ~Upload() = default;
     virtual int64_t format() const noexcept = 0;
     virtual bool initialize(XrSwapchain, PFN_xrEnumerateSwapchainImages) = 0;
@@ -25,11 +25,13 @@ struct SwapchainApi {
 };
 
 class Swapchain {
-public:
+  public:
     Swapchain(XrSession session, SwapchainApi api, std::unique_ptr<Upload> upload);
-    std::optional<XrCompositionLayerQuad> prepare(XrSpace view, const std::optional<Record>& record);
+    std::optional<XrCompositionLayerQuad> prepare(XrSpace view,
+                                                  const std::optional<Record>& record);
     void shutdown() noexcept;
-private:
+
+  private:
     bool initialize();
     XrSession session_;
     SwapchainApi api_;

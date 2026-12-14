@@ -23,6 +23,7 @@ struct OutputStatus {
 };
 
 static_assert(sizeof(OutputStatus) == 20);
+
 enum OutputFlag : uint32_t { OutputReady = 1u, OutputError = 2u };
 
 class OutputStatusWriter {
@@ -30,6 +31,7 @@ class OutputStatusWriter {
     explicit OutputStatusWriter(const char* backend, std::string directory = "/tmp/katwalk")
         : directory_(std::move(directory)),
           name_(std::string("output-") + backend + "-" + std::to_string(getpid())) {}
+
     ~OutputStatusWriter() {
         close();
     }

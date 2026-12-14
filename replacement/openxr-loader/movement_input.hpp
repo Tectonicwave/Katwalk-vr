@@ -19,13 +19,13 @@ using SearchPaths = std::array<std::string, 3>;
 SearchPaths input_paths();
 
 class InputReader {
-public:
+  public:
     // The first observation of a source only establishes a sequence baseline.
     std::optional<Axes> sample(const SearchPaths&, Clock::time_point now);
     void reset() noexcept;
     bool fresh(Clock::time_point now) const noexcept;
 
-private:
+  private:
     std::string source_;
     std::optional<uint32_t> sequence_;
     std::optional<Axes> accepted_;

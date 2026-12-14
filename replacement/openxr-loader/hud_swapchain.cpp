@@ -7,16 +7,18 @@ Swapchain::Swapchain(XrSession session, SwapchainApi api, std::unique_ptr<Upload
     : session_(session), api_(api), upload_(std::move(upload)) {}
 
 bool Swapchain::initialize() {
-    if (!upload_ || !api_.formats || !api_.create || !api_.destroy || !api_.images
-        || !api_.acquire || !api_.wait || !api_.release)
+    if (!upload_ || !api_.formats || !api_.create || !api_.destroy || !api_.images ||
+        !api_.acquire || !api_.wait || !api_.release)
         return false;
     uint32_t count = 0;
     if (api_.formats(session_, 0, &count, nullptr) != XR_SUCCESS || !count)
         return false;
     std::vector<int64_t> formats(count);
-    if (api_.formats(session_, count, &count, formats.data()) != XR_SUCCESS || count > formats.size())
+    if (api_.formats(session_, count, &count, formats.data()) != XR_SUCCESS ||
+        count > formats.size())
         return false;
-    if (std::find(formats.begin(), formats.begin() + count, upload_->format()) == formats.begin() + count)
+    if (std::find(formats.begin(), formats.begin() + count, upload_->format()) ==
+        formats.begin() + count)
         return false;
 
     XrSwapchainCreateInfo info{};
@@ -36,11 +38,13 @@ bool Swapchain::initialize() {
     return upload_->initialize(handle_, api_.images);
 }
 
-std::optional<XrCompositionLayerQuad> Swapchain::prepare(XrSpace view, const std::optional<Record>& record) {
+std::optional<XrCompositionLayerQuad> Swapchain::prepare(XrSpace view,
+                                                         const std::optional<Record>& record) {
     if (disabled_ || view == XR_NULL_HANDLE)
         return {};
     if (handle_ == XR_NULL_HANDLE) {
-        if (!record) return {};
+        if (!record)
+            return {};
         bool initialized = false;
         try {
             initialized = initialize();
@@ -55,7 +59,8 @@ std::optional<XrCompositionLayerQuad> Swapchain::prepare(XrSpace view, const std
     if (!upload_->ready())
         return {};
     if (!acquired_) {
-        if (!record) return {};
+        if (!record)
+            return {};
         XrSwapchainImageAcquireInfo acquire{};
         acquire.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
         const auto result = api_.acquire(handle_, &acquire, &index_);
@@ -95,14 +100,15 @@ std::optional<XrCompositionLayerQuad> Swapchain::prepare(XrSpace view, const std
         return {};
     }
     if (!uploaded) {
-        if (record) disabled_ = true;
+        if (record)
+            disabled_ = true;
         return {};
     }
 
     XrCompositionLayerQuad quad{};
     quad.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
-    quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT
-                    | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+    quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                      XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
     quad.space = view;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad.subImage.swapchain = handle_;

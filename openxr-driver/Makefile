@@ -1,6 +1,6 @@
 # Build the katwalk-linux OpenXR API layer (.so). Run 'make' here; needs a C++ toolchain.
 #   On an immutable distro, build inside a toolbox/distrobox with gcc + make. The HUD path also
-#   needs Vulkan + OpenXR-platform headers (vulkan-headers, openxr) in the build env; libvulkan
+#   needs Vulkan headers in the build env (OpenXR headers are bundled); libvulkan
 #   is loaded at runtime via dlopen, so there is no link-time Vulkan dependency.
 # -Wno-missing-field-initializers: OpenXR/Vulkan structs are zero-init via {XR_TYPE_x}; the rest
 #   of each struct is value-initialized to zero on purpose, so the -Wextra note is just noise.
@@ -32,11 +32,11 @@ TEST_CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror -D_GLIBCXX_A
 
 $(OUT): src/layer.cpp src/katwalk_shm.h src/walk_input.hpp src/vr_input_paths.hpp src/walk_merge.hpp src/hud_frame_reader.hpp src/movement_binding.hpp src/output_status.hpp src/frame_output.hpp src/vulkan_hud_policy.hpp src/swapchain_enumeration.hpp ../cpp-native/include/safety.hpp ../VERSION
 	@mkdir -p $(dir $(OUT))
-	@printf '#include <vulkan/vulkan.h>\n' | $(CXX) $(VULKAN_CPPFLAGS) -fsyntax-only -x c++ - 2>/dev/null || { \
+	@printf '#include <vulkan/vulkan.h>\n' | $(CXX) $(VULKAN_CPPFLAGS) -fsyntax-only -x c++ - || { \
 	  echo ""; \
-	  echo "ERROR: <vulkan/vulkan.h> not found - the HUD build needs Vulkan headers."; \
-	  echo "Install the 'vulkan-headers' and 'openxr' dev packages, or build inside a"; \
-	  echo "toolbox/container that provides them."; \
+	  echo "ERROR: Vulkan header probe failed. The production OpenXR layer requires Vulkan headers." >&2; \
+	  echo "Install vulkan-headers (Fedora) or libvulkan-dev (Ubuntu/Debian)," >&2; \
+	  echo "or set VULKAN to an include directory containing vulkan/vulkan.h." >&2; \
 	  echo ""; \
 	  exit 1; }
 	$(CXX) $(CXXFLAGS) -shared $< -o $@ $(LDFLAGS)

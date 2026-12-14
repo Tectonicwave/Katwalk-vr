@@ -13,9 +13,13 @@
 #include <dlfcn.h>
 
 namespace {
-#define CHECK(condition) do { if (!(condition)) { \
-    std::cerr << __LINE__ << ": " << #condition << '\n'; std::exit(1); \
-} } while (false)
+#define CHECK(condition)                                                                           \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            std::cerr << __LINE__ << ": " << #condition << '\n';                                   \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (false)
 
 using movement::Clock;
 using namespace std::chrono_literals;
@@ -24,6 +28,7 @@ namespace fs = std::filesystem;
 struct Fixture {
     fs::path directory;
     movement::SearchPaths paths;
+
     Fixture() {
         auto pattern = fs::absolute("build/input-test-XXXXXX").string();
         CHECK(mkdtemp(pattern.data()));
@@ -33,7 +38,10 @@ struct Fixture {
                  (directory / "third").string()};
         CHECK(setenv("XDG_RUNTIME_DIR", directory.c_str(), 1) == 0);
     }
-    ~Fixture() { fs::remove_all(directory); }
+
+    ~Fixture() {
+        fs::remove_all(directory);
+    }
 };
 
 void packet(const std::string& path, float x, float y, uint32_t flags, uint32_t seq,
@@ -47,7 +55,8 @@ void packet(const std::string& path, float x, float y, uint32_t flags, uint32_t 
     for (auto word : words)
         for (unsigned i = 0; i < 4; ++i)
             file.put(static_cast<char>((word >> (8 * i)) & 0xff));
-    if (extra) file.put('x');
+    if (extra)
+        file.put('x');
     file.close();
     CHECK(file.good());
 }
@@ -125,20 +134,24 @@ XrResult XRAPI_CALL create_session(XrInstance handle, const XrSessionCreateInfo*
     *out = session;
     return XR_SUCCESS;
 }
+
 XrResult XRAPI_CALL destroy_session(XrSession handle) {
     CHECK(handle == session);
     return destroy_result;
 }
+
 XrResult XRAPI_CALL destroy_instance(XrInstance handle) {
     CHECK(handle == instance);
     return XR_SUCCESS;
 }
+
 XrResult XRAPI_CALL sync(XrSession handle, const XrActionsSyncInfo*) {
     CHECK(handle == session);
     return sync_result;
 }
+
 XrResult XRAPI_CALL vector_state(XrSession handle, const XrActionStateGetInfo* info,
-                                XrActionStateVector2f* state) {
+                                 XrActionStateVector2f* state) {
     CHECK(handle == session && info->action == action);
     state->currentState = controller;
     state->isActive = active;
@@ -146,8 +159,9 @@ XrResult XRAPI_CALL vector_state(XrSession handle, const XrActionStateGetInfo* i
     state->lastChangeTime = 123;
     return action_result;
 }
+
 XrResult XRAPI_CALL float_state(XrSession handle, const XrActionStateGetInfo* info,
-                               XrActionStateFloat* state) {
+                                XrActionStateFloat* state) {
     CHECK(handle == session && info->action == action);
     state->currentState = scalar;
     state->isActive = active;
@@ -155,32 +169,44 @@ XrResult XRAPI_CALL float_state(XrSession handle, const XrActionStateGetInfo* in
     state->lastChangeTime = 456;
     return action_result;
 }
+
 XrResult XRAPI_CALL enumerate(XrSession handle, const XrBoundSourcesForActionEnumerateInfo* info,
-                             uint32_t capacity, uint32_t* count, XrPath* paths) {
+                              uint32_t capacity, uint32_t* count, XrPath* paths) {
     CHECK(handle == session && info->action == action);
     ++enumerate_calls;
     *count = capacity && count_changed ? 2 : source_count;
-    if (!capacity) return XR_SUCCESS;
-    if (*count > capacity) return XR_ERROR_SIZE_INSUFFICIENT;
-    if (*count) *paths = source;
+    if (!capacity)
+        return XR_SUCCESS;
+    if (*count > capacity)
+        return XR_ERROR_SIZE_INSUFFICIENT;
+    if (*count)
+        *paths = source;
     return XR_SUCCESS;
 }
-XrResult XRAPI_CALL stringify(XrInstance handle, XrPath path, uint32_t capacity,
-                             uint32_t* count, char* buffer) {
+
+XrResult XRAPI_CALL stringify(XrInstance handle, XrPath path, uint32_t capacity, uint32_t* count,
+                              char* buffer) {
     CHECK(handle == instance);
-    const char* name = path == 1 ? "/user/hand/left" : path == 2 ? "/user/hand/right"
-        : path == 10 ? source_text : nullptr;
-    if (!name) return XR_ERROR_PATH_INVALID;
+    const char* name = path == 1    ? "/user/hand/left"
+                       : path == 2  ? "/user/hand/right"
+                       : path == 10 ? source_text
+                                    : nullptr;
+    if (!name)
+        return XR_ERROR_PATH_INVALID;
     *count = static_cast<uint32_t>(std::strlen(name) + 1);
-    if (*count > capacity) return XR_ERROR_SIZE_INSUFFICIENT;
+    if (*count > capacity)
+        return XR_ERROR_SIZE_INSUFFICIENT;
     std::memcpy(buffer, name, *count);
     return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL downstream(XrInstance handle, const char* name, PFN_xrVoidFunction* out) {
     CHECK(handle == instance);
-    #define MAP(command, fn) if (std::strcmp(name, command) == 0) { \
-        *out = reinterpret_cast<PFN_xrVoidFunction>(fn); return XR_SUCCESS; }
+#define MAP(command, fn)                                                                           \
+    if (std::strcmp(name, command) == 0) {                                                         \
+        *out = reinterpret_cast<PFN_xrVoidFunction>(fn);                                           \
+        return XR_SUCCESS;                                                                         \
+    }
     MAP("xrCreateSession", create_session)
     MAP("xrDestroySession", destroy_session)
     MAP("xrDestroyInstance", destroy_instance)
@@ -189,20 +215,19 @@ XrResult XRAPI_CALL downstream(XrInstance handle, const char* name, PFN_xrVoidFu
     MAP("xrGetActionStateFloat", float_state)
     MAP("xrEnumerateBoundSourcesForAction", enumerate)
     MAP("xrPathToString", stringify)
-    #undef MAP
+#undef MAP
     *out = nullptr;
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
 XrResult XRAPI_CALL create_instance(const XrInstanceCreateInfo*, const XrApiLayerCreateInfo* info,
-                                   XrInstance* out) {
+                                    XrInstance* out) {
     CHECK(info->nextInfo == nullptr);
     *out = instance;
     return XR_SUCCESS;
 }
 
-template<class T>
-T get(const XrNegotiateApiLayerRequest& layer, const char* name) {
+template <class T> T get(const XrNegotiateApiLayerRequest& layer, const char* name) {
     PFN_xrVoidFunction fn = nullptr;
     CHECK(layer.getInstanceProcAddr(instance, name, &fn) == XR_SUCCESS && fn);
     return reinterpret_cast<T>(fn);
@@ -216,8 +241,12 @@ void integration(Fixture& fixture, const char* library) {
     CHECK(negotiate);
     constexpr char name[] = "XR_APILAYER_KATWALK_loader_candidate";
     XrNegotiateLoaderInfo loader{XR_LOADER_INTERFACE_STRUCT_LOADER_INFO,
-        XR_LOADER_INFO_STRUCT_VERSION, sizeof(loader), 1, 1,
-        XR_MAKE_VERSION(1, 0, 0), XR_CURRENT_API_VERSION};
+                                 XR_LOADER_INFO_STRUCT_VERSION,
+                                 sizeof(loader),
+                                 1,
+                                 1,
+                                 XR_MAKE_VERSION(1, 0, 0),
+                                 XR_CURRENT_API_VERSION};
     XrNegotiateApiLayerRequest layer{};
     layer.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST;
     layer.structVersion = XR_API_LAYER_INFO_STRUCT_VERSION;
@@ -247,7 +276,8 @@ void integration(Fixture& fixture, const char* library) {
     auto vector = get<PFN_xrGetActionStateVector2f>(layer, "xrGetActionStateVector2f");
     auto floating = get<PFN_xrGetActionStateFloat>(layer, "xrGetActionStateFloat");
     auto destroy_owner = get<PFN_xrDestroyInstance>(layer, "xrDestroyInstance");
-    CHECK(get<PFN_xrEnumerateBoundSourcesForAction>(layer, "xrEnumerateBoundSourcesForAction") == enumerate);
+    CHECK(get<PFN_xrEnumerateBoundSourcesForAction>(layer, "xrEnumerateBoundSourcesForAction") ==
+          enumerate);
     XrSessionCreateInfo si{};
     si.type = XR_TYPE_SESSION_CREATE_INFO;
     XrSession created = XR_NULL_HANDLE;
@@ -280,9 +310,10 @@ void integration(Fixture& fixture, const char* library) {
     info.subactionPath = 2;
     CHECK(query() == .25f);
     info.subactionPath = XR_NULL_PATH;
-    for (const char* invalid : {"/user/hand/right/input/thumbstick",
-        "/user/hand/left/input/thumbstick/click", "/user/hand/left/input/trigger/value",
-        "/user/hand/left/input/trackpad/x", "/user/hand/left/input/joystick_extra"}) {
+    for (const char* invalid :
+         {"/user/hand/right/input/thumbstick", "/user/hand/left/input/thumbstick/click",
+          "/user/hand/left/input/trigger/value", "/user/hand/left/input/trackpad/x",
+          "/user/hand/left/input/joystick_extra"}) {
         source_text = invalid;
         CHECK(query() == .25f);
     }

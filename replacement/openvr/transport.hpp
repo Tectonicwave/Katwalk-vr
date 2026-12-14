@@ -8,24 +8,28 @@
 
 namespace locomotion {
 using Clock = std::chrono::steady_clock;
+
 struct Axes {
     float x = 0;
     float y = 0;
 };
+
 struct Sample {
     Axes axes;
     std::uint32_t flags;
     std::uint32_t sequence;
 };
+
 std::optional<Sample> decode_input(const std::array<unsigned char, 16>& bytes);
 std::vector<std::string> default_input_directories();
 
 class InputReader {
-public:
+  public:
     explicit InputReader(std::vector<std::string> directories);
     Axes read(Clock::time_point now);
     void reset();
-private:
+
+  private:
     std::vector<std::string> directories_;
     std::optional<Sample> previous_;
     std::optional<Clock::time_point> advanced_;
@@ -39,10 +43,11 @@ using PoseRecord = std::array<unsigned char, 168>;
 PoseRecord encode_pose(std::uint32_t sequence, const std::optional<Matrix>& head);
 
 class PoseWriter {
-public:
+  public:
     explicit PoseWriter(std::string directory);
     bool publish(const std::optional<Matrix>& head);
-private:
+
+  private:
     std::string directory_;
     std::uint32_t sequence_ = 0;
 };

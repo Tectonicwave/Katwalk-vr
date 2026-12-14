@@ -420,10 +420,22 @@ class Receiver {
             return 1;
         }
 
+        if (!legacy_role_product("receiver", receiver->pid)) {
+            const std::string status =
+                "Receiver PID " + receiver->pid +
+                " is unsupported by the standalone daemon; no hardware commands sent";
+            neutralize_hud_state(latest_, status);
+            publish_state(true);
+            std::cerr << status << '\n';
+            return 1;
+        }
+
         std::cout << "receiver: " << receiver->name << " (c4f4:" << lower(receiver->pid) << ")\n";
         UniqueFd seat_fd;
 
         if (seat) {
+            if (!legacy_role_product("seat", seat->pid))
+                throw std::runtime_error("Unsupported seat PID " + seat->pid);
             if (seat->path == receiver->path)
                 throw std::runtime_error("Receiver and seat resolve to the same device");
 
@@ -434,6 +446,8 @@ class Receiver {
         UniqueFd arm_fd;
 
         if (armband) {
+            if (!legacy_role_product("armband", armband->pid))
+                throw std::runtime_error("Unsupported armband PID " + armband->pid);
             if (armband->path == receiver->path || (seat && armband->path == seat->path))
                 throw std::runtime_error("Duplicate physical device role");
 

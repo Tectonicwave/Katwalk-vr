@@ -18,7 +18,7 @@ VOICEGEN_CPPFLAGS := -Ivendor/espeak-ng-1.52.0 -Ivendor/onnxruntime-1.26.0 \
 	-DKATWALK_KOKORO_VOCAB_DEFAULT='"$(KOKORO_VOCAB)"'
 VOICEGEN_LIBS := -l:libespeak-ng.so.1 -l:libonnxruntime.so.1 -lz
 
-.PHONY: all clean test test-asan test-tsan analyze check voicegen voicegen-test
+.PHONY: public-boundary all clean test test-asan test-tsan analyze check voicegen voicegen-test
 all: $(TARGETS)
 
 $(OBJ)/%.o: src/%.cpp ../VERSION
@@ -74,7 +74,11 @@ $(BIN)/reference-parity-test: tests/reference_parity_test.cpp $(DAEMON_OBJECTS)
 	@mkdir -p $(BIN)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-test: all $(BIN)/common-test $(BIN)/safety-test $(BIN)/daemon-parity-test $(BIN)/reference-parity-test
+public-boundary:
+	bash ../scripts/check-public-boundary.sh --self-test
+	bash ../scripts/check-public-boundary.sh
+
+test: public-boundary all $(BIN)/common-test $(BIN)/safety-test $(BIN)/daemon-parity-test $(BIN)/reference-parity-test
 	$(BIN)/safety-test
 	$(BIN)/common-test
 	$(BIN)/daemon-parity-test

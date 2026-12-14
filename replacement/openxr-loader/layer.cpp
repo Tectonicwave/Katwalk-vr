@@ -39,7 +39,12 @@ struct SessionDispatch {
     uint32_t pending_recenter = 0;
     std::vector<XrTime> recenter_times;
     bool pose_allowed = true;
-    struct FrameTicket { XrTime time; bool render; };
+
+    struct FrameTicket {
+        XrTime time;
+        bool render;
+    };
+
     std::optional<FrameTicket> waited_frame;
     std::optional<FrameTicket> begun_frame;
     XrSystemId system = XR_NULL_SYSTEM_ID;
@@ -95,8 +100,8 @@ void publish_pose(SessionDispatch& session, const std::optional<tracking::Matrix
 
 void retire_pose(XrSession session, XrInstance instance) {
     std::lock_guard lock(pose_mutex);
-    if (pose_owner == XR_NULL_HANDLE
-        || (session != XR_NULL_HANDLE ? pose_owner != session : pose_owner_instance != instance))
+    if (pose_owner == XR_NULL_HANDLE ||
+        (session != XR_NULL_HANDLE ? pose_owner != session : pose_owner_instance != instance))
         return;
     try {
         (void)publisher().publish(std::nullopt);
@@ -109,7 +114,7 @@ void retire_pose(XrSession session, XrInstance instance) {
 
 auto find_session(XrSession handle) {
     return std::find_if(sessions.begin(), sessions.end(),
-        [handle](const auto& entry) { return entry->handle == handle; });
+                        [handle](const auto& entry) { return entry->handle == handle; });
 }
 
 std::shared_ptr<SessionDispatch> session_route(XrSession handle) {
@@ -118,9 +123,9 @@ std::shared_ptr<SessionDispatch> session_route(XrSession handle) {
     return entry == sessions.end() || (*entry)->destroying ? nullptr : *entry;
 }
 
-template<class Function>
-XrResult resolve(XrInstance instance, PFN_xrGetInstanceProcAddr lookup,
-                 const char* name, Function& function) {
+template <class Function>
+XrResult resolve(XrInstance instance, PFN_xrGetInstanceProcAddr lookup, const char* name,
+                 Function& function) {
     PFN_xrVoidFunction address = nullptr;
     const auto result = lookup(instance, name, &address);
     if (XR_FAILED(result))
@@ -131,7 +136,7 @@ XrResult resolve(XrInstance instance, PFN_xrGetInstanceProcAddr lookup,
     return XR_SUCCESS;
 }
 
-template<class Function>
+template <class Function>
 XrResult resolve(const SessionDispatch& session, const char* name, Function& function) {
     return resolve(session.instance, session.lookup, name, function);
 }
@@ -144,26 +149,27 @@ void initialize_hud(SessionDispatch& session, const XrSessionCreateInfo* info) {
     if (!upload)
         return;
     hud::SwapchainApi api{};
-    if (XR_FAILED(resolve(session, "xrEnumerateSwapchainFormats", api.formats))
-        || XR_FAILED(resolve(session, "xrCreateSwapchain", api.create))
-        || XR_FAILED(resolve(session, "xrDestroySwapchain", api.destroy))
-        || XR_FAILED(resolve(session, "xrEnumerateSwapchainImages", api.images))
-        || XR_FAILED(resolve(session, "xrAcquireSwapchainImage", api.acquire))
-        || XR_FAILED(resolve(session, "xrWaitSwapchainImage", api.wait))
-        || XR_FAILED(resolve(session, "xrReleaseSwapchainImage", api.release)))
+    if (XR_FAILED(resolve(session, "xrEnumerateSwapchainFormats", api.formats)) ||
+        XR_FAILED(resolve(session, "xrCreateSwapchain", api.create)) ||
+        XR_FAILED(resolve(session, "xrDestroySwapchain", api.destroy)) ||
+        XR_FAILED(resolve(session, "xrEnumerateSwapchainImages", api.images)) ||
+        XR_FAILED(resolve(session, "xrAcquireSwapchainImage", api.acquire)) ||
+        XR_FAILED(resolve(session, "xrWaitSwapchainImage", api.wait)) ||
+        XR_FAILED(resolve(session, "xrReleaseSwapchainImage", api.release)))
         return;
     session.hud = std::make_unique<hud::Swapchain>(session.handle, api, std::move(upload));
 }
 
-template<class T>
+template <class T>
 bool valid_header(const T* info, XrLoaderInterfaceStructs type, uint32_t version) {
-    return info && info->structType == type && info->structVersion == version
-        && info->structSize == sizeof(T);
+    return info && info->structType == type && info->structVersion == version &&
+           info->structSize == sizeof(T);
 }
 
 // Callers hold dispatch_mutex when accessing the registry.
 auto find_instance(XrInstance instance) {
-    return std::find_if(instances.begin(), instances.end(),
+    return std::find_if(
+        instances.begin(), instances.end(),
         [instance](const InstanceDispatch& entry) { return entry.instance == instance; });
 }
 
@@ -171,7 +177,7 @@ XrResult XRAPI_CALL lookup(XrInstance, const char*, PFN_xrVoidFunction*);
 XrResult XRAPI_CALL destroy(XrInstance);
 
 XrResult XRAPI_CALL create_session(XrInstance instance, const XrSessionCreateInfo* info,
-                                  XrSession* handle) {
+                                   XrSession* handle) {
     PFN_xrGetInstanceProcAddr downstream;
     {
         std::lock_guard lock(dispatch_mutex);
@@ -247,35 +253,38 @@ XrResult XRAPI_CALL destroy_session(XrSession handle) {
     return result;
 }
 
-XrResult XRAPI_CALL wait_frame(XrSession handle, const XrFrameWaitInfo* info,
-                               XrFrameState* frame) {
+XrResult XRAPI_CALL wait_frame(XrSession handle, const XrFrameWaitInfo* info, XrFrameState* frame) {
     const auto state = session_route(handle);
     if (!state)
         return XR_ERROR_HANDLE_INVALID;
     PFN_xrWaitFrame next = nullptr;
     const auto resolved = resolve(*state, "xrWaitFrame", next);
-    const auto result = XR_FAILED(resolved) ? resolved
-        : next == wait_frame ? XR_ERROR_RUNTIME_FAILURE : next(handle, info, frame);
+    const auto result = XR_FAILED(resolved)  ? resolved
+                        : next == wait_frame ? XR_ERROR_RUNTIME_FAILURE
+                                             : next(handle, info, frame);
     std::lock_guard lock(state->frame_mutex);
     state->waited_frame.reset();
     std::optional<tracking::Matrix> head;
-    if (result == XR_SUCCESS && frame && frame->type == XR_TYPE_FRAME_STATE && state->pose_allowed) {
+    if (result == XR_SUCCESS && frame && frame->type == XR_TYPE_FRAME_STATE &&
+        state->pose_allowed) {
         state->waited_frame = SessionDispatch::FrameTicket{frame->predictedDisplayTime,
                                                            frame->shouldRender == XR_TRUE};
         const auto past = std::remove_if(state->recenter_times.begin(), state->recenter_times.end(),
-            [&](XrTime time) {
-                if (time > frame->predictedDisplayTime) return false;
-                ++state->pending_recenter;
-                return true;
-            });
+                                         [&](XrTime time) {
+                                             if (time > frame->predictedDisplayTime)
+                                                 return false;
+                                             ++state->pending_recenter;
+                                             return true;
+                                         });
         state->recenter_times.erase(past, state->recenter_times.end());
         PFN_xrCreateReferenceSpace create_space = nullptr;
         PFN_xrDestroySpace destroy_space = nullptr;
         PFN_xrLocateSpace locate_space = nullptr;
-        if (XR_SUCCEEDED(resolve(*state, "xrCreateReferenceSpace", create_space))
-            && XR_SUCCEEDED(resolve(*state, "xrDestroySpace", destroy_space))
-            && XR_SUCCEEDED(resolve(*state, "xrLocateSpace", locate_space))
-            && state->spaces.initialize(handle, create_space, destroy_space, XR_REFERENCE_SPACE_TYPE_LOCAL))
+        if (XR_SUCCEEDED(resolve(*state, "xrCreateReferenceSpace", create_space)) &&
+            XR_SUCCEEDED(resolve(*state, "xrDestroySpace", destroy_space)) &&
+            XR_SUCCEEDED(resolve(*state, "xrLocateSpace", locate_space)) &&
+            state->spaces.initialize(handle, create_space, destroy_space,
+                                     XR_REFERENCE_SPACE_TYPE_LOCAL))
             head = state->spaces.locate(frame->predictedDisplayTime, locate_space);
     }
     publish_pose(*state, head, result == XR_SUCCESS && state->pose_allowed);
@@ -322,16 +331,16 @@ XrResult XRAPI_CALL end_frame(XrSession handle, const XrFrameEndInfo* info) {
         state->begun_frame.reset();
         view = state->spaces.view();
     }
-    if (!state->hud || !ticket || !ticket->render || !info || info->type != XR_TYPE_FRAME_END_INFO
-        || ticket->time != info->displayTime || !info->layerCount || !info->layers
-        || view == XR_NULL_HANDLE)
+    if (!state->hud || !ticket || !ticket->render || !info ||
+        info->type != XR_TYPE_FRAME_END_INFO || ticket->time != info->displayTime ||
+        !info->layerCount || !info->layers || view == XR_NULL_HANDLE)
         return next(handle, info);
     PFN_xrGetSystemProperties get_properties = nullptr;
     XrSystemProperties properties{};
     properties.type = XR_TYPE_SYSTEM_PROPERTIES;
-    if (XR_FAILED(resolve(*state, "xrGetSystemProperties", get_properties))
-        || get_properties(state->instance, state->system, &properties) != XR_SUCCESS
-        || info->layerCount >= properties.graphicsProperties.maxLayerCount)
+    if (XR_FAILED(resolve(*state, "xrGetSystemProperties", get_properties)) ||
+        get_properties(state->instance, state->system, &properties) != XR_SUCCESS ||
+        info->layerCount >= properties.graphicsProperties.maxLayerCount)
         return next(handle, info);
 
     std::vector<const XrCompositionLayerBaseHeader*> layers;
@@ -391,14 +400,18 @@ XrResult XRAPI_CALL poll_event(XrInstance instance, XrEventDataBuffer* event) {
         const auto state = session_route(change->session);
         if (state && state->instance == instance) {
             std::lock_guard lock(state->frame_mutex);
-            if (change->state == XR_SESSION_STATE_STOPPING || change->state == XR_SESSION_STATE_IDLE
-                || change->state == XR_SESSION_STATE_EXITING || change->state == XR_SESSION_STATE_LOSS_PENDING) {
+            if (change->state == XR_SESSION_STATE_STOPPING ||
+                change->state == XR_SESSION_STATE_IDLE ||
+                change->state == XR_SESSION_STATE_EXITING ||
+                change->state == XR_SESSION_STATE_LOSS_PENDING) {
                 state->pose_allowed = false;
                 state->waited_frame.reset();
                 state->begun_frame.reset();
                 retire_pose(change->session, XR_NULL_HANDLE);
-            } else if (change->state == XR_SESSION_STATE_READY || change->state == XR_SESSION_STATE_SYNCHRONIZED
-                || change->state == XR_SESSION_STATE_VISIBLE || change->state == XR_SESSION_STATE_FOCUSED) {
+            } else if (change->state == XR_SESSION_STATE_READY ||
+                       change->state == XR_SESSION_STATE_SYNCHRONIZED ||
+                       change->state == XR_SESSION_STATE_VISIBLE ||
+                       change->state == XR_SESSION_STATE_FOCUSED) {
                 state->pose_allowed = true;
             }
         }
@@ -414,8 +427,9 @@ XrResult XRAPI_CALL sync_actions(XrSession handle, const XrActionsSyncInfo* info
         return XR_ERROR_HANDLE_INVALID;
     PFN_xrSyncActions next = nullptr;
     const auto resolved = resolve(*state, "xrSyncActions", next);
-    const auto result = XR_FAILED(resolved) ? resolved
-        : next == sync_actions ? XR_ERROR_RUNTIME_FAILURE : next(handle, info);
+    const auto result = XR_FAILED(resolved)    ? resolved
+                        : next == sync_actions ? XR_ERROR_RUNTIME_FAILURE
+                                               : next(handle, info);
     std::lock_guard lock(state->input_mutex);
     state->snapshot.reset();
     if (result == XR_SUCCESS) {
@@ -439,14 +453,14 @@ std::optional<movement::Axes> current_input(SessionDispatch& session) {
 movement::Axis binding(const SessionDispatch& session, const XrActionStateGetInfo& info) {
     PFN_xrEnumerateBoundSourcesForAction enumerate = nullptr;
     PFN_xrPathToString stringify = nullptr;
-    if (XR_FAILED(resolve(session, "xrEnumerateBoundSourcesForAction", enumerate))
-        || XR_FAILED(resolve(session, "xrPathToString", stringify)))
+    if (XR_FAILED(resolve(session, "xrEnumerateBoundSourcesForAction", enumerate)) ||
+        XR_FAILED(resolve(session, "xrPathToString", stringify)))
         return movement::Axis::none;
     return movement::resolve_binding(session.instance, session.handle, info, enumerate, stringify);
 }
 
 XrResult XRAPI_CALL state_vector(XrSession handle, const XrActionStateGetInfo* info,
-                                XrActionStateVector2f* state) {
+                                 XrActionStateVector2f* state) {
     const auto session = session_route(handle);
     if (!session)
         return XR_ERROR_HANDLE_INVALID;
@@ -457,8 +471,8 @@ XrResult XRAPI_CALL state_vector(XrSession handle, const XrActionStateGetInfo* i
     if (next == state_vector)
         return XR_ERROR_RUNTIME_FAILURE;
     const auto result = next(handle, info, state);
-    if (result == XR_SUCCESS && info && info->type == XR_TYPE_ACTION_STATE_GET_INFO
-        && state && state->type == XR_TYPE_ACTION_STATE_VECTOR2F && state->isActive == XR_TRUE) {
+    if (result == XR_SUCCESS && info && info->type == XR_TYPE_ACTION_STATE_GET_INFO && state &&
+        state->type == XR_TYPE_ACTION_STATE_VECTOR2F && state->isActive == XR_TRUE) {
         const auto input = current_input(*session);
         if (input && binding(*session, *info) == movement::Axis::vector) {
             state->currentState.x = movement::stronger(state->currentState.x, input->x);
@@ -469,7 +483,7 @@ XrResult XRAPI_CALL state_vector(XrSession handle, const XrActionStateGetInfo* i
 }
 
 XrResult XRAPI_CALL state_float(XrSession handle, const XrActionStateGetInfo* info,
-                               XrActionStateFloat* state) {
+                                XrActionStateFloat* state) {
     const auto session = session_route(handle);
     if (!session)
         return XR_ERROR_HANDLE_INVALID;
@@ -480,8 +494,8 @@ XrResult XRAPI_CALL state_float(XrSession handle, const XrActionStateGetInfo* in
     if (next == state_float)
         return XR_ERROR_RUNTIME_FAILURE;
     const auto result = next(handle, info, state);
-    if (result == XR_SUCCESS && info && info->type == XR_TYPE_ACTION_STATE_GET_INFO
-        && state && state->type == XR_TYPE_ACTION_STATE_FLOAT && state->isActive == XR_TRUE) {
+    if (result == XR_SUCCESS && info && info->type == XR_TYPE_ACTION_STATE_GET_INFO && state &&
+        state->type == XR_TYPE_ACTION_STATE_FLOAT && state->isActive == XR_TRUE) {
         const auto input = current_input(*session);
         if (input) {
             const auto axis = binding(*session, *info);
@@ -494,9 +508,8 @@ XrResult XRAPI_CALL state_float(XrSession handle, const XrActionStateGetInfo* in
     return result;
 }
 
-XrResult XRAPI_CALL create(const XrInstanceCreateInfo* info,
-                          const XrApiLayerCreateInfo* layer_info,
-                          XrInstance* instance) {
+XrResult XRAPI_CALL create(const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo* layer_info,
+                           XrInstance* instance) {
     if (!info || !instance || info->type != XR_TYPE_INSTANCE_CREATE_INFO)
         return XR_ERROR_VALIDATION_FAILURE;
 
@@ -506,11 +519,11 @@ XrResult XRAPI_CALL create(const XrInstanceCreateInfo* info,
 
     const auto* link = layer_info->nextInfo;
     if (!valid_header(link, XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO,
-                      XR_API_LAYER_NEXT_INFO_STRUCT_VERSION)
-        || std::strncmp(link->layerName, layer_name, sizeof(link->layerName)) != 0
-        || !link->nextGetInstanceProcAddr || !link->nextCreateApiLayerInstance
-        || link->nextGetInstanceProcAddr == lookup || link->nextCreateApiLayerInstance == create
-        || link->next == link)
+                      XR_API_LAYER_NEXT_INFO_STRUCT_VERSION) ||
+        std::strncmp(link->layerName, layer_name, sizeof(link->layerName)) != 0 ||
+        !link->nextGetInstanceProcAddr || !link->nextCreateApiLayerInstance ||
+        link->nextGetInstanceProcAddr == lookup || link->nextCreateApiLayerInstance == create ||
+        link->next == link)
         return XR_ERROR_INITIALIZATION_FAILED;
 
     // Allocate registry storage before creating the downstream object.
@@ -621,7 +634,8 @@ XrResult XRAPI_CALL destroy(XrInstance instance) {
                         }
                     }
                 }
-                if (!overlay) break;
+                if (!overlay)
+                    break;
                 overlay->shutdown();
             }
             result = next_destroy(instance);
@@ -637,9 +651,8 @@ XrResult XRAPI_CALL destroy(XrInstance instance) {
         std::lock_guard lock(dispatch_mutex);
         const auto entry = find_instance(instance);
         if (XR_SUCCEEDED(result)) {
-            sessions.remove_if([instance](const auto& session) {
-                return session->instance == instance;
-            });
+            sessions.remove_if(
+                [instance](const auto& session) { return session->instance == instance; });
             instances.erase(entry);
         } else
             entry->destroying = false;
@@ -649,19 +662,19 @@ XrResult XRAPI_CALL destroy(XrInstance instance) {
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) XRAPI_ATTR XrResult XRAPI_CALL
-xrNegotiateLoaderApiLayerInterface(const XrNegotiateLoaderInfo* loader,
-                                   const char* name, XrNegotiateApiLayerRequest* request) {
-    if (!name || std::strcmp(name, layer_name) != 0
-        || !valid_header(loader, XR_LOADER_INTERFACE_STRUCT_LOADER_INFO,
-                         XR_LOADER_INFO_STRUCT_VERSION)
-        || !valid_header(request, XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST,
-                         XR_API_LAYER_INFO_STRUCT_VERSION))
+xrNegotiateLoaderApiLayerInterface(const XrNegotiateLoaderInfo* loader, const char* name,
+                                   XrNegotiateApiLayerRequest* request) {
+    if (!name || std::strcmp(name, layer_name) != 0 ||
+        !valid_header(loader, XR_LOADER_INTERFACE_STRUCT_LOADER_INFO,
+                      XR_LOADER_INFO_STRUCT_VERSION) ||
+        !valid_header(request, XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST,
+                      XR_API_LAYER_INFO_STRUCT_VERSION))
         return XR_ERROR_INITIALIZATION_FAILED;
 
     constexpr auto interface = XR_CURRENT_LOADER_API_LAYER_VERSION;
     const auto api = std::min(loader->maxApiVersion, XrVersion{XR_CURRENT_API_VERSION});
-    if (loader->minInterfaceVersion > interface || loader->maxInterfaceVersion < interface
-        || api < minimum_api || api < loader->minApiVersion)
+    if (loader->minInterfaceVersion > interface || loader->maxInterfaceVersion < interface ||
+        api < minimum_api || api < loader->minApiVersion)
         return XR_ERROR_INITIALIZATION_FAILED;
 
     request->layerInterfaceVersion = interface;

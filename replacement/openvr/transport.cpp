@@ -14,23 +14,41 @@
 namespace locomotion {
 namespace {
 class Fd {
-public:
+  public:
     explicit Fd(int value = -1) : value_(value) {}
-    ~Fd() { if (value_ >= 0) ::close(value_); }
+
+    ~Fd() {
+        if (value_ >= 0)
+            ::close(value_);
+    }
+
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
+
     Fd(Fd&& other) noexcept : value_(std::exchange(other.value_, -1)) {}
+
     Fd& operator=(Fd&& other) noexcept {
         if (this != &other) {
-            if (value_ >= 0) ::close(value_);
+            if (value_ >= 0)
+                ::close(value_);
             value_ = std::exchange(other.value_, -1);
         }
         return *this;
     }
-    int get() const { return value_; }
-    explicit operator bool() const { return value_ >= 0; }
-    bool close_checked() { return ::close(std::exchange(value_, -1)) == 0; }
-private:
+
+    int get() const {
+        return value_;
+    }
+
+    explicit operator bool() const {
+        return value_ >= 0;
+    }
+
+    bool close_checked() {
+        return ::close(std::exchange(value_, -1)) == 0;
+    }
+
+  private:
     int value_;
 };
 
@@ -40,19 +58,21 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 
 std::uint32_t read_word(const unsigned char* bytes) {
     return std::uint32_t(bytes[0]) | (std::uint32_t(bytes[1]) << 8) |
-        (std::uint32_t(bytes[2]) << 16) | (std::uint32_t(bytes[3]) << 24);
+           (std::uint32_t(bytes[2]) << 16) | (std::uint32_t(bytes[3]) << 24);
 }
+
 void write_word(unsigned char* bytes, std::uint32_t value) {
     for (unsigned i = 0; i < 4; ++i)
         bytes[i] = static_cast<unsigned char>(value >> (8 * i));
 }
+
 void write_float(unsigned char* bytes, float value) {
     write_word(bytes, std::bit_cast<std::uint32_t>(value));
 }
 
 bool owned_file(const struct stat& info) {
-    return S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
-        info.st_nlink == 1 && !(info.st_mode & (S_IWGRP | S_IWOTH));
+    return S_ISREG(info.st_mode) && info.st_uid == geteuid() && info.st_nlink == 1 &&
+           !(info.st_mode & (S_IWGRP | S_IWOTH));
 }
 
 // Traverse every component using directory descriptors so intermediate links
@@ -63,7 +83,8 @@ Fd open_directory(const std::string& path, bool create_leaf = false) {
         return Fd();
     }
     Fd current(open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (!current) return current;
+    if (!current)
+        return current;
     std::size_t begin = 1;
     while (begin < path.size()) {
         auto end = path.find('/', begin);
@@ -74,17 +95,19 @@ Fd open_directory(const std::string& path, bool create_leaf = false) {
             return Fd();
         }
         if (leaf && create_leaf && mkdirat(current.get(), part.c_str(), 0700) < 0 &&
-            errno != EEXIST) return Fd();
-        Fd next(openat(current.get(), part.c_str(),
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            errno != EEXIST)
+            return Fd();
+        Fd next(
+            openat(current.get(), part.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (!next) {
             const int saved = errno;
             current.close_checked();
             errno = saved;
             return Fd();
         }
-        struct stat info {};
-        if (fstat(next.get(), &info) < 0) return Fd();
+        struct stat info{};
+        if (fstat(next.get(), &info) < 0)
+            return Fd();
         const bool trusted_owner = info.st_uid == 0 || info.st_uid == geteuid();
         const bool writable = info.st_mode & (S_IWGRP | S_IWOTH);
         const bool trusted_sticky = info.st_uid == 0 && (info.st_mode & S_ISVTX);
@@ -94,7 +117,8 @@ Fd open_directory(const std::string& path, bool create_leaf = false) {
             return Fd();
         }
         current = std::move(next);
-        if (leaf) return current;
+        if (leaf)
+            return current;
         begin = end + 1;
     }
     errno = EINVAL;
@@ -102,14 +126,16 @@ Fd open_directory(const std::string& path, bool create_leaf = false) {
 }
 
 std::optional<Sample> read_sample(int fd) {
-    struct stat before {}, after {};
+    struct stat before{}, after{};
     if (fstat(fd, &before) < 0 || !owned_file(before) || before.st_size != 16)
         return {};
     std::array<unsigned char, 17> buffer{};
     ssize_t size;
-    do { size = pread(fd, buffer.data(), buffer.size(), 0); } while (size < 0 && errno == EINTR);
-    if (size != 16 || fstat(fd, &after) < 0 || !owned_file(after) ||
-        after.st_size != 16 || before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+    do {
+        size = pread(fd, buffer.data(), buffer.size(), 0);
+    } while (size < 0 && errno == EINTR);
+    if (size != 16 || fstat(fd, &after) < 0 || !owned_file(after) || after.st_size != 16 ||
+        before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
         before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
         before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
         before.st_ctim.tv_nsec != after.st_ctim.tv_nsec)
@@ -123,8 +149,10 @@ bool write_all(int fd, const PoseRecord& bytes) {
     std::size_t offset = 0;
     while (offset < bytes.size()) {
         const auto count = write(fd, bytes.data() + offset, bytes.size() - offset);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
         offset += static_cast<std::size_t>(count);
     }
     return true;
@@ -134,10 +162,11 @@ bool write_all(int fd, const PoseRecord& bytes) {
 std::optional<Sample> decode_input(const std::array<unsigned char, 16>& bytes) {
     Sample sample{{std::bit_cast<float>(read_word(bytes.data())),
                    std::bit_cast<float>(read_word(bytes.data() + 4))},
-                  read_word(bytes.data() + 8), read_word(bytes.data() + 12)};
+                  read_word(bytes.data() + 8),
+                  read_word(bytes.data() + 12)};
     if ((sample.flags & gamepad_flag) || !std::isfinite(sample.axes.x) ||
-        !std::isfinite(sample.axes.y) || std::abs(sample.axes.x) > 1 ||
-        std::abs(sample.axes.y) > 1) return {};
+        !std::isfinite(sample.axes.y) || std::abs(sample.axes.x) > 1 || std::abs(sample.axes.y) > 1)
+        return {};
     return sample;
 }
 
@@ -162,19 +191,22 @@ Axes InputReader::read(Clock::time_point now) {
     for (std::size_t i = 0; i < directories_.size(); ++i) {
         auto directory = open_directory(directories_[i]);
         if (!directory) {
-            if (errno == ENOENT) continue;
+            if (errno == ENOENT)
+                continue;
             break;
         }
-        Fd input(openat(directory.get(), "input",
-            O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+        Fd input(openat(directory.get(), "input", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
         if (!input) {
-            if (errno == ENOENT) continue;
+            if (errno == ENOENT)
+                continue;
             break;
         }
-        struct stat info {};
-        if (fstat(directory.get(), &info) < 0) break;
+        struct stat info{};
+        if (fstat(directory.get(), &info) < 0)
+            break;
         const auto sample = read_sample(input.get());
-        if (!sample) break;
+        if (!sample)
+            break;
         if (!previous_ || source_ != i || source_device_ != info.st_dev ||
             source_inode_ != info.st_ino) {
             reset();
@@ -183,12 +215,13 @@ Axes InputReader::read(Clock::time_point now) {
             source_inode_ = info.st_ino;
         } else if (sample->sequence != previous_->sequence) {
             advanced_ = now;
-        } else if (sample->axes.x != previous_->axes.x ||
-                   sample->axes.y != previous_->axes.y || sample->flags != previous_->flags) {
+        } else if (sample->axes.x != previous_->axes.x || sample->axes.y != previous_->axes.y ||
+                   sample->flags != previous_->flags) {
             break;
         }
         previous_ = sample;
-        if (!advanced_ || now - *advanced_ >= input_expiry) return {};
+        if (!advanced_ || now - *advanced_ >= input_expiry)
+            return {};
         return sample->axes;
     }
     reset();
@@ -198,13 +231,16 @@ Axes InputReader::read(Clock::time_point now) {
 PoseRecord encode_pose(std::uint32_t sequence, const std::optional<Matrix>& head) {
     PoseRecord record{};
     write_word(record.data(), sequence);
-    if (!head) return record;
+    if (!head)
+        return record;
     for (float value : *head)
-        if (!std::isfinite(value)) return record;
+        if (!std::isfinite(value))
+            return record;
     // The HMD's forward vector is the negative third rotation column.
     const float right = -(*head)[2];
     const float forward = (*head)[10];
-    if (std::hypot(right, forward) < 1e-6f) return record;
+    if (std::hypot(right, forward) < 1e-6f)
+        return record;
     const float yaw = std::atan2(right, forward) * (180.0f / std::numbers::pi_v<float>);
     write_word(record.data() + 4, 1);
     for (std::size_t i = 0; i < head->size(); ++i)
@@ -217,20 +253,25 @@ PoseWriter::PoseWriter(std::string directory) : directory_(std::move(directory))
 
 bool PoseWriter::publish(const std::optional<Matrix>& head) {
     auto directory = open_directory(directory_, true);
-    if (!directory) return false;
+    if (!directory)
+        return false;
     constexpr auto name = "poses_openvr";
-    struct stat existing {};
+    struct stat existing{};
     if (fstatat(directory.get(), name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!owned_file(existing)) return false;
-    } else if (errno != ENOENT) return false;
+        if (!owned_file(existing))
+            return false;
+    } else if (errno != ENOENT)
+        return false;
 
     auto next = sequence_ + 1;
-    if (!next) next = 1;
-    const auto temporary = std::string(".poses_openvr.") + std::to_string(getpid()) +
-        "." + std::to_string(next);
+    if (!next)
+        next = 1;
+    const auto temporary =
+        std::string(".poses_openvr.") + std::to_string(getpid()) + "." + std::to_string(next);
     Fd file(openat(directory.get(), temporary.c_str(),
-        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (!file) return false;
+                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!file)
+        return false;
     const bool written = write_all(file.get(), encode_pose(next, head));
     const bool closed = file.close_checked();
     if (!written || !closed ||

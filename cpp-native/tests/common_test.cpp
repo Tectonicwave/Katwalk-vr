@@ -132,11 +132,27 @@ void test_device_resolution() {
 
     assert(resolve_device("seat", devices)->path == "/dev/hidraw2");
     assert(!resolve_device("armband", devices));
+
+    const std::vector<HidDevice> unknown{{"/dev/hidraw3", "FFFF", "KATVR", "", ""}};
+    assert(!resolve_device("receiver", unknown));
+    const std::vector<HidDevice> named_unknown{
+        {"/dev/hidraw3", "FFFF", "KATVR Receiver", "", "receiver"}};
+    const auto named = resolve_device("receiver", named_unknown);
+    assert(named && !legacy_role_product("receiver", named->pid));
+    assert(!legacy_role_product("receiver", "FFFF"));
+    assert(legacy_role_product("receiver", "3F12"));
+    assert(legacy_role_product("receiver", "2F37"));
+    assert(legacy_role_product("receiver", "3F37"));
+    assert(legacy_role_product("seat", "BF12"));
+    assert(legacy_role_product("armband", "BF13"));
+    assert(!legacy_role_product("seat", "FFFF"));
+    assert(!legacy_role_product("armband", "FFFF"));
 }
 
 void test_profile_write_targets(const fs::path& path) {
     write_json(path, {{"profiles", {{"default", {{"deadzone", 60.0}, {"future_key", 17}}}}},
-                      {"active", "default"}, {"game_overrides", {{"broken", nullptr}}}});
+                      {"active", "default"},
+                      {"game_overrides", {{"broken", nullptr}}}});
 
     bool rejected = false;
     try {

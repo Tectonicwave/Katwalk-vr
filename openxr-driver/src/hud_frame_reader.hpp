@@ -88,6 +88,7 @@ class HudFrameReader {
 
   public:
     explicit HudFrameReader(std::string path) : path_(std::move(path)) {}
+
     ~HudFrameReader() {
         close();
     }
