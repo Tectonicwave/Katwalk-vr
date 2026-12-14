@@ -8,9 +8,11 @@ openxr-driver/bin/
 cpp-native/bin/
 cpp-native/build/
 dev
+!/scripts/dev/
 target/
 
 openvr-driver/katwalk/bin/
+/replacement/*/build/
 
 captures/
 .tmp-kokoro-research/
@@ -36,3 +38,11 @@ dist/
 *.swp
 *.swo
 *~
+
+# Keep private release material and local bundles out of this checkout.
+/private/
+/docs/internal/
+*.AppImage
+*.AppImage.zsync
+*.AppDir/
+/*-private/
