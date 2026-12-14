@@ -82,17 +82,13 @@ make -C cpp-native analyze    # GCC -fanalyzer with warnings as errors
 make -C cpp-native check      # all four lanes
 ```
 
-All first-party C++ code follows [`../docs/native-cpp-safety.md`](../docs/native-cpp-safety.md)
-and uses the shared `include/safety.hpp` ownership/bounds primitives. Each diagnostic
+Follow the code style above and the shared [ownership and bounds primitives](include/safety.hpp). Each diagnostic
 lane has separate `build-*` and `bin-*` directories, so sanitizer instrumentation never
 replaces optimized production binaries. The voice generator remains opt-in; its
 `voicegen-test` target exercises ONNX/eSpeak when the local model and runtime libraries
 are available.
 
-See [`../docs/native-cpp-safety-validation.md`](../docs/native-cpp-safety-validation.md)
-for the latest verified results and host-package blockers. In particular, this host is
-missing the ASan/UBSan/LSan and TSan runtimes, so those lanes are configured but not yet
-verified here.
+The [Makefile](Makefile) defines the validation lanes. Sanitizer lanes require the corresponding compiler runtimes; a configured lane does not establish a passing result.
 
 Configuration and ABI tests use an isolated temporary directory. Hardware and
 VR validation are separate from this offline suite. Never execute a diagnostic
