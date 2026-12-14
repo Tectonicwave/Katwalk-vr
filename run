@@ -46,6 +46,29 @@ fi
 script_dir=$(dirname -- "${BASH_SOURCE[0]}") || exit 1
 cd -- "$script_dir" || exit 1
 
+# Only the packaged launcher may request a restart of its original image.
+# The Rust updater independently validates the executable and replaces it
+# atomically before returning the reserved restart status.
+restart_image=
+valid_restart_image() {
+    local parent="${1%/*}" file_mode dir_mode
+    [[ "$1" == /* && -f "$1" && ! -L "$1" && -O "$1" && -x "$1" ]] || return 1
+    [[ $(realpath -e -- "$1" 2>/dev/null) == "$1" ]] || return 1
+    parent=${parent:-/}
+    [[ -d "$parent" && -O "$parent" ]] || return 1
+    file_mode=$(stat -c %a -- "$1" 2>/dev/null) || return 1
+    dir_mode=$(stat -c %a -- "$parent" 2>/dev/null) || return 1
+    [[ "$file_mode" =~ ^[0-7]{3,4}$ && "$dir_mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$file_mode & 07022) == 0 && (8#$dir_mode & 0022) == 0 ))
+}
+if [[ ${KATWALK_APPIMAGE:-} == /* && ${APPIMAGE:-} == /* &&
+      ${APPDIR:-} == /* && -x AppRun && "$APPDIR" -ef . &&
+      "$APPIMAGE" == "$KATWALK_APPIMAGE" ]] &&
+   valid_restart_image "$KATWALK_APPIMAGE"; then
+    restart_image=$KATWALK_APPIMAGE
+else
+    unset KATWALK_APPIMAGE
+fi
 export KATWALK_OUTPUT_MODE="$mode"
 GAMEPAD=cpp-native/bin/katwalk-gamepad
 if [[ "$mode" == gamepad && ! -x "$GAMEPAD" ]]; then
@@ -85,10 +108,24 @@ app=
 overlay=
 gamepad=
 
+wait_child() {
+    # A trapped signal can interrupt wait before the child actually exits.
+    while :; do
+        interrupted=0
+        wait "$1" 2>/dev/null || true
+        (( interrupted )) || break
+    done
+}
+
 cleanup() {
-    local status="$1"
-    # Do not let repeated Ctrl-C interrupt the device's shutdown handshake.
-    trap '' INT TERM
+    local status="$1" restart="${2:-0}" interrupted=0 variable replacement
+    if (( restart )); then
+        # Cancel the restart on a shutdown signal but finish reaping children.
+        trap 'restart=0; interrupted=1; status=130' INT
+        trap 'restart=0; interrupted=1; status=143' TERM
+    else
+        trap '' INT TERM
+    fi
     # The Rust app's ctrlc handler handles SIGINT. The overlay handles SIGTERM.
     if [[ -n "$app" ]]; then
         kill -INT "$app" 2>/dev/null || true
@@ -101,13 +138,34 @@ cleanup() {
     fi
 
     if [[ -n "$app" ]]; then
-        wait "$app" 2>/dev/null || true
+        wait_child "$app"
     fi
     if [[ -n "$overlay" ]]; then
-        wait "$overlay" 2>/dev/null || true
+        wait_child "$overlay"
     fi
     if [[ -n "$gamepad" ]]; then
-        wait "$gamepad" 2>/dev/null || true
+        wait_child "$gamepad"
+    fi
+    if (( restart )) && valid_restart_image "$restart_image"; then
+        # Leave the old mounted AppDir before relaunching. A new child has no
+        # dependency on that mount; the old AppImage runtime can then exit.
+        cd -- / || exit 1
+        unset APPDIR ARGV0 OWD KATWALK_APPIMAGE KATWALK_OUTPUT_MODE
+        for variable in ${!APPIMAGE@}; do
+            unset "$variable"
+        done
+        if (( restart )); then
+            env --default-signal=INT,TERM -- "$restart_image" "--$mode" </dev/null &
+            replacement=$!
+            # If a signal arrived while starting the new child, forward it and
+            # preserve the cancellation status instead of reporting success.
+            if (( ! restart )); then
+                kill -TERM "$replacement" 2>/dev/null || true
+                wait_child "$replacement"
+            else
+                exit 0
+            fi
+        fi
     fi
     exit "$status"
 }
@@ -141,7 +199,9 @@ fi
 wait -n -p finished "${children[@]}"
 status=$?
 
+restart_requested=0
 if [[ "${finished:-}" == "$app" ]]; then
+    if [[ "$status" == 76 && -n "$restart_image" ]]; then restart_requested=1; fi
     app=
 fi
 if [[ "${finished:-}" == "$overlay" ]]; then
@@ -151,4 +211,4 @@ if [[ "${finished:-}" == "$gamepad" ]]; then
     gamepad=
 fi
 
-cleanup "$status"
+cleanup "$status" "$restart_requested"

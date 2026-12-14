@@ -971,10 +971,14 @@ impl SensorSession {
         let sample = self.sample_at(sample_now, quat);
         let left_ready = sample.fresh_left;
         let right_ready = sample.fresh_right;
+        let gait_contact = [
+            left_ready && self.left_shoe.contact_reports >= CONTACT_CONFIRM_REPORTS,
+            right_ready && self.right_shoe.contact_reports >= CONTACT_CONFIRM_REPORTS,
+        ];
         let muted = services
             .calibration
             .lock()
-            .map(|mut c| c.observe(sample))
+            .map(|mut c| c.observe(sample, gait_contact))
             .unwrap_or(true);
 
         if !valid_quaternion(quat) {
@@ -1007,8 +1011,8 @@ impl SensorSession {
         // independently of the legacy confidence filter.
         let motion_sample = if params.pace_model >= 0.5 {
             Sample {
-                gl: left_ready && self.left_shoe.contact_reports >= CONTACT_CONFIRM_REPORTS,
-                gr: right_ready && self.right_shoe.contact_reports >= CONTACT_CONFIRM_REPORTS,
+                gl: gait_contact[0],
+                gr: gait_contact[1],
                 ..sample
             }
         } else {

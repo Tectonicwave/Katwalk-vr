@@ -2,6 +2,10 @@
 
 A Linux desktop controller for KAT Walk treadmills, with SteamVR and OpenXR integration. Configure movement, check sensor status and keep track of local walking activity.
 
+**[Download the latest AppImage release](https://github.com/Tectonicwave/Katwalk-vr/releases/latest)** · [All releases](https://github.com/Tectonicwave/Katwalk-vr/releases)
+
+On the release page, download the x86-64 AppImage under Assets. Make it executable and open it. Device permissions and separate VR driver setup are described below.
+
 ## Screenshots
 
 ![Home dashboard showing sensor readiness and daily activity](docs/images/dashboard.png)
@@ -87,7 +91,9 @@ The installer registers the OpenXR layer and detects SteamVR in standard native 
 
 Wake the direction sensor and both shoes, then recenter while facing forward. Use Movement to adjust pace and direction for your games. For games that accept gamepad movement, install the optional uinput rule and run `./run --gamepad` instead. This mode is separate from VR movement injection.
 
-Updates checks for stable GitHub releases and links to the download page. Close the controller and VR games before replacing your build. Updates are not installed automatically.
+The Updates panel checks GitHub for stable releases at startup and periodically. On a writable, user-owned AppImage, choose **Download and restart** to download and verify the new image before replacing the existing file. Stop walking, finish calibration and close VR games before updating. Source builds link to the release page. Updates are never installed without your approval.
+
+Guided auto-calibration now fits the user's optical shoe motion and, where supported by the captured gait, cadence-assisted pace and personalised sprint recognition. Learned settings are accepted only after replay validation; if the capture is ambiguous, the app may reject calibration and leave settings unchanged. These are joystick-control estimates, not independently measured physical speed. Manual tuning remains available. Changing the sprint threshold or other settings that affect its learned inputs returns sprint detection to the manual threshold model.
 
 ## Device permissions and troubleshooting
 

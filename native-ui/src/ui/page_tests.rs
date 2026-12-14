@@ -30,6 +30,7 @@ fn render_all_pages_across_window_sizes() {
             active_custom_game: Arc::new(RwLock::new(None)),
             recenter: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
+            restart: Arc::new(AtomicBool::new(false)),
             calibration: Arc::new(Mutex::new(calibration::Capture::default())),
             fitness_journal: Arc::new(fitness_journal::FitnessJournal::new(activity)),
         },

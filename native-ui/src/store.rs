@@ -181,6 +181,32 @@ pub struct Params {
     pub base_scale: f32,
     pub accel_up: f32,
     pub accel_down: f32,
+    // Optional calibrated pace and sprint model. Old profiles use legacy behavior.
+    pub pace_cadence_weight: f32,
+    pub pace_cadence_floor: f32,
+    pub pace_cadence_gate: f32,
+    pub sprint_classifier_enabled: f32,
+    pub sprint_reference_scale: f32,
+    pub sprint_classifier_cut: f32,
+    pub sprint_classifier_release: f32,
+    pub sprint_classifier_delay: f32,
+    pub sprint_classifier_floor: f32,
+    pub sprint_speed_mid: f32,
+    pub sprint_speed_scale: f32,
+    pub sprint_speed_direction: f32,
+    pub sprint_speed_weight: f32,
+    pub sprint_cadence_mid: f32,
+    pub sprint_cadence_scale: f32,
+    pub sprint_cadence_direction: f32,
+    pub sprint_cadence_weight: f32,
+    pub sprint_contact_mid: f32,
+    pub sprint_contact_scale: f32,
+    pub sprint_contact_direction: f32,
+    pub sprint_contact_weight: f32,
+    pub sprint_stride_mid: f32,
+    pub sprint_stride_scale: f32,
+    pub sprint_stride_direction: f32,
+    pub sprint_stride_weight: f32,
     pub cadence_gain: f32,
     pub min_cadence: f32,
     // Hardware feedback is independent of the calibrated movement model.
@@ -220,6 +246,31 @@ impl Default for Params {
             base_scale: 1.0 / 350.0,
             accel_up: 0.15,
             accel_down: 0.30,
+            pace_cadence_weight: 0.0,
+            pace_cadence_floor: 0.0,
+            pace_cadence_gate: 1.0,
+            sprint_classifier_enabled: 0.0,
+            sprint_reference_scale: 0.0,
+            sprint_classifier_cut: 0.0,
+            sprint_classifier_release: 0.0,
+            sprint_classifier_delay: 0.0,
+            sprint_classifier_floor: 0.0,
+            sprint_speed_mid: 0.0,
+            sprint_speed_scale: 1.0,
+            sprint_speed_direction: 1.0,
+            sprint_speed_weight: 0.0,
+            sprint_cadence_mid: 0.0,
+            sprint_cadence_scale: 1.0,
+            sprint_cadence_direction: 1.0,
+            sprint_cadence_weight: 0.0,
+            sprint_contact_mid: 0.0,
+            sprint_contact_scale: 1.0,
+            sprint_contact_direction: 1.0,
+            sprint_contact_weight: 0.0,
+            sprint_stride_mid: 0.0,
+            sprint_stride_scale: 1.0,
+            sprint_stride_direction: 1.0,
+            sprint_stride_weight: 0.0,
             cadence_gain: 1.5,
             min_cadence: 1.4,
             walking_vibration: 0.0,
@@ -251,12 +302,68 @@ fn decode_profile(values: &serde_json::Value) -> io::Result<Params> {
         }
     }
 
-    Ok(serde_json::from_value(serde_json::Value::Object(
-        normalized,
-    ))?)
+    let params: Params = serde_json::from_value(serde_json::Value::Object(normalized))?;
+    if !params.valid_calibration_model() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid calibrated model parameters",
+        ));
+    }
+    Ok(params)
 }
 
 impl Params {
+    // Validate every fitted coefficient, even when disabled.
+    pub(crate) fn valid_calibration_model(&self) -> bool {
+        let range = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
+        if !range(self.pace_cadence_weight, 0.0, 3.0)
+            || !range(self.pace_cadence_floor, 0.0, 4.0)
+            || !range(self.pace_cadence_gate, 0.25, 256.0)
+            || !matches!(self.sprint_classifier_enabled, 0.0 | 1.0)
+            || !range(self.sprint_reference_scale, 0.0, 20.0)
+            || !range(self.sprint_classifier_cut, -2.0, 2.0)
+            || !range(self.sprint_classifier_release, 0.0, 0.05)
+            || !range(self.sprint_classifier_delay, 0.0, 0.1)
+            || !range(self.sprint_classifier_floor, 0.0, 10000.0)
+        {
+            return false;
+        }
+        let features = [
+            (
+                self.sprint_speed_mid,
+                self.sprint_speed_scale,
+                self.sprint_speed_direction,
+                self.sprint_speed_weight,
+            ),
+            (
+                self.sprint_cadence_mid,
+                self.sprint_cadence_scale,
+                self.sprint_cadence_direction,
+                self.sprint_cadence_weight,
+            ),
+            (
+                self.sprint_contact_mid,
+                self.sprint_contact_scale,
+                self.sprint_contact_direction,
+                self.sprint_contact_weight,
+            ),
+            (
+                self.sprint_stride_mid,
+                self.sprint_stride_scale,
+                self.sprint_stride_direction,
+                self.sprint_stride_weight,
+            ),
+        ];
+        features.iter().all(|&(mid, scale, direction, weight)| {
+            range(mid, 0.0, 1000000.0)
+                && range(scale, 0.000001, 1000000.0)
+                && matches!(direction, -1.0 | 1.0)
+                && range(weight, 0.0, 2.0)
+        }) && (self.sprint_classifier_enabled == 0.0
+            || (self.sprint_speed_weight > 0.0
+                && (self.sprint_reference_scale > 0.0 || self.pace_cadence_weight == 0.0)))
+    }
+
     pub fn refresh_hz(&self) -> Option<u16> {
         // Explicitly enabled, bounded software refresh only. This is not a
         // request to change the USB endpoint or physical sampling rate.
@@ -300,6 +407,31 @@ impl Params {
             "base_scale" => self.base_scale,
             "accel_up" => self.accel_up,
             "accel_down" => self.accel_down,
+            "pace_cadence_weight" => self.pace_cadence_weight,
+            "pace_cadence_floor" => self.pace_cadence_floor,
+            "pace_cadence_gate" => self.pace_cadence_gate,
+            "sprint_classifier_enabled" => self.sprint_classifier_enabled,
+            "sprint_reference_scale" => self.sprint_reference_scale,
+            "sprint_classifier_cut" => self.sprint_classifier_cut,
+            "sprint_classifier_release" => self.sprint_classifier_release,
+            "sprint_classifier_delay" => self.sprint_classifier_delay,
+            "sprint_classifier_floor" => self.sprint_classifier_floor,
+            "sprint_speed_mid" => self.sprint_speed_mid,
+            "sprint_speed_scale" => self.sprint_speed_scale,
+            "sprint_speed_direction" => self.sprint_speed_direction,
+            "sprint_speed_weight" => self.sprint_speed_weight,
+            "sprint_cadence_mid" => self.sprint_cadence_mid,
+            "sprint_cadence_scale" => self.sprint_cadence_scale,
+            "sprint_cadence_direction" => self.sprint_cadence_direction,
+            "sprint_cadence_weight" => self.sprint_cadence_weight,
+            "sprint_contact_mid" => self.sprint_contact_mid,
+            "sprint_contact_scale" => self.sprint_contact_scale,
+            "sprint_contact_direction" => self.sprint_contact_direction,
+            "sprint_contact_weight" => self.sprint_contact_weight,
+            "sprint_stride_mid" => self.sprint_stride_mid,
+            "sprint_stride_scale" => self.sprint_stride_scale,
+            "sprint_stride_direction" => self.sprint_stride_direction,
+            "sprint_stride_weight" => self.sprint_stride_weight,
             "cadence_gain" => self.cadence_gain,
             "min_cadence" => self.min_cadence,
             "walking_vibration" => self.walking_vibration,
@@ -339,6 +471,31 @@ impl Params {
             "base_scale" => self.base_scale = value,
             "accel_up" => self.accel_up = value,
             "accel_down" => self.accel_down = value,
+            "pace_cadence_weight" => self.pace_cadence_weight = value,
+            "pace_cadence_floor" => self.pace_cadence_floor = value,
+            "pace_cadence_gate" => self.pace_cadence_gate = value,
+            "sprint_classifier_enabled" => self.sprint_classifier_enabled = value,
+            "sprint_reference_scale" => self.sprint_reference_scale = value,
+            "sprint_classifier_cut" => self.sprint_classifier_cut = value,
+            "sprint_classifier_release" => self.sprint_classifier_release = value,
+            "sprint_classifier_delay" => self.sprint_classifier_delay = value,
+            "sprint_classifier_floor" => self.sprint_classifier_floor = value,
+            "sprint_speed_mid" => self.sprint_speed_mid = value,
+            "sprint_speed_scale" => self.sprint_speed_scale = value,
+            "sprint_speed_direction" => self.sprint_speed_direction = value,
+            "sprint_speed_weight" => self.sprint_speed_weight = value,
+            "sprint_cadence_mid" => self.sprint_cadence_mid = value,
+            "sprint_cadence_scale" => self.sprint_cadence_scale = value,
+            "sprint_cadence_direction" => self.sprint_cadence_direction = value,
+            "sprint_cadence_weight" => self.sprint_cadence_weight = value,
+            "sprint_contact_mid" => self.sprint_contact_mid = value,
+            "sprint_contact_scale" => self.sprint_contact_scale = value,
+            "sprint_contact_direction" => self.sprint_contact_direction = value,
+            "sprint_contact_weight" => self.sprint_contact_weight = value,
+            "sprint_stride_mid" => self.sprint_stride_mid = value,
+            "sprint_stride_scale" => self.sprint_stride_scale = value,
+            "sprint_stride_direction" => self.sprint_stride_direction = value,
+            "sprint_stride_weight" => self.sprint_stride_weight = value,
             "cadence_gain" => self.cadence_gain = value,
             "min_cadence" => self.min_cadence = value,
             "walking_vibration" => self.walking_vibration = value,
@@ -456,6 +613,23 @@ impl Store {
             }
         }
 
+        for (appid, overrides) in &store.game_overrides {
+            if !store.effective(Some(appid)).valid_calibration_model() {
+                return Err(invalid("calibrated game override"));
+            }
+            let mut single = Params::default();
+            for (key, value) in overrides {
+                single.set(key, *value);
+            }
+            single.sprint_classifier_enabled = 0.0;
+            if !single.valid_calibration_model()
+                || overrides
+                    .get("sprint_classifier_enabled")
+                    .is_some_and(|v| !matches!(*v, 0.0 | 1.0))
+            {
+                return Err(invalid("calibrated game override value"));
+            }
+        }
         Ok(store)
     }
 
@@ -475,7 +649,50 @@ impl Store {
         params
     }
 
-    pub fn set_value(&mut self, appid: Option<&str>, key: &str, value: f32) {
+    // These controls change the learned classifier's input distribution or
+    // its intended movement mode. Manual adjustments retain the fitted pace
+    // mapping, but return sprint to the manual threshold on actual output.
+    fn invalidates_sprint_classifier(key: &str) -> bool {
+        matches!(
+            key,
+            "speed_multiplier"
+                | "deadzone"
+                | "accuracy"
+                | "forward_sens"
+                | "lateral_sens"
+                | "back_sens"
+                | "walk_speed_type"
+                | "constant_speed"
+                | "cruise_enabled"
+                | "cruise_speed"
+                | "cruise_engage_s"
+                | "sprint_threshold"
+                | "speed_scale"
+                | "paired_steering"
+                | "left_gait_yaw"
+                | "right_gait_yaw"
+                | "left_gait_yaw_fast"
+                | "right_gait_yaw_fast"
+                | "gait_yaw_fade_start"
+                | "gait_yaw_fade_end"
+                | "turn_slowdown"
+                | "pace_model"
+                | "base_scale"
+                | "accel_up"
+                | "accel_down"
+        )
+    }
+
+    fn has_learned_sprint(p: &Params) -> bool {
+        p.sprint_classifier_enabled != 0.0 || p.sprint_reference_scale != 0.0
+    }
+
+    fn invalidate_sprint_classifier(&mut self, appid: Option<&str>) {
+        self.write_value(appid, "sprint_classifier_enabled", 0.0);
+        self.write_value(appid, "sprint_reference_scale", 0.0);
+    }
+
+    fn write_value(&mut self, appid: Option<&str>, key: &str, value: f32) {
         if let Some(id) = appid {
             self.game_overrides
                 .entry(id.to_owned())
@@ -486,6 +703,70 @@ impl Store {
                 .entry(self.active.clone())
                 .or_default()
                 .set(key, value);
+        }
+    }
+
+    /// Manual control setter. Calibration uses its separate atomic writeback.
+    pub fn set_value(&mut self, appid: Option<&str>, key: &str, value: f32) {
+        let before = self.effective(appid);
+        if !Self::invalidates_sprint_classifier(key) || before.get(key) == value {
+            self.write_value(appid, key, value);
+            return;
+        }
+        if appid.is_some() {
+            self.write_value(appid, key, value);
+            if Self::has_learned_sprint(&before) {
+                self.invalidate_sprint_classifier(appid);
+            }
+            return;
+        }
+
+        // A default edit may change the feature stream of a game-specific
+        // learned classifier if that game inherits this key. Do not invalidate
+        // independent calibrated games whose effective inputs remain unchanged.
+        let invalidate_default = Self::has_learned_sprint(&before);
+        let affected: Vec<_> = self
+            .game_overrides
+            .iter()
+            .filter_map(|(id, overrides)| {
+                let effective = self.effective(Some(id));
+                let inherits_edited = !overrides.contains_key(key);
+                let inherits_cleared_reference = invalidate_default
+                    && before.sprint_reference_scale != 0.0
+                    && !overrides.contains_key("sprint_reference_scale");
+                (Self::has_learned_sprint(&effective)
+                    && (inherits_edited || inherits_cleared_reference))
+                    .then(|| id.clone())
+            })
+            .collect();
+        self.write_value(None, key, value);
+        if invalidate_default {
+            self.invalidate_sprint_classifier(None);
+        }
+        for id in affected {
+            self.invalidate_sprint_classifier(Some(&id));
+        }
+    }
+
+    /// Reset one manual game override. Full override removal instead inherits
+    /// the complete default profile, including its internally consistent fit.
+    pub fn reset_game_override(&mut self, appid: &str, key: &str) {
+        let before = self.effective(Some(appid));
+        let Some(overrides) = self.game_overrides.get_mut(appid) else {
+            return;
+        };
+        if overrides.remove(key).is_none() {
+            return;
+        }
+        if overrides.is_empty() {
+            self.game_overrides.remove(appid);
+        }
+        let after = self.effective(Some(appid));
+        if Self::invalidates_sprint_classifier(key)
+            && before.get(key) != after.get(key)
+            && (Self::has_learned_sprint(&before) || Self::has_learned_sprint(&after))
+        {
+            self.invalidate_sprint_classifier(Some(appid));
         }
     }
 }
@@ -575,5 +856,194 @@ mod transaction_tests {
         assert_eq!(fs::read(&path).unwrap(), b"{ broken");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod calibrated_model_tests {
+    use super::*;
+
+    fn fitted() -> Params {
+        Params {
+            pace_model: 1.0,
+            pace_cadence_weight: 1.0,
+            pace_cadence_floor: 2.1,
+            pace_cadence_gate: 0.8,
+            sprint_classifier_enabled: 1.0,
+            sprint_reference_scale: 0.66,
+            sprint_classifier_cut: -0.2,
+            sprint_classifier_release: 0.05,
+            sprint_classifier_delay: 0.1,
+            sprint_classifier_floor: 1.4,
+            sprint_speed_mid: 3.0,
+            sprint_speed_scale: 1.2,
+            sprint_speed_weight: 1.0,
+            sprint_cadence_mid: 2.5,
+            sprint_cadence_scale: 0.5,
+            sprint_cadence_weight: 1.0,
+            sprint_contact_mid: 1.2,
+            sprint_contact_scale: 0.4,
+            sprint_contact_direction: -1.0,
+            sprint_contact_weight: 2.0,
+            sprint_stride_mid: 750.0,
+            sprint_stride_scale: 220.0,
+            sprint_stride_weight: 1.0,
+            ..Params::default()
+        }
+    }
+
+    #[test]
+    fn legacy_profile_migrates_with_models_disabled() {
+        let store = Store::from_root(&serde_json::json!({
+            "params":{"speed_scale":"0.66","pace_model":1.0},
+            "game_overrides":{"game":{"sprint_threshold":4.2}}
+        }))
+        .unwrap();
+        for p in [store.defaults(), store.effective(Some("game"))] {
+            assert_eq!(p.sprint_classifier_enabled, 0.0);
+            assert_eq!(p.pace_cadence_weight, 0.0);
+            assert_eq!(p.sprint_reference_scale, 0.0);
+            assert_eq!(p.sprint_speed_scale, 1.0);
+            assert_eq!(p.speed_scale, 0.66);
+            assert!(p.valid_calibration_model());
+        }
+    }
+
+    #[test]
+    fn calibrated_model_flat_profile_and_overrides_round_trip() {
+        let p = fitted();
+        assert!(p.valid_calibration_model());
+        let v = serde_json::to_value(&p).unwrap();
+        let store = Store::from_root(&serde_json::json!({
+            "profiles":{"default":v.clone()},
+            "game_overrides":{"game":v}
+        }))
+        .unwrap();
+        assert_eq!(store.defaults(), p);
+        assert_eq!(store.effective(Some("game")), p);
+    }
+
+    #[test]
+    fn invalid_fitted_model_values_rejected_in_profiles_and_overrides() {
+        for (key, value) in [
+            ("pace_cadence_weight", serde_json::json!(-1.0)),
+            ("pace_cadence_gate", serde_json::json!(0.0)),
+            ("pace_cadence_floor", serde_json::json!(4.01)),
+            ("sprint_classifier_enabled", serde_json::json!(0.5)),
+            ("sprint_classifier_delay", serde_json::json!(1.0)),
+            ("sprint_speed_scale", serde_json::json!(0.0)),
+            ("sprint_contact_direction", serde_json::json!(0.0)),
+            ("sprint_stride_weight", serde_json::json!(3.0)),
+            ("sprint_stride_mid", serde_json::json!("NaN")),
+        ] {
+            let mut p = serde_json::to_value(fitted()).unwrap();
+            p[key] = value.clone();
+            assert!(
+                Store::from_root(&serde_json::json!({"params":p})).is_err(),
+                "{key}"
+            );
+            let mut overrides = serde_json::Map::new();
+            overrides.insert(key.into(), value);
+            assert!(
+                Store::from_root(&serde_json::json!({
+                    "params":fitted(),
+                    "game_overrides":{"game":overrides}
+                }))
+                .is_err(),
+                "{key}"
+            );
+        }
+        let mut p = fitted();
+        p.sprint_speed_weight = 0.0;
+        assert!(!p.valid_calibration_model());
+        p = fitted();
+        p.sprint_reference_scale = 0.0;
+        assert!(!p.valid_calibration_model());
+    }
+
+    #[test]
+    fn changing_manual_sprint_threshold_disables_only_target_classifier() {
+        let mut store = Store::from_root(&serde_json::json!({"params":fitted()})).unwrap();
+        let previous = store.defaults();
+        store.set_value(Some("game"), "sprint_threshold", 4.25);
+        assert_eq!(store.defaults(), previous);
+        let effective = store.effective(Some("game"));
+        assert_eq!(effective.sprint_threshold, 4.25);
+        assert_eq!(effective.sprint_classifier_enabled, 0.0);
+        assert_eq!(effective.sprint_reference_scale, 0.0);
+        assert_eq!(effective.pace_cadence_weight, previous.pace_cadence_weight);
+        store.set_value(None, "sprint_threshold", 4.5);
+        assert_eq!(store.defaults().sprint_threshold, 4.5);
+        assert_eq!(store.defaults().sprint_classifier_enabled, 0.0);
+    }
+
+    #[test]
+    fn manual_motion_edits_and_game_reset_invalidate_affected_fits_only() {
+        let mut independent = fitted();
+        independent.deadzone = 90.0;
+        independent.sprint_reference_scale = 0.75;
+        let mut store = Store::from_root(&serde_json::json!({
+            "params":fitted(),
+            "game_overrides":{
+                "independent":independent,
+                "inheriting":{"sprint_classifier_enabled":1.0,"sprint_reference_scale":0.9}
+            }
+        }))
+        .unwrap();
+        // Reporting/heading output controls do not change classifier evidence.
+        store.set_value(None, "output_refresh_hz", 500.0);
+        store.set_value(Some("independent"), "heading_mode", 1.0);
+        assert_eq!(store.defaults().sprint_classifier_enabled, 1.0);
+        assert_eq!(
+            store
+                .effective(Some("independent"))
+                .sprint_classifier_enabled,
+            1.0
+        );
+
+        store.set_value(None, "deadzone", 120.0);
+        assert_eq!(store.defaults().sprint_classifier_enabled, 0.0);
+        assert_eq!(
+            store
+                .effective(Some("inheriting"))
+                .sprint_classifier_enabled,
+            0.0
+        );
+        assert_eq!(
+            store.effective(Some("inheriting")).sprint_reference_scale,
+            0.0
+        );
+        assert_eq!(
+            store
+                .effective(Some("independent"))
+                .sprint_classifier_enabled,
+            1.0
+        );
+        assert_eq!(store.effective(Some("independent")).deadzone, 90.0);
+
+        // Resetting an input of a separately fitted game must also invalidate it.
+        store.reset_game_override("independent", "deadzone");
+        let p = store.effective(Some("independent"));
+        assert_eq!(p.deadzone, 120.0);
+        assert_eq!(p.sprint_classifier_enabled, 0.0);
+        assert_eq!(p.sprint_reference_scale, 0.0);
+        assert_eq!(p.pace_cadence_weight, 1.0);
+        assert!(p.valid_calibration_model());
+    }
+
+    #[test]
+    fn same_value_and_legacy_manual_changes_do_not_create_invalidation_overrides() {
+        let mut store = Store::default();
+        store.set_value(Some("legacy"), "deadzone", 80.0);
+        assert_eq!(store.game_overrides["legacy"].len(), 1);
+        store.reset_game_override("legacy", "deadzone");
+        assert!(!store.game_overrides.contains_key("legacy"));
+
+        let mut store = Store::from_root(&serde_json::json!({"params":fitted()})).unwrap();
+        let threshold = store.defaults().sprint_threshold;
+        store.set_value(Some("game"), "sprint_threshold", threshold);
+        store.reset_game_override("game", "sprint_threshold");
+        assert!(!store.game_overrides.contains_key("game"));
+        assert_eq!(store.effective(Some("game")).sprint_classifier_enabled, 1.0);
     }
 }
