@@ -1,11 +1,8 @@
 //! The existing global OpenXR wrist HUD configuration. No new runtime keys.
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-#[cfg(not(test))]
-use std::os::fd::AsRawFd;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
@@ -170,8 +167,10 @@ impl Placement {
                 "face_hide" => result.face_hide = scalar(value).map_err(context)?,
                 "max_dist" => result.max_dist = scalar(value).map_err(context)?,
                 "hold" => {
-                    let n = scalar(value).map_err(context)?;
-                    if n < 1.0 || n >= 2147483648.0 || n.fract() != 0.0 {
+                    let n = value.trim().parse::<f64>().map_err(|_| {
+                        invalid(format!("hud.conf line {}: invalid hold", index + 1))
+                    })?;
+                    if !n.is_finite() || n < 1.0 || n >= 2147483648.0 || n.fract() != 0.0 {
                         return Err(invalid(format!(
                             "hud.conf line {}: invalid hold",
                             index + 1
@@ -250,12 +249,7 @@ struct Original {
 
 fn checked_meta(file: &File) -> io::Result<fs::Metadata> {
     let meta = file.metadata()?;
-    if !meta.is_file()
-        // SAFETY: getuid takes no arguments and does not dereference memory.
-        || meta.uid() != unsafe { libc::getuid() }
-        || meta.nlink() != 1
-        || meta.mode() & 0o022 != 0
-    {
+    if !crate::secure_fs::trusted_shared_file(&meta) {
         return Err(invalid(
             "HUD configuration must be a private, user-owned regular file",
         ));
@@ -356,36 +350,11 @@ impl Snapshot {
             ));
         }
         self.check_unchanged()?;
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let temp = parent.join(format!(
-            ".hud.conf.tmp.{}.{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temp)?;
-        let result = (|| {
-            if let Some(original) = &self.original {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(original.mode))?;
-            }
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            // Existing C++ writers do not share a lock. This optimistic check
-            // is not an atomic CAS, so the UI additionally requires idle editing.
-            self.check_unchanged()?;
-            fs::rename(&temp, &self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+        // Existing C++ writers do not share a lock. This optimistic check
+        // is not an atomic CAS, so the UI additionally requires idle editing.
+        crate::secure_fs::atomic_replace_checked(&self.path, text.as_bytes(), 0o600, true, || {
+            self.check_unchanged()
+        })
     }
 
     fn check_unchanged(&self) -> io::Result<()> {
@@ -402,38 +371,25 @@ impl Snapshot {
 // create or truncate the lock from the desktop settings UI.
 #[cfg(not(test))]
 pub fn idle_overlay_guard() -> io::Result<Option<File>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/tmp/katwalk/hud.lock")
-    {
+    let file = match crate::secure_fs::open_lock_file(Path::new("/tmp/katwalk/hud.lock"), false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let metadata = file.metadata()?;
-    // SAFETY: getuid takes no arguments and does not dereference memory.
-    let uid = unsafe { libc::getuid() };
-    if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 {
-        return Err(invalid("Cannot verify the HUD writer lock"));
+    match crate::secure_fs::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(io::Error::other(
+            "HUD overlay is running; stop it before applying",
+        )),
+        Err(error) => Err(error),
     }
-    // SAFETY: flock operates on the descriptor owned by file and passes no pointers.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::WouldBlock {
-            return Err(io::Error::other(
-                "HUD overlay is running; stop it before applying",
-            ));
-        }
-        return Err(error);
-    }
-    Ok(Some(file))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture(PathBuf);
     impl Fixture {
@@ -489,6 +445,48 @@ mod tests {
             fs::write(&path, value).unwrap();
             assert!(Snapshot::load(path.clone()).is_err(), "{value}");
             assert_eq!(fs::read_to_string(&path).unwrap(), value);
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn placement_encode_parse_round_trip(
+            hand in proptest::prelude::any::<bool>(),
+            offset in proptest::prelude::prop::array::uniform3(-10.0f32..10.0),
+            rot in proptest::prelude::prop::array::uniform3(-360.0f32..360.0),
+            width in 0.01f32..5.0,
+            hide in -1.0f32..1.0,
+            show_delta in 0.0f32..2.0,
+            max_dist in 0.01f32..5.0,
+            hold in 1u32..i32::MAX as u32,
+            always in proptest::prelude::any::<bool>(),
+            locked in proptest::prelude::any::<bool>(),
+        ) {
+            let placement = Placement {
+                hand,
+                offset,
+                rot,
+                width,
+                face_show: (hide + show_delta).min(1.0),
+                face_hide: hide,
+                max_dist,
+                hold,
+                always,
+                locked,
+            };
+            let encoded = placement.encode("").unwrap();
+            let parsed = Placement::parse(&encoded).unwrap();
+            proptest::prop_assert_eq!(parsed, placement);
+        }
+
+        #[test]
+        fn arbitrary_config_text_never_panics(text in ".*") {
+            if let Ok(placement) = Placement::parse(&text) {
+                proptest::prop_assert!(placement.width.is_finite() && placement.width > 0.0);
+                proptest::prop_assert!(placement.face_hide <= placement.face_show);
+            }
         }
     }
 

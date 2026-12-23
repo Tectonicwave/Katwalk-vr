@@ -4,6 +4,7 @@ pub mod calibration;
 pub mod haptics;
 pub mod output_status;
 pub mod runtime;
+pub mod secure_fs;
 pub mod sensors;
 pub mod session;
 pub use session::journal as fitness_journal;

@@ -4,7 +4,7 @@ from pathlib import Path
 import re, sys
 
 root = Path(__file__).resolve().parents[1] / "native-ui" / "src"
-backend = ["activity.rs", "battery.rs", "calibration.rs", "haptics.rs", "output_status.rs", "sensors.rs", "steam.rs", "store.rs", "vr_config.rs", "runtime.rs"]
+backend = ["activity.rs", "battery.rs", "calibration.rs", "haptics.rs", "output_status.rs", "secure_fs.rs", "sensors.rs", "steam.rs", "store.rs", "vr_config.rs", "runtime.rs"]
 files = [root / f for f in backend] + list((root / "runtime").glob("*.rs")) + list((root / "session").glob("*.rs"))
 RULES = [
     (re.compile(r"\b(eframe|egui)\b"), "backend must not depend on UI toolkits"),

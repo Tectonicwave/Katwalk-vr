@@ -579,7 +579,7 @@ impl KatwalkApp {
         store: &mut Store,
         change: impl FnOnce(&mut Store),
     ) -> std::io::Result<()> {
-        let transaction = Store::transaction()?;
+        let mut transaction = Store::transaction()?;
         let mut next = transaction.load()?;
         change(&mut next);
         transaction.save(&next)?;

@@ -2239,3 +2239,29 @@ fn learned_writeback_is_atomic_and_preserves_manual_preferences() {
     assert_eq!(cleared.pace_cadence_weight, 0.0);
     assert_eq!(cleared.sprint_classifier_enabled, 0.0);
 }
+
+#[test]
+fn saved_capture_rejects_invalid_base_and_symlink() {
+    let mut run = synthetic(false, true);
+    let base = Params {
+        pace_cadence_gate: 0.0,
+        ..Params::default()
+    };
+    let saved = run.snapshot(&base);
+    assert!(saved.into_run().is_err());
+
+    let dir = std::env::temp_dir().join(format!(
+        "katwalk-calibration-symlink-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("capture.json");
+    let target = dir.join("real.json");
+    let valid = serde_json::to_vec(&run.snapshot(&Params::default())).unwrap();
+    std::fs::write(&target, &valid).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(load_saved(&path).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+    run.mark_cancelled();
+}

@@ -250,26 +250,15 @@ impl Run {
 
     pub fn save(&self, base: &Params) -> Result<PathBuf, String> {
         let dir = Store::path().with_file_name("calibration");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        crate::secure_fs::create_shared_dir(&dir).map_err(|e| e.to_string())?;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos();
         let path = dir.join(format!("capture-{timestamp}.json"));
         let saved = self.snapshot(base);
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
-        serde_json::to_writer(&mut file, &saved).map_err(|e| e.to_string())?;
-        file.flush()
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-
+        let bytes = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
+        crate::secure_fs::atomic_create(&path, &bytes, 0o600).map_err(|e| e.to_string())?;
         Ok(path)
     }
 
@@ -309,6 +298,9 @@ impl SavedRun {
     fn into_run(self) -> Result<(Run, Params), String> {
         if self.version != 1 || self.preparation > 120 {
             return Err("Unsupported calibration capture".into());
+        }
+        if !self.base.valid_calibration_model() {
+            return Err("Invalid base parameters in calibration capture".into());
         }
 
         let start = Instant::now();
@@ -366,9 +358,9 @@ impl SavedRun {
 }
 
 fn load_saved(path: &Path) -> Result<(Run, Params), String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let saved: SavedRun =
-        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+    let bytes = crate::secure_fs::read_shared_bounded(path, 16 * 1024 * 1024)
+        .map_err(|error| error.to_string())?;
+    let saved: SavedRun = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
 
     saved.into_run()
 }

@@ -775,26 +775,21 @@ impl Activity {
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    match crate::secure_fs::read_shared_bounded(path, 16 * 1024 * 1024) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "history is not UTF-8")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 fn atomic_write(path: &Path, data: &str) -> io::Result<()> {
-    use std::io::Write;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing parent"))?;
     fs::create_dir_all(parent)?;
-    let temp = path.with_extension("tsv.tmp");
-    let mut file = fs::File::create(&temp)?;
-    file.write_all(data.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(temp, path)?;
-
-    fs::File::open(parent)?.sync_all()
+    crate::secure_fs::atomic_replace(path, data.as_bytes(), 0o600, true)
 }
 
 fn parse_profile(text: &str) -> Result<Profile, String> {
