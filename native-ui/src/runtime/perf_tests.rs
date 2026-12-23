@@ -82,6 +82,28 @@ fn perf_report() {
     });
     fs::remove_dir_all(&dir).unwrap();
 
+    let recenter_dir =
+        std::env::temp_dir().join(format!("katwalk-perf-recenter-{}", std::process::id()));
+    fs::create_dir_all(&recenter_dir).unwrap();
+    let recenter_path = recenter_dir.join("missing-recenter");
+    let mut recenter_time = Instant::now();
+    bench("recenter_poll_unthrottled", 20_000, || {
+        recenter_time += Duration::from_millis(11);
+        black_box(take_xr_recenter(black_box(&recenter_path)));
+    });
+    let mut recenter_session = SensorSession::new();
+    let mut recenter_time = Instant::now();
+    bench("recenter_poll_throttled", 20_000, || {
+        recenter_time += Duration::from_millis(11);
+        black_box(recenter_session.runtime_recenter_request(
+            false,
+            Some(0.0),
+            black_box(&recenter_path),
+            recenter_time,
+        ));
+    });
+    fs::remove_dir_all(&recenter_dir).unwrap();
+
     if Path::new("/tmp/katwalk/poses").exists() || Path::new("/tmp/katwalk/poses_openvr").exists() {
         let mut readers = VrPoseReaders::default();
         let now = Instant::now();

@@ -42,6 +42,8 @@ const POSE_OPENXR_PATH: &str = "/tmp/katwalk/poses";
 const POSE_OPENVR_PATH: &str = "/tmp/katwalk/poses_openvr";
 const POSE_STALE_AFTER: Duration = Duration::from_secs(2);
 const RECENTER_NOTIFICATION_MAX_AGE: Duration = Duration::from_secs(2);
+// Match the native daemon's recenter flag polling cadence.
+const RECENTER_CHECK_PERIOD: Duration = Duration::from_millis(200);
 const _: () = {
     assert!(POSE_FRAME_BYTES == 168);
     assert!(POSE_SEQUENCE_BYTES.start == 0 && POSE_SEQUENCE_BYTES.end == 4);
@@ -1806,6 +1808,7 @@ pub(super) struct SensorSession {
     pub(super) replay_xr_recenter: bool,
     pub(super) replay_mode: bool,
     pub(super) recorded_hmd: Option<Option<f32>>,
+    last_recenter_check: Option<Instant>,
 }
 
 impl SensorSession {
@@ -1837,6 +1840,7 @@ impl SensorSession {
             replay_xr_recenter: false,
             replay_mode: false,
             recorded_hmd: None,
+            last_recenter_check: None,
         }
     }
 
@@ -2158,6 +2162,7 @@ impl SensorSession {
         muted: bool,
         hmd: Option<f32>,
         path: &Path,
+        now: Instant,
     ) -> bool {
         if self.replay_mode || self.replay_xr_recenter {
             let consumed = !muted && hmd.is_some() && self.replay_xr_recenter;
@@ -2168,7 +2173,17 @@ impl SensorSession {
             return consumed;
         }
 
-        !muted && hmd.is_some() && take_xr_recenter(path)
+        if muted || hmd.is_none() {
+            return false;
+        }
+        if self
+            .last_recenter_check
+            .is_some_and(|last| now.saturating_duration_since(last) < RECENTER_CHECK_PERIOD)
+        {
+            return false;
+        }
+        self.last_recenter_check = Some(now);
+        take_xr_recenter(path)
     }
 }
 
@@ -2261,8 +2276,12 @@ impl SensorSession {
             services.record(sample_now, replay::InputEvent::Hmd { yaw: hmd });
         }
         let ui_pending = services.recenter.load(Ordering::Acquire);
-        let runtime_recenter =
-            self.runtime_recenter_request(muted, hmd, Path::new("/tmp/katwalk/recenter"));
+        let runtime_recenter = self.runtime_recenter_request(
+            muted,
+            hmd,
+            Path::new("/tmp/katwalk/recenter"),
+            sample_now,
+        );
         let recentered = self.apply_recenter(
             physical_recenter,
             muted,

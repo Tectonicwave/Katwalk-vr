@@ -1575,7 +1575,8 @@ mod invariant_properties {
             }
             let mut session = SensorSession::new();
             let flag = AtomicBool::new(ui);
-            let runtime_recenter = session.runtime_recenter_request(muted, hmd, &path);
+            let runtime_recenter =
+                session.runtime_recenter_request(muted, hmd, &path, Instant::now());
             let expected_runtime = file_present && !muted && hmd.is_some();
             prop_assert_eq!(runtime_recenter, expected_runtime);
             let applied =
