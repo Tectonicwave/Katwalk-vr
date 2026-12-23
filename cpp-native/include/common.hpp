@@ -212,16 +212,22 @@ inline std::optional<HidDevice> resolve_device(const std::string& role,
                                                const std::vector<HidDevice>& devices,
                                                const Json& config = Json::object()) {
     if (!config.is_object())
-        return std::nullopt;
+        throw std::runtime_error("device configuration root must be an object");
 
     if (config.contains(role)) {
         const auto& role_config = config.at(role);
 
         if (!role_config.is_object())
-            return std::nullopt;
+            throw std::runtime_error("device configuration entry '" + role +
+                                     "' must be an object");
 
-        if (!role_config.contains("serial") || !role_config.at("serial").is_string())
-            return std::nullopt;
+        if (!role_config.contains("serial"))
+            throw std::runtime_error("device configuration entry '" + role +
+                                     "' is missing its serial field");
+
+        if (!role_config.at("serial").is_string())
+            throw std::runtime_error("device configuration entry '" + role +
+                                     "'.serial must be a string");
 
         const auto pinned = role_config.value("serial", std::string{});
 

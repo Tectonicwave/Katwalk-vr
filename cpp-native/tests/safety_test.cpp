@@ -366,7 +366,7 @@ void test_ensure_owned_directory_repairs_shared_modes() {
 
     const std::string file = base + "/file";
     kat::safety::UniqueFd fd(::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
-    require(fd, "test creates a blocking file");
+    require(static_cast<bool>(fd), "test creates a blocking file");
     require(!kat::safety::ensure_owned_directory(file), "regular file is not a shared directory");
 
     const std::string link = base + "/link";
