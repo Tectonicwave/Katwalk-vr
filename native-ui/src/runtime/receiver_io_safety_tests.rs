@@ -499,3 +499,46 @@ fn resolver_reports_unreadable_or_invalid_device_configuration() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+mod resolver_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn pinned_serial_selects_only_unambiguous_matches(
+            serials in prop::collection::vec("[a-z]{0,4}", 0..5),
+            pin in "[a-z]{0,4}",
+        ) {
+            let mut devices: Vec<HidDevice> = serials
+                .iter()
+                .enumerate()
+                .map(|(i, serial)| HidDevice {
+                    path: PathBuf::from(format!("/dev/hidraw{i}")),
+                    pid: "2F37".into(),
+                    name: "receiver".into(),
+                    serial: serial.clone(),
+                    role: Some("receiver"),
+                })
+                .collect();
+            let config = serde_json::json!({"receiver": {"serial": pin}});
+            let result = resolve_from_config(&devices, "receiver", &config);
+            if pin.is_empty() {
+                prop_assert_eq!(result.unwrap().map(|d| d.path), devices.first().map(|d| d.path.clone()));
+            } else {
+                let matches: Vec<_> = devices
+                    .iter()
+                    .filter(|d| d.serial == pin)
+                    .map(|d| d.path.clone())
+                    .collect();
+                match result {
+                    Err(_) => prop_assert!(matches.len() > 1),
+                    Ok(None) => prop_assert!(matches.is_empty()),
+                    Ok(Some(device)) => prop_assert_eq!(matches, vec![device.path]),
+                }
+            }
+            devices.clear();
+        }
+    }
+}

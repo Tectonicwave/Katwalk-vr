@@ -282,3 +282,30 @@ fn xr_recenter_rejects_untrusted_files() {
     assert!(path.exists());
     fs::remove_dir_all(&root).unwrap();
 }
+
+mod observe_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn observe_only_returns_finite_yaw_for_complete_small_packets(
+            bytes in prop::collection::vec(any::<u8>(), 0..220),
+            now_ms in 0u64..5000,
+        ) {
+            let mut reader = HmdYaw::default();
+            let now = Instant::now() + Duration::from_millis(now_ms);
+            let yaw = reader.observe(&bytes, now);
+            if bytes.len() < POSE_FRAME_BYTES {
+                prop_assert_eq!(yaw, None);
+            }
+            if let Some(value) = yaw {
+                prop_assert!(value.is_finite());
+            }
+            if bytes.len() >= 4 && bytes[0..4] == [0, 0, 0, 0] {
+                prop_assert_eq!(yaw, None);
+            }
+        }
+    }
+}

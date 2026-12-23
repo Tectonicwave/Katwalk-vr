@@ -1039,7 +1039,65 @@ static void test_setting_load_and_update() {
     assert(malformed.speed_multiplier == defaults.speed_multiplier);
 }
 
+static void test_decoder_and_batch_properties() {
+    uint64_t state = 0x123456789abcdefULL;
+    auto next = [&] {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(state >> 32);
+    };
+    SensorDecoder decoder;
+    for (int iteration = 0; iteration < 5000; ++iteration) {
+        std::array<std::uint8_t, 64> bytes{};
+        const std::size_t length = next() % bytes.size();
+        for (std::size_t i = 0; i < length; ++i)
+            bytes[i] = static_cast<std::uint8_t>(next());
+        if (iteration % 2 == 0 && length >= 8) {
+            bytes[0] = 0x1f;
+            bytes[1] = 0x55;
+            bytes[2] = 0xaa;
+            bytes[5] = (iteration % 3 == 0) ? 0x32 : 0x30;
+            bytes[6] = static_cast<std::uint8_t>(next() % 3);
+            if (bytes[5] == 0x32 && length >= 12 && (next() & 1))
+                bytes[7] = static_cast<std::uint8_t>(next() % 4);
+        }
+        const auto frame = decoder.parse(std::span(bytes.data(), length));
+        if (frame.quat) {
+            for (const double value : *frame.quat)
+                assert(std::isfinite(value) && std::abs(value) <= 2.0);
+        }
+        if (frame.battery)
+            assert(*frame.battery <= 100);
+        if (frame.recenter)
+            assert(frame.quat && valid_quaternion(*frame.quat));
+    }
+
+    for (std::size_t count = 1; count <= 16; ++count) {
+        std::vector<input_event> events(count);
+        for (auto& event : events)
+            event.value = static_cast<std::int32_t>(next());
+        std::size_t next_event = 0;
+        int calls = 0;
+        write_uinput_events(42, events, [&](int fd, const void* ptr, std::size_t size) -> ssize_t {
+            assert(fd == 42);
+            assert(ptr == events.data() + next_event);
+            assert(size == (count - next_event) * sizeof(input_event));
+            assert(++calls < 100);
+            const std::uint32_t roll = next();
+            if (roll % 7 == 0) {
+                errno = EINTR;
+                return -1;
+            }
+            const std::size_t chunk = 1 + ((roll >> 8) % (count - next_event));
+            next_event += chunk;
+            return static_cast<ssize_t>(chunk * sizeof(input_event));
+        });
+        assert(next_event == count);
+    }
+    std::cout << "Randomized decoder and uinput batch properties PASS\n";
+}
+
 int main() {
+    test_decoder_and_batch_properties();
     test_setting_load_and_update();
     parser_parity();
     optical_parity();

@@ -472,6 +472,17 @@ mod property_tests {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
         #[test]
+        fn quaternion_validity_matches_norm_bounds(
+            q in prop::array::uniform4(prop_oneof![any::<f64>(), Just(f64::NAN), Just(f64::INFINITY)])
+        ) {
+            let sum: f64 = q.iter().map(|v| v * v).sum();
+            prop_assert_eq!(valid_quaternion(q), (0.81..=1.21).contains(&sum));
+            if !sum.is_finite() {
+                prop_assert!(!valid_quaternion(q));
+            }
+        }
+
+        #[test]
         fn arbitrary_reports_never_panic_and_stay_bounded(
             chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..96), 0..8)
         ) {
