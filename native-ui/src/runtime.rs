@@ -2316,12 +2316,17 @@ struct VrPoseReaders {
 
 impl VrPoseReaders {
     fn poll(&mut self, now: Instant) -> Option<f32> {
-        let openxr_yaw = self.openxr.poll_path(Path::new("/tmp/katwalk/poses"), now);
-        let openvr_yaw = self
-            .openvr
-            .poll_path(Path::new("/tmp/katwalk/poses_openvr"), now);
+        self.poll_paths(
+            Path::new("/tmp/katwalk/poses"),
+            Path::new("/tmp/katwalk/poses_openvr"),
+            now,
+        )
+    }
 
-        openxr_yaw.or(openvr_yaw)
+    fn poll_paths(&mut self, openxr: &Path, openvr: &Path, now: Instant) -> Option<f32> {
+        self.openxr
+            .poll_path(openxr, now)
+            .or_else(|| self.openvr.poll_path(openvr, now))
     }
 }
 
