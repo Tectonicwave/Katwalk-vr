@@ -17,7 +17,7 @@ make -C cpp-native -j4 all
 make -C cpp-native test
 make -C openvr-driver test
 if [[ -n "${TLA2TOOLS:-}" && -n "${JAVA:-}" ]]; then
-  for model in Recenter ReceiverLifecycle SessionTeardown StopStart OutputMailbox CalibrationLifecycle Haptics PoseReader; do
+  for model in Recenter ReceiverLifecycle SessionTeardown StopStart OutputMailbox CalibrationLifecycle Haptics PoseReader Outbox Journal FitnessObserver; do
     rm -rf "/tmp/tlc-$model"
     "$JAVA" -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
       -config "verification/$model.cfg" -metadir "/tmp/tlc-$model" -deadlock "verification/$model.tla"
