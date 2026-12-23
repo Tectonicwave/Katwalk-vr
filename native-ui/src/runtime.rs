@@ -355,6 +355,48 @@ pub struct LiveState {
     pub params: Params,
 }
 
+impl LiveState {
+    pub(super) fn assign_from(&mut self, source: &Self) {
+        self.connected.clone_from(&source.connected);
+        self.status.clear();
+        self.status.push_str(&source.status);
+        self.phase.clone_from(&source.phase);
+        self.speed.clone_from(&source.speed);
+        self.heading.clone_from(&source.heading);
+        self.direction.clone_from(&source.direction);
+        self.cadence_spm.clone_from(&source.cadence_spm);
+        self.fitness.clone_from(&source.fitness);
+        self.sensor_rate_hz.clone_from(&source.sensor_rate_hz);
+        self.motion_rate_hz.clone_from(&source.motion_rate_hz);
+        self.output_rate_hz.clone_from(&source.output_rate_hz);
+        self.moving.clone_from(&source.moving);
+        self.sprinting.clone_from(&source.sprinting);
+        self.foot_l.clone_from(&source.foot_l);
+        self.foot_r.clone_from(&source.foot_r);
+        self.grounded_l.clone_from(&source.grounded_l);
+        self.grounded_r.clone_from(&source.grounded_r);
+        self.battery.clone_from(&source.battery);
+        self.fw.clone_from(&source.fw);
+        self.left_battery.clone_from(&source.left_battery);
+        self.right_battery.clone_from(&source.right_battery);
+        self.battery_estimates.clone_from(&source.battery_estimates);
+        self.left_ready.clone_from(&source.left_ready);
+        self.right_ready.clone_from(&source.right_ready);
+        self.hr.clone_from(&source.hr);
+        self.hmd_yaw.clone_from(&source.hmd_yaw);
+        self.stick.clone_from(&source.stick);
+        self.recenter_seq.clone_from(&source.recenter_seq);
+        self.cal_offset.clone_from(&source.cal_offset);
+        self.cal_hmd_offset.clone_from(&source.cal_hmd_offset);
+        self.haptics_supported.clone_from(&source.haptics_supported);
+        self.haptics_level.clone_from(&source.haptics_level);
+        self.haptics_error.clone_from(&source.haptics_error);
+        self.game_appid.clone_from(&source.game_appid);
+        self.game_name.clone_from(&source.game_name);
+        self.params.clone_from(&source.params);
+    }
+}
+
 impl Default for LiveState {
     fn default() -> Self {
         Self {
@@ -1435,7 +1477,10 @@ impl StatePublisher {
     pub(super) fn submit(&self, live: &LiveState, urgent: bool) {
         let (lock, wake) = &*self.queue;
         let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
-        pending.latest = Some(live.clone());
+        match &mut pending.latest {
+            Some(latest) => latest.assign_from(live),
+            None => pending.latest = Some(live.clone()),
+        }
         pending.urgent |= urgent;
         wake.notify_one();
     }

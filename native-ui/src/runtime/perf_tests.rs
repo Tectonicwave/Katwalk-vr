@@ -394,3 +394,13 @@ fn process_frame_allocations_are_zero() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn state_publisher_reuses_live_snapshot_buffers() {
+    let source = LiveState::default();
+    let mut dest = LiveState::default();
+    dest.assign_from(&source);
+    let (_, allocations) = crate::alloc_probe::count(|| dest.assign_from(&source));
+    assert_eq!(allocations, 0, "reused snapshot allocation: {allocations}");
+    assert_eq!(dest.status, source.status);
+}
