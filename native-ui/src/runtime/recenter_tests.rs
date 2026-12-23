@@ -325,6 +325,45 @@ fn pose_reader_rejects_untrusted_files_and_directories() {
 }
 
 #[test]
+fn combined_pose_readers_observe_fallback_while_primary_is_live() {
+    let root = std::env::temp_dir().join(format!("katwalk-pose-combined-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    create_shared_dir(&root).unwrap();
+    let primary = root.join("openxr");
+    let fallback = root.join("openvr");
+    let write = |path: &Path, seq, yaw, recenter_seq| {
+        fs::write(
+            path,
+            PoseFrame {
+                seq,
+                hmd_valid: true,
+                yaw,
+                recenter_seq,
+            }
+            .encode(),
+        )
+        .unwrap();
+    };
+    let now = Instant::now();
+    write(&primary, 1, 10.0, 0);
+    write(&fallback, 1, 20.0, 0);
+    let mut reader = VrPoseReaders::default();
+    assert_eq!(reader.poll_paths(&primary, &fallback, now).yaw, None);
+
+    write(&primary, 2, 11.0, 0);
+    write(&fallback, 2, 21.0, 1);
+    let readout = reader.poll_paths(&primary, &fallback, now + Duration::from_millis(100));
+    assert_eq!(readout.yaw, Some(11.0));
+    assert!(readout.recenter);
+
+    write(&fallback, 3, 22.0, 1);
+    let readout = reader.poll_paths(&primary, &fallback, now + Duration::from_millis(200));
+    assert_eq!(readout.yaw, Some(11.0));
+    assert!(!readout.recenter);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn pose_reader_detects_deleted_and_recreated_file() {
     let root = std::env::temp_dir().join(format!("katwalk-pose-delete-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
