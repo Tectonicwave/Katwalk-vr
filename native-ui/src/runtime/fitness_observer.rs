@@ -435,7 +435,85 @@ impl FitnessObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     const FRESH: Duration = Duration::from_millis(50);
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn shoe_hysteresis_matches_model_invariants(
+            events in prop::collection::vec(
+                (any::<bool>(), -200i16..200, -200i16..200, 0u64..80),
+                1..32,
+            ),
+        ) {
+            let mut shoe = Shoe::default();
+            let mut at = Instant::now();
+            for (good, x, y, step_ms) in events {
+                at += Duration::from_millis(step_ms);
+                let was_fresh = shoe.fresh(at, FRESH);
+                let was_grounded = was_fresh && shoe.grounded;
+                let was_armed = was_fresh && shoe.armed;
+                let reading = OpticalReading {
+                    displacement: (x, y),
+                    metadata: if good { 0x1234 } else { 0x4e20 },
+                    quality: 40,
+                };
+                let landing = shoe.observe(Some(reading), at, FRESH, true);
+                prop_assert_eq!(shoe.grounded, shoe.score < 0);
+                prop_assert!(shoe.score >= -5 && shoe.score <= 6);
+                if landing {
+                    prop_assert!(shoe.grounded && !was_grounded && was_armed);
+                }
+                if shoe.grounded {
+                    prop_assert!(!shoe.armed);
+                }
+            }
+        }
+
+        #[test]
+        fn active_time_matches_continuous_gap_rule(
+            steps in prop::collection::vec(
+                (1u64..10, any::<bool>(), any::<bool>(), 0u64..15),
+                1..16,
+            ),
+        ) {
+            let mut observer = FitnessObserver::default();
+            let mut epoch = 1000u64;
+            let mut previous: Option<(bool, bool, Duration)> = None;
+            let mut expected_active = 0u64;
+            for (gap, ready, moving, fresh_ms) in steps {
+                let freshness = Duration::from_millis(fresh_ms);
+                if let Some((previous_ready, previous_moving, previous_freshness)) = previous {
+                    if previous_ready
+                        && ready
+                        && previous_moving
+                        && moving
+                        && Duration::from_millis(gap) <= previous_freshness.min(freshness)
+                    {
+                        expected_active += gap;
+                    }
+                }
+                epoch += gap;
+                observer.advance(
+                    Point {
+                        epoch_ms: epoch,
+                        counts: [0; 2],
+                        monotonic_ns: epoch * 1_000_000,
+                        heading: None,
+                        ground: 0,
+                        ready,
+                        moving,
+                        freshness,
+                    },
+                    None,
+                );
+                prop_assert_eq!(observer.telemetry.fitness_active_ms, expected_active);
+                previous = Some((ready, moving, freshness));
+            }
+        }
+    }
 
     fn reading(good: bool, displacement: (i16, i16)) -> OpticalReading {
         OpticalReading {
@@ -573,5 +651,52 @@ mod tests {
         assert_eq!(observer.telemetry.fitness_active_ms, 10);
         observer.advance(point(2010, 0, false), None);
         assert_eq!(observer.telemetry.fitness_active_ms, 10);
+    }
+
+    #[test]
+    fn backwards_epoch_and_retrograde_clock_latch_fault() {
+        let sink = FitnessSink::detached();
+        let mut observer = FitnessObserver::default();
+        let point = |ms| Point {
+            epoch_ms: ms,
+            counts: [0; 2],
+            monotonic_ns: ms * 1_000_000,
+            heading: None,
+            ground: 0,
+            ready: true,
+            moving: false,
+            freshness: FRESH,
+        };
+        observer.advance(point(1000), Some(&sink));
+        observer.advance(point(990), Some(&sink));
+        assert!(
+            sink.fault_message()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("backwards")
+        );
+
+        let clock_sink = FitnessSink::detached();
+        let base = Instant::now();
+        let mut clock_observer = FitnessObserver::default();
+        clock_observer.clock_start = base + Duration::from_secs(1);
+        clock_observer.observe(
+            None,
+            Observation {
+                at: base,
+                body_ready: false,
+                shoe_freshness: [FRESH; 2],
+                charges: [None; 2],
+                heading: None,
+            },
+            Some(&clock_sink),
+        );
+        assert!(
+            clock_sink
+                .fault_message()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Retrograde")
+        );
     }
 }
