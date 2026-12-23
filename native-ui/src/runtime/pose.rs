@@ -99,12 +99,9 @@ pub(super) struct VrPoseReaders {
 impl VrPoseReaders {
     pub(super) fn poll_paths(&mut self, openxr: &Path, openvr: &Path, now: Instant) -> PoseReadout {
         let primary = self.openxr.poll_path(openxr, now);
-        if primary.yaw.is_some() {
-            return primary;
-        }
         let fallback = self.openvr.poll_path(openvr, now);
         PoseReadout {
-            yaw: fallback.yaw,
+            yaw: primary.yaw.or(fallback.yaw),
             recenter: primary.recenter || fallback.recenter,
         }
     }
