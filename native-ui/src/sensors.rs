@@ -1,6 +1,3 @@
-//! C2 receiver channels are assigned dynamically. A 0x32 report identifies the
-//! sensor on a channel (byte 7: 1 direction, 2 left shoe, 3 right shoe).
-//! Verified on the C2 receiver 2F37 with both ordinary and rotated assignments.
 pub(crate) const HID_PAYLOAD_BYTES: usize = 32;
 pub(crate) const HID_REPORT_BYTES: usize = HID_PAYLOAD_BYTES + 1; // Leading HID report ID.
 

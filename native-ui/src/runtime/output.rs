@@ -1,5 +1,3 @@
-//! Timed publication of the latest valid movement command.
-
 use super::RateMeter;
 use crate::store::{MAX_OUTPUT_REFRESH_HZ, MIN_OUTPUT_REFRESH_HZ};
 use std::fs::{self, File, OpenOptions};

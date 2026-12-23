@@ -62,7 +62,6 @@ static_assert(sizeof(KatPoses) == 168, "KatPoses layout drifted");
 
 namespace {
 
-// Diagnostics
 std::mutex g_logmtx;
 
 kat::safety::UniqueFile openLogFile(const char* path) {
@@ -105,19 +104,16 @@ void layer_log(const std::string& msg) {
     }
 }
 
-// Locomotion input
 kat::WalkInput& walkInput() {
     static kat::WalkInput reader(kat::vr_input_paths());
 
     return reader;
 }
 
-// Returns true and fills x,y in [-1,1] when the treadmill says we're moving.
 bool readWalk(float& x, float& y) {
     return walkInput().read(x, y);
 }
 
-// Dispatch to the next layer or runtime. This implementation keeps one instance.
 struct Dispatch {
     PFN_xrGetInstanceProcAddr nextGIPA = nullptr;
     PFN_xrGetActionStateVector2f nextGetV2f = nullptr;
@@ -129,7 +125,6 @@ struct Dispatch {
     PFN_xrStringToPath nextStringToPath = nullptr;
     PFN_xrDestroyInstance nextDestroyInstance = nullptr;
     PFN_xrPollEvent nextPollEvent = nullptr;
-    // HUD (composition-layer quad) path:
     PFN_xrCreateSession nextCreateSession = nullptr;
     PFN_xrDestroySession nextDestroySession = nullptr;
     PFN_xrEndFrame nextEndFrame = nullptr;
@@ -142,7 +137,6 @@ struct Dispatch {
     PFN_xrAcquireSwapchainImage nextAcquireImage = nullptr;
     PFN_xrWaitSwapchainImage nextWaitImage = nullptr;
     PFN_xrReleaseSwapchainImage nextReleaseImage = nullptr;
-    // hand anchor (own action set):
     PFN_xrCreateActionSet nextCreateActionSet = nullptr;
     PFN_xrDestroyActionSet nextDestroyActionSet = nullptr;
     PFN_xrCreateAction nextCreateAction = nullptr;
@@ -282,7 +276,6 @@ void requestRecenter() {
     layer_log("recenter requested (OpenXR reference space changed)");
 }
 
-// HUD rendering
 // Borrow the application's Vulkan handles to submit a wrist quad in xrEndFrame.
 // Non-Vulkan sessions keep locomotion support without the HUD.
 
@@ -507,7 +500,6 @@ void loadCfg() {
     layer_log(m);
 }
 
-// Quaternion and pose math
 XrQuaternionf qmul(const XrQuaternionf& a, const XrQuaternionf& b) {
     return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
             a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
@@ -803,7 +795,6 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
     uint32_t plen = 0;
     g.nextPathToString(instance, sb->interactionProfile, sizeof(prof), &plen, prof);
     std::string p(prof);
-    // per-profile click/grab input paths (suffix after /user/hand/X/input/)
     const char *click = "trigger/value", *grab = "squeeze/value"; // oculus/index/most
     if (p.find("khr/simple_controller") != std::string::npos) {
         click = "select/click";
@@ -856,14 +847,12 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
                       "HUD: suggest with buttons REJECTED for %s (res=%d) - retrying poses-only",
                       prof, (int)res);
         layer_log(m);
-        // Retry without button bindings if the profile rejects them.
-        v.assign(sb->suggestedBindings, sb->suggestedBindings + sb->countSuggestedBindings);
+            v.assign(sb->suggestedBindings, sb->suggestedBindings + sb->countSuggestedBindings);
         v.insert(v.end(), poses.begin(), poses.end());
         nsb.countSuggestedBindings = (uint32_t)v.size();
         nsb.suggestedBindings = v.data();
         res = g.nextSuggest(instance, &nsb);
-        // Preserve the original application bindings if our additions fail.
-        if (XR_FAILED(res)) {
+            if (XR_FAILED(res)) {
             layer_log("HUD: poses-only also rejected - no HUD input on this profile");
             res = g.nextSuggest(instance, sb);
         }
@@ -1498,7 +1487,6 @@ std::string hudDir() {
     return "/tmp/katwalk";
 }
 
-// HUD frame input and laser event output
 kat::HudFrameReader g_hudReader{"/tmp/katwalk/hud"};
 kat::FrameOutput<KatLaser> g_laser_output{"/tmp/katwalk", "laser"};
 uint32_t g_laserSeq = 0;
@@ -1845,7 +1833,6 @@ struct LaserHit {
 };
 
 LaserHit intersectHudPanel(const XrPosef& panelW, const XrSpaceLocation& la) {
-    // panel basis in world space
     XrVector3f ax = qrot(panelW.orientation, {1, 0, 0});
     XrVector3f ay = qrot(panelW.orientation, {0, 1, 0});
     XrVector3f an = qrot(panelW.orientation, {0, 0, 1});
@@ -1856,7 +1843,6 @@ LaserHit intersectHudPanel(const XrPosef& panelW, const XrSpaceLocation& la) {
     LaserHit hit_result;
     if (std::fabs(denom) > ray_parallel_epsilon) {
         float t = (rel.x * an.x + rel.y * an.y + rel.z * an.z) / denom;
-        // In front of the hand, within reach.
         if (t > min_laser_distance_m && t < max_laser_distance_m) {
             XrVector3f hit{ro.x + rd.x * t - panelW.position.x, ro.y + rd.y * t - panelW.position.y,
                            ro.z + rd.z * t - panelW.position.z};
@@ -1908,7 +1894,6 @@ void updateHudDrag(bool sqz, uint32_t onPanel, const XrPosef& panelW, const XrSp
 // Called with g_hmtx held, after the panel's local-space pose is resolved.
 void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW, bool anchorOk,
                  const XrSpaceLocation& locW) {
-    // Intersect the pointing hand's aim ray with the panel in local space.
     XrSpace aim = g_hand.aimSpace[pointing_hand_index()]; // opposite of the anchor hand
     if (aim == XR_NULL_HANDLE || !g.nextGetBool)
         return;
@@ -1921,7 +1906,6 @@ void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW, bool an
     const float px = hit.x;
     const float py = hit.y;
     const uint32_t onPanel = hit.on_panel;
-    // buttons of the pointing hand (reading our own set consumes nothing from the game)
     auto getb = [&](XrAction a) {
         XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
         gi.action = a;
@@ -2021,7 +2005,6 @@ bool updateHudVisibility(XrSpace grip, XrTime displayTime) {
 
 bool locateHudPanel(XrSpace grip, XrTime displayTime, XrSpaceLocation& locW, bool& anchorOk,
                     XrPosef& panelW) {
-    // Submit the panel in local space so runtime reprojection uses its world pose.
     anchorOk = XR_SUCCEEDED(g.nextLocateSpace(grip, g_h.localSpace, displayTime, &locW)) &&
                (locW.locationFlags & required_pose_flags) == required_pose_flags;
     if (!anchorOk && !g_hand.dragging)
@@ -2123,7 +2106,6 @@ void destroyInstance() {
     g_pose_write_failed = false;
 }
 
-// Called from xrEndFrame: fills out with a quad layer to append this frame.
 void prepareFrame(XrSession s, XrTime displayTime, PreparedFrame& out) {
     std::lock_guard<std::mutex> lk(g_hmtx);
     if (s != g_h.session)
@@ -2144,7 +2126,6 @@ void prepareFrame(XrSession s, XrTime displayTime, PreparedFrame& out) {
     if ((g_cfgPoll++ % config_poll_frames) == 0)
         loadCfg(); // live placement tuning (~1 Hz check)
 
-    // Determine wrist visibility from the hand pose relative to the head.
     XrSpace grip = g_hand.gripSpace[anchor_hand_index()];
     if (!g_hand.attached || grip == XR_NULL_HANDLE || !g.nextLocateSpace)
         return;
@@ -2168,7 +2149,6 @@ void prepareFrame(XrSession s, XrTime displayTime, PreparedFrame& out) {
 
 } // namespace hud
 
-// OpenXR entry points
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateSession(XrInstance instance,
                                                        const XrSessionCreateInfo* ci,
@@ -2440,14 +2420,12 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateApiLayerInstance(
     if (!nextInfo)
         return XR_ERROR_INITIALIZATION_FAILED;
 
-    // create the instance further down the chain
     XrApiLayerCreateInfo nextLayerInfo = *layerInfo;
     nextLayerInfo.nextInfo = nextInfo->next;
     XrResult r = nextInfo->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     if (XR_FAILED(r))
         return r;
 
-    // build our dispatch from the next layer/runtime's resolver
     g.nextGIPA = nextInfo->nextGetInstanceProcAddr;
     auto load = [&](const char* name, auto& fn) {
         g.nextGIPA(*instance, name, reinterpret_cast<PFN_xrVoidFunction*>(&fn));
@@ -2461,7 +2439,6 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateApiLayerInstance(
     load("xrStringToPath", g.nextStringToPath);
     load("xrDestroyInstance", g.nextDestroyInstance);
     load("xrPollEvent", g.nextPollEvent);
-    // HUD composition-layer path
     load("xrCreateSession", g.nextCreateSession);
     load("xrDestroySession", g.nextDestroySession);
     load("xrEndFrame", g.nextEndFrame);
@@ -2474,7 +2451,6 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateApiLayerInstance(
     load("xrAcquireSwapchainImage", g.nextAcquireImage);
     load("xrWaitSwapchainImage", g.nextWaitImage);
     load("xrReleaseSwapchainImage", g.nextReleaseImage);
-    // hand anchor
     load("xrCreateActionSet", g.nextCreateActionSet);
     load("xrDestroyActionSet", g.nextDestroyActionSet);
     load("xrCreateAction", g.nextCreateAction);
