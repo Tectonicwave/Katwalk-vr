@@ -39,6 +39,8 @@ HmdYaw::~HmdYaw() {
 bool HmdYaw::attach() {
     if (fd_)
         return true;
+    if (!safety::trusted_shared_parent(path_))
+        return false;
 
     UniqueFd fd(::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
 
@@ -49,8 +51,9 @@ bool HmdYaw::attach() {
     struct stat path_info{};
 
     if (::fstat(fd.get(), &info) != 0 || ::lstat(path_.c_str(), &path_info) != 0 ||
-        !S_ISREG(info.st_mode) || info.st_size < static_cast<off_t>(kPoseBytes) ||
-        info.st_dev != path_info.st_dev || info.st_ino != path_info.st_ino)
+        !safety::owned_shared_file(info) || !safety::owned_shared_file(path_info) ||
+        info.st_size < static_cast<off_t>(kPoseBytes) || info.st_dev != path_info.st_dev ||
+        info.st_ino != path_info.st_ino)
         return false;
 
     fd_ = std::move(fd);
@@ -79,8 +82,10 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
         struct stat opened{};
         struct stat path{};
 
-        if (::fstat(fd_.get(), &opened) != 0 || ::lstat(path_.c_str(), &path) != 0 ||
-            opened.st_dev != path.st_dev || opened.st_ino != path.st_ino) {
+        if (::fstat(fd_.get(), &opened) != 0 ||
+            !safety::trusted_shared_parent(path_) || ::lstat(path_.c_str(), &path) != 0 ||
+            !safety::owned_shared_file(path) || opened.st_dev != path.st_dev ||
+            opened.st_ino != path.st_ino) {
             drop();
 
             return std::nullopt;
@@ -196,7 +201,12 @@ StickWriter::StickWriter(const std::vector<fs::path>& paths) {
 
         seen.push_back(path.string());
         std::error_code ec;
+        const auto parent = path.parent_path().string();
         fs::create_directories(path.parent_path(), ec);
+        if (!safety::trusted_shared_parent(path.string()))
+            (void)safety::ensure_owned_directory(parent);
+        if (!safety::trusted_shared_parent(path.string()))
+            continue;
         const int raw_fd =
             ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
 

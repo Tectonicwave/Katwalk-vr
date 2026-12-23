@@ -377,6 +377,36 @@ void test_ensure_owned_directory_repairs_shared_modes() {
             "test cleans up shared directory fixtures");
 }
 
+void test_shared_path_trust_checks() {
+    const std::string base = "/tmp/katwalk-safety-trust-" + std::to_string(::getpid());
+    (void)::rmdir(base.c_str());
+    require(::mkdir(base.c_str(), 0755) == 0, "test creates trusted directory");
+    require(kat::safety::trusted_shared_parent(base + "/input"),
+            "owned private directory is a trusted parent");
+    require(::chmod(base.c_str(), 0775) == 0, "test makes directory group writable");
+    require(!kat::safety::trusted_shared_parent(base + "/input"),
+            "group writable directory is rejected");
+    require(kat::safety::trusted_shared_parent("/tmp/input"),
+            "root owned sticky directory is a trusted parent");
+
+    const std::string file = base + "/file";
+    kat::safety::UniqueFd fd(::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+    require(static_cast<bool>(fd), "test creates shared file");
+    struct stat st{};
+    require(::stat(file.c_str(), &st) == 0 && kat::safety::owned_shared_file(st),
+            "owned private regular file is accepted");
+    require(::chmod(file.c_str(), 0666) == 0, "test makes file world writable");
+    require(::stat(file.c_str(), &st) == 0 && !kat::safety::owned_shared_file(st),
+            "world writable file is rejected");
+    require(::chmod(file.c_str(), 0600) == 0, "test restores file mode");
+    require(::link(file.c_str(), (base + "/link").c_str()) == 0, "test hardlinks file");
+    require(::stat(file.c_str(), &st) == 0 && !kat::safety::owned_shared_file(st),
+            "singly linked file is required");
+    require(::unlink((base + "/link").c_str()) == 0 && ::unlink(file.c_str()) == 0 &&
+                ::rmdir(base.c_str()) == 0,
+            "test cleans up trust fixtures");
+}
+
 int main() {
     try {
         test_unique_fd_moves_and_exactly_once_close();
@@ -389,6 +419,7 @@ int main() {
         test_positioned_frame_writes_are_single_syscalls();
         test_pread_exact_handles_short_reads_and_eintr();
         test_ensure_owned_directory_repairs_shared_modes();
+        test_shared_path_trust_checks();
         std::cout << "shared safety primitives: PASS\n";
 
         return 0;

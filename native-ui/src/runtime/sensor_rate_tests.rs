@@ -1377,11 +1377,18 @@ fn shutdown_wait_ends_early_when_stop_is_set() {
 fn shared_runtime_directory_has_no_group_or_other_write() {
     use std::os::unix::fs::MetadataExt;
 
+    use std::os::unix::fs::PermissionsExt;
+
     let root = std::env::temp_dir().join(format!("katwalk-shared-dir-{}", std::process::id()));
     let dir = root.join("katwalk");
     let _ = fs::remove_dir_all(&root);
     create_shared_dir(&dir).unwrap();
     assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o022, 0);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
     create_shared_dir(&dir).unwrap();
+    assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o022, 0);
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert!(create_shared_dir(&link).is_err());
     fs::remove_dir_all(&root).unwrap();
 }

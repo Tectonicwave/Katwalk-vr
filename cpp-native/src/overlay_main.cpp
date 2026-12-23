@@ -3,6 +3,7 @@
 #include "hud_layout.hpp"
 #include "hud_state.hpp"
 #include "katwalk_shm.h"
+#include "safety.hpp"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -335,6 +336,9 @@ Json stale_state(Json state) {
 }
 
 Json read_state(const fs::path& path) {
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) != 0 || !kat::safety::owned_shared_file(info))
+        return Json::object();
     try {
         auto state = read_json(path);
 

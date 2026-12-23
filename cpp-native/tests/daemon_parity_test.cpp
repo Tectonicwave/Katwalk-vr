@@ -709,8 +709,21 @@ static void hmd_pose_freshness() {
     assert(!reader.poll(t + 3s));
     reader.stop();
     ::close(fd);
-    ::unlink(path);
-    std::cout << "HMD pose freshness and invalid-heading rejection: PASS\n";
+
+    assert(::chmod(path, 0666) == 0);
+    HmdYaw writable(path);
+    assert(!writable.start());
+    assert(!writable.poll(t));
+    assert(::chmod(path, 0600) == 0);
+
+    const std::string hardlink = std::string(path) + "-link";
+    assert(::link(path, hardlink.c_str()) == 0);
+    HmdYaw linked(path);
+    assert(!linked.start());
+    assert(::unlink(hardlink.c_str()) == 0);
+
+    assert(::unlink(path) == 0);
+    std::cout << "HMD pose freshness, ownership checks and invalid-heading rejection: PASS\n";
 }
 
 static void test_uinput_batch_writes() {

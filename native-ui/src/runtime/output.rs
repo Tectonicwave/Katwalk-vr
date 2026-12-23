@@ -1,7 +1,7 @@
 use super::RateMeter;
 use crate::store::{MAX_OUTPUT_REFRESH_HZ, MIN_OUTPUT_REFRESH_HZ};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -125,11 +125,11 @@ impl StickOutput {
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let metadata = file.metadata()?;
 
-        // Never resize or publish through a special file, symlink, or shared hard link.
         // SAFETY: geteuid takes no arguments and does not dereference memory.
         let euid = unsafe { libc::geteuid() };
         if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != euid {
@@ -137,6 +137,11 @@ impl StickOutput {
                 std::io::ErrorKind::PermissionDenied,
                 "movement output must be a regular, singly linked file owned by this user",
             ));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(
+                metadata.mode() & 0o777 & !0o022,
+            ))?;
         }
 
         file.set_len(INPUT_FRAME_BYTES as u64)?;
@@ -564,6 +569,20 @@ mod neutral_barrier_tests {
         let mut bytes = [0xffu8; INPUT_FRAME_BYTES];
         assert_eq!(file.read_at(&mut bytes, 0).unwrap(), INPUT_FRAME_BYTES);
         assert_eq!(bytes, [0u8; INPUT_FRAME_BYTES]);
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_world_writable_output_removes_write_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("output-open-mode");
+        let path = dir.join("input");
+        fs::write(&path, [0xffu8; INPUT_FRAME_BYTES]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let file = StickOutput::open_output_file(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().mode() & 0o022, 0);
         drop(file);
         fs::remove_dir_all(dir).unwrap();
     }

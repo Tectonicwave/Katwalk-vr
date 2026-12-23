@@ -2,9 +2,12 @@
 #include "vr_input_paths.hpp"
 #include <cassert>
 #include <cstdio>
+#include <fcntl.h>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using kat::WalkInput;
 using namespace std::chrono_literals;
@@ -21,8 +24,64 @@ static void test_vr_input_paths() {
     assert(kat::vr_input_paths("/sandbox/runtime", 1234) == with_runtime);
 }
 
+static bool input_accepts(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    const auto write_sample = [&](uint32_t seq) {
+        const KatInput frame{0, .8f, 0, seq};
+        return ::pwrite(fd, &frame, sizeof(frame), 0) == sizeof(frame);
+    };
+    const auto start = WalkInput::Clock::now();
+    WalkInput input({path});
+    float x = 0;
+    float y = 0;
+    assert(write_sample(1));
+    (void)input.read(x, y, start);
+    assert(write_sample(2));
+    const bool accepted = input.read(x, y, start + 1ms) && x == 0 && y == .8f;
+    ::close(fd);
+
+    return accepted;
+}
+
+static void test_walk_input_rejects_untrusted_paths() {
+    char dir_template[] = "/tmp/katwalk-walk-input-dir-XXXXXX";
+    const char* created = ::mkdtemp(dir_template);
+    assert(created);
+    const std::string directory(created);
+    const std::string path = directory + "/input";
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    assert(fd >= 0);
+    ::close(fd);
+    assert(::chmod(directory.c_str(), 0755) == 0);
+    assert(::chmod(path.c_str(), 0600) == 0);
+    assert(input_accepts(path));
+
+    assert(::chmod(directory.c_str(), 0775) == 0);
+    assert(!input_accepts(path));
+    assert(::chmod(directory.c_str(), 0755) == 0);
+
+    assert(::chmod(path.c_str(), 0666) == 0);
+    assert(!input_accepts(path));
+    assert(::chmod(path.c_str(), 0600) == 0);
+
+    const std::string hardlink = directory + "/hardlink";
+    assert(::link(path.c_str(), hardlink.c_str()) == 0);
+    assert(!input_accepts(path));
+    assert(::unlink(hardlink.c_str()) == 0);
+
+    const std::string symlink = directory + "/symlink";
+    assert(::symlink(path.c_str(), symlink.c_str()) == 0);
+    assert(!input_accepts(symlink));
+
+    assert(::unlink(symlink.c_str()) == 0 && ::unlink(path.c_str()) == 0 &&
+           ::rmdir(directory.c_str()) == 0);
+}
+
 int main() {
     test_vr_input_paths();
+    test_walk_input_rejects_untrusted_paths();
     char path[] = "/tmp/katwalk-layer-input-test-XXXXXX";
     const int fd = ::mkstemp(path);
     if (fd < 0)
