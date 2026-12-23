@@ -54,6 +54,8 @@ enum TraceLine {
     Metadata {
         synthetic: bool,
         source: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<(String, f32)>,
     },
     Output {
         t_ms: u64,
@@ -71,18 +73,17 @@ enum TraceLine {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct InputLine {
     t_ms: u64,
-    #[serde(default)]
     synthetic: bool,
     #[serde(flatten)]
     event: InputEvent,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
-enum InputEvent {
+pub(crate) enum InputEvent {
     Connect,
     Hid {
         bytes: String,
@@ -101,9 +102,9 @@ enum InputEvent {
     Tick,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RecenterSource {
+pub(crate) enum RecenterSource {
     Ui,
     Xr,
 }
@@ -217,6 +218,7 @@ impl ReplayHarness {
             output: &self.output,
             publisher: None,
             fitness: None,
+            recorder: None,
         };
         match event {
             InputEvent::Connect => {
@@ -269,11 +271,7 @@ impl ReplayHarness {
 
 fn trace_lines(scenario: &Path, params: &[(String, f32)]) -> Result<Vec<TraceLine>, String> {
     let file = File::open(scenario).map_err(|e| format!("{}: {e}", scenario.display()))?;
-    let mut harness = ReplayHarness::new(params);
-    let mut trace = vec![TraceLine::Metadata {
-        synthetic: true,
-        source: "synthetic-hid-and-headset".into(),
-    }];
+    let mut inputs = Vec::new();
     for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
         let line = line.map_err(|e| format!("line {}: {e}", index + 1))?;
         let trimmed = line.trim();
@@ -282,18 +280,65 @@ fn trace_lines(scenario: &Path, params: &[(String, f32)]) -> Result<Vec<TraceLin
         }
         let input: InputLine =
             serde_json::from_str(trimmed).map_err(|e| format!("line {}: {e}", index + 1))?;
-        if !input.synthetic {
-            return Err(format!(
-                "line {}: replay input must be labelled \"synthetic\": true",
-                index + 1
-            ));
-        }
+        inputs.push(input);
+    }
+    let synthetic = inputs.first().is_none_or(|input| input.synthetic);
+    if inputs.iter().any(|input| input.synthetic != synthetic) {
+        return Err("replay input mixes synthetic and recorded labels".into());
+    }
+    let mut harness = ReplayHarness::new(params);
+    let mut trace = vec![TraceLine::Metadata {
+        synthetic,
+        source: if synthetic {
+            "synthetic-hid-and-headset".into()
+        } else {
+            "recorded-hid-and-headset".into()
+        },
+        params: params.to_vec(),
+    }];
+    for (index, input) in inputs.into_iter().enumerate() {
         harness
             .event(input.t_ms, input.event)
             .map_err(|e| format!("line {}: {e}", index + 1))?;
     }
     trace.extend(harness.trace);
     Ok(trace)
+}
+
+pub(crate) struct ReplayRecorder {
+    file: Mutex<File>,
+    start: Instant,
+}
+
+impl ReplayRecorder {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            file: Mutex::new(file),
+            start: Instant::now(),
+        })
+    }
+
+    pub(crate) fn record(&self, now: Instant, event: InputEvent) {
+        let t_ms = u64::try_from(now.saturating_duration_since(self.start).as_millis())
+            .unwrap_or(u64::MAX);
+        let line = match serde_json::to_string(&InputLine {
+            t_ms,
+            synthetic: false,
+            event,
+        }) {
+            Ok(line) => line,
+            Err(_) => return,
+        };
+        if let Ok(mut file) = self.file.lock() {
+            let _ = writeln!(file, "{line}");
+        }
+    }
 }
 
 pub(crate) fn cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
@@ -409,9 +454,37 @@ mod tests {
 
     #[test]
     fn synthetic_scenarios_match_golden_traces() {
-        for scenario in ["gait.jsonl", "disconnect_reconnect.jsonl", "recenter.jsonl"] {
+        let scenarios: [(&str, &[(&str, f32)]); 11] = [
+            ("gait.jsonl", &[]),
+            ("disconnect_reconnect.jsonl", &[]),
+            ("recenter.jsonl", &[]),
+            ("pace_legacy.jsonl", &[("pace_model", 0.0)]),
+            ("pace_gait.jsonl", &[("pace_model", 1.0)]),
+            ("pace_responsive.jsonl", &[("pace_model", 2.0)]),
+            (
+                "calibrated_gait.jsonl",
+                &[
+                    ("pace_model", 1.0),
+                    ("speed_scale", 0.8),
+                    ("paired_steering", 1.0),
+                    ("left_gait_yaw", 0.08),
+                    ("right_gait_yaw", 0.08),
+                    ("turn_slowdown", 0.3),
+                ],
+            ),
+            (
+                "sprint.jsonl",
+                &[("pace_model", 1.0), ("sprint_threshold", 3.0)],
+            ),
+            ("turning.jsonl", &[("pace_model", 1.0)]),
+            ("stop.jsonl", &[("pace_model", 1.0)]),
+            ("receiver_transitions.jsonl", &[]),
+        ];
+        for (scenario, params) in scenarios {
+            let params: Vec<(String, f32)> =
+                params.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
             let path = golden(scenario);
-            let trace = trace_lines(&path, &[]).unwrap();
+            let trace = trace_lines(&path, &params).unwrap();
             let expected_path = path.with_extension("trace.jsonl");
             let expected: Vec<TraceLine> =
                 std::io::BufReader::new(File::open(&expected_path).unwrap())
@@ -420,5 +493,45 @@ mod tests {
                     .collect();
             assert_eq!(trace, expected, "golden trace changed: {scenario}");
         }
+    }
+
+    #[test]
+    fn recorder_lines_are_replayable_and_carry_no_personal_fields() {
+        let dir = std::env::temp_dir().join(format!("katwalk-record-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("recorded.jsonl");
+        let recorder = ReplayRecorder::open(&path).unwrap();
+        let start = Instant::now();
+        recorder.record(start, InputEvent::Connect);
+        recorder.record(
+            start,
+            InputEvent::Recenter {
+                source: RecenterSource::Ui,
+            },
+        );
+        recorder.record(
+            start,
+            InputEvent::Hid {
+                bytes: "1f 55 aa".into(),
+            },
+        );
+        recorder.record(start, InputEvent::Hmd { yaw: Some(12.5) });
+        drop(recorder);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"synthetic\":false"));
+        for forbidden in ["account", "email", "token", "serial", "name"] {
+            assert!(
+                !text.contains(forbidden),
+                "recorded replay leaked {forbidden}"
+            );
+        }
+        let lines: Vec<InputLine> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| !line.synthetic));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

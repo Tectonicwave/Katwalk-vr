@@ -126,6 +126,7 @@ fn perf_report() {
         output: &output,
         publisher: Some(&publisher),
         fitness: None,
+        recorder: None,
     };
     let optical_reading = crate::sensors::OpticalReading {
         displacement: (10, 20),

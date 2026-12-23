@@ -318,6 +318,7 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
         output: &output,
         publisher: Some(&publisher),
         fitness: None,
+        recorder: None,
     };
 
     let mut session = SensorSession::new();
@@ -484,6 +485,7 @@ fn invalid_quaternion_ends_shoe_epoch_before_direction_recovery() {
         output: &output,
         publisher: Some(&publisher),
         fitness: None,
+        recorder: None,
     };
     let mut session = SensorSession::new();
     let start = Instant::now();
@@ -643,6 +645,7 @@ fn direction_timeout_does_not_readmit_pre_stall_shoes_to_calibration() {
         output: &output,
         publisher: Some(&publisher),
         fitness: None,
+        recorder: None,
     };
 
     // Exercise both the quiet-loop timeout and a report that arrives before
@@ -1219,6 +1222,7 @@ impl SessionFixture {
             output: &self.output,
             publisher: self.publisher.as_ref(),
             fitness: None,
+            recorder: None,
         }
     }
 }

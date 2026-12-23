@@ -1,0 +1,15 @@
+{"kind":"metadata","synthetic":true,"source":"synthetic-hid-and-headset"}
+{"kind":"output","t_ms":0,"x":0.0,"y":0.0,"sprint":false}
+{"kind":"state","t_ms":0,"connected":false,"status":"Identifying sensors · synthetic receiver","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":10,"connected":false,"status":"Identifying sensor channels","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":30,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":40,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":true,"right_ready":false}
+{"kind":"state","t_ms":50,"connected":false,"status":"Identifying sensor channels","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":81,"connected":false,"status":"Waiting for sensor signal","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":82,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":100,"connected":false,"status":"Invalid direction sensor orientation","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":120,"connected":false,"status":"Receiver disconnected (synthetic receiver loss) · reconnecting","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":180,"connected":false,"status":"Identifying sensors · synthetic receiver","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":190,"connected":false,"status":"Identifying sensor channels","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":201,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":true,"right_ready":false}
+{"kind":"state","t_ms":240,"connected":false,"status":"Stopped · SLEEP and STOP reports sent","recenter_seq":0,"left_ready":false,"right_ready":false}
