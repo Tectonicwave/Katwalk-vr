@@ -426,6 +426,11 @@ fn run(
     let last_poll = Instant::now();
     let output = StickOutput::new();
     let publisher = StatePublisher::new(PathBuf::from("/tmp/katwalk/state.json"));
+    let recorder = std::env::var_os("KATWALK_REPLAY_RECORD").and_then(|path| {
+        replay::ReplayRecorder::open(Path::new(&path))
+            .map_err(|error| eprintln!("Replay recording unavailable: {error}"))
+            .ok()
+    });
 
     if let Ok(live) = state.read() {
         publisher.submit(&live, true);
@@ -446,6 +451,7 @@ fn run(
         output: &output,
         publisher: Some(&publisher),
         fitness: Some(&fitness),
+        recorder: recorder.as_ref(),
     };
 
     while !stop.load(Ordering::Acquire) {
@@ -476,6 +482,16 @@ fn run(
                 }
                 drain_receiver_reports(file, &stop, |file, bytes| {
                     processed_report = true;
+                    services.record(
+                        Instant::now(),
+                        replay::InputEvent::Hid {
+                            bytes: bytes
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        },
+                    );
                     // Decode and consume each report before reading the next one.
                     // In particular, channel assignment can change during a burst.
                     if let Some(frame) = sensors.decoder.as_mut().and_then(|d| d.parse(bytes))
@@ -497,6 +513,12 @@ fn run(
             Ok(ControlFlow::Break(())) => continue,
             Ok(ControlFlow::Continue(())) => {}
             Err(reason) => {
+                services.record(
+                    Instant::now(),
+                    replay::InputEvent::Disconnect {
+                        reason: reason.clone(),
+                    },
+                );
                 sensors.disconnect(file, &reason, Instant::now(), &services);
                 reader = None;
                 connection.seat = None;
@@ -509,9 +531,11 @@ fn run(
 
         if !processed_report {
             sensors.finish_iteration(file, &services);
+            services.record(Instant::now(), replay::InputEvent::Tick);
         }
     }
 
+    services.record(Instant::now(), replay::InputEvent::Shutdown);
     sensors.shutdown(reader.as_mut(), Instant::now(), thread::sleep, &services);
 }
 
@@ -524,12 +548,19 @@ struct RuntimeServices<'a> {
     output: &'a dyn MotionOutput,
     publisher: Option<&'a StatePublisher>,
     fitness: Option<&'a crate::fitness_journal::FitnessSink>,
+    recorder: Option<&'a replay::ReplayRecorder>,
 }
 
 impl RuntimeServices<'_> {
     fn publish(&self, live: &LiveState, urgent: bool) {
         if let Some(publisher) = self.publisher {
             publisher.submit(live, urgent);
+        }
+    }
+
+    fn record(&self, now: Instant, event: replay::InputEvent) {
+        if let Some(recorder) = self.recorder {
+            recorder.record(now, event);
         }
     }
 }
@@ -567,6 +598,7 @@ struct SensorSession {
     replay_hmd: Option<Option<f32>>,
     replay_xr_recenter: bool,
     replay_mode: bool,
+    recorded_hmd: Option<Option<f32>>,
 }
 
 impl ReceiverConnection {
@@ -692,6 +724,7 @@ impl ReceiverConnection {
                     sensors.attach_receiver(pid, &device.serial, &mut file, Instant::now());
                     self.last_poll = Instant::now();
                     *reader = Some(file);
+                    services.record(Instant::now(), replay::InputEvent::Connect);
                 }
                 Err(error) => {
                     if let Ok(mut live) = services.state.write() {
@@ -777,6 +810,7 @@ impl SensorSession {
             replay_hmd: None,
             replay_xr_recenter: false,
             replay_mode: false,
+            recorded_hmd: None,
         }
     }
 
@@ -1177,6 +1211,11 @@ impl SensorSession {
             params.deadzone,
             muted,
         );
+        if services.recorder.is_some() && self.recorded_hmd != Some(hmd) {
+            self.recorded_hmd = Some(hmd);
+            services.record(sample_now, replay::InputEvent::Hmd { yaw: hmd });
+        }
+        let ui_pending = services.recenter.load(Ordering::Acquire);
         let runtime_recenter =
             self.runtime_recenter_request(muted, hmd, Path::new("/tmp/katwalk/recenter"));
         let recentered = self.apply_recenter(
@@ -1186,6 +1225,23 @@ impl SensorSession {
             services.recenter,
             runtime_recenter,
         );
+        if recentered && !physical_recenter {
+            if ui_pending {
+                services.record(
+                    sample_now,
+                    replay::InputEvent::Recenter {
+                        source: replay::RecenterSource::Ui,
+                    },
+                );
+            } else if runtime_recenter {
+                services.record(
+                    sample_now,
+                    replay::InputEvent::Recenter {
+                        source: replay::RecenterSource::Xr,
+                    },
+                );
+            }
+        }
 
         let movement_muted = muted || (!left_ready && !right_ready);
         let (stick_x, stick_y) = if movement_muted {
