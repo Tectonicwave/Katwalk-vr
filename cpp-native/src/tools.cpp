@@ -1076,6 +1076,41 @@ void test_capture_options(int& passed) {
         }
         check_protocol(passed, rejected, "capture CLI rejects invalid or incomplete options");
     }
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    auto next = [&]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state >> 33;
+    };
+    const std::vector<std::string> tokens{"--probe", "--purpose", "harness", "recenter",
+                                           "--output-dir", "dir", "--help", "--invalid", "junk",
+                                           ""};
+    bool fuzz_ok = true;
+    for (int iteration = 0; iteration < 1000 && fuzz_ok; ++iteration) {
+        std::vector<std::string> arguments{"harness-capture"};
+        const int count = static_cast<int>(next() % 6);
+        for (int i = 0; i < count; ++i)
+            arguments.push_back(tokens[next() % tokens.size()]);
+        try {
+            const auto parsed = parse(arguments);
+            if (parsed && parsed->purpose != "harness" && parsed->purpose != "recenter")
+                fuzz_ok = false;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            fuzz_ok = false;
+        }
+        std::string enable = tokens[next() % tokens.size()];
+        bool accepted = false;
+        try {
+            (void)parse_enable_state(enable);
+            accepted = true;
+        } catch (const std::invalid_argument&) {
+        } catch (...) {
+            fuzz_ok = false;
+        }
+        if (accepted && enable != "preserve")
+            fuzz_ok = false;
+    }
+    check_protocol(passed, fuzz_ok, "capture and enable-state option parsers survive random input");
 }
 
 void test_report_encoding(int& passed) {
