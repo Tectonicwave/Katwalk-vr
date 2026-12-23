@@ -1,19 +1,13 @@
-mod activity;
-mod battery;
-mod calibration;
 mod community_art;
-mod session;
-use session::journal as fitness_journal;
-mod haptics;
 mod kat_community;
 mod library_art;
 mod notification_state;
-mod output_status;
 mod profile_chart;
-mod runtime;
-mod sensors;
-mod steam;
-mod store;
+
+use katwalk_backend::{
+    activity, battery, calibration, fitness_journal, haptics, output_status, runtime, session,
+    steam, store, vr_config,
+};
 mod ui_calibration;
 #[path = "ui/pages/ui_community.rs"]
 mod ui_community;
@@ -37,7 +31,6 @@ mod ui_status;
 mod ui_vr;
 mod ui_widgets;
 mod updates;
-mod vr_config;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use runtime::{LiveState, start};

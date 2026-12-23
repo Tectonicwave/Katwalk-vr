@@ -11,17 +11,17 @@ const NOMINAL_CHARGE_MINUTES: f64 = 60.0;
 const MAX_DISCHARGE_SAMPLE_GAP: Duration = Duration::from_secs(30);
 const MIN_DISCHARGE_PERCENT_DROP: u8 = 3;
 const MIN_DISCHARGE_OBSERVATION_HOURS: f64 = 0.25;
-pub(crate) const LOW_BATTERY_PERCENT: u8 = 20;
+pub const LOW_BATTERY_PERCENT: u8 = 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
-pub(crate) struct Estimate {
+pub struct Estimate {
     pub remaining_minutes: Option<u32>,
     pub charge_minutes: Option<u32>,
     pub learned: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Tracker {
+pub struct Tracker {
     first: Option<(Instant, u8)>,
     last: Option<(Instant, u8)>,
     rate: Option<f64>,
@@ -84,7 +84,7 @@ impl Tracker {
     }
 }
 
-pub(crate) fn duration(minutes: u32) -> String {
+pub fn duration(minutes: u32) -> String {
     if minutes == 0 {
         "0 min".into()
     } else if minutes < 60 {

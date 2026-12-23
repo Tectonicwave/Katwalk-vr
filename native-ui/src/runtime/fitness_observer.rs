@@ -15,9 +15,9 @@ const STATIC_DISPLACEMENT: f64 = 1e-5;
 const STEP_SPEED_PROXY: f64 = 0.015;
 
 #[derive(Clone, Debug, Default, Serialize)]
-pub(crate) struct FitnessTelemetry {
+pub struct FitnessTelemetry {
     #[serde(skip)]
-    pub(crate) identity: Option<DeviceIdentity>,
+    pub identity: Option<DeviceIdentity>,
     pub fitness_supported: bool,
     pub fitness_ready: bool,
     pub fitness_grounded: [bool; 2],
@@ -112,7 +112,7 @@ struct Point {
 
 /// Local observation capability, not cryptographic device attestation.
 #[derive(Debug)]
-pub(crate) struct VerifiedHidFrame {
+pub struct VerifiedHidFrame {
     telemetry: TelemetryFrame,
     identity: Arc<HardwareIdentity>,
     start_ms: u64,
@@ -120,13 +120,13 @@ pub(crate) struct VerifiedHidFrame {
     active_ms: u64,
 }
 impl VerifiedHidFrame {
-    pub(crate) fn telemetry(&self) -> &TelemetryFrame {
+    pub fn telemetry(&self) -> &TelemetryFrame {
         &self.telemetry
     }
-    pub(crate) fn identity(&self) -> &HardwareIdentity {
+    pub fn identity(&self) -> &HardwareIdentity {
         &self.identity
     }
-    pub(crate) fn interval(&self) -> (u64, u64, u64, u64) {
+    pub fn interval(&self) -> (u64, u64, u64, u64) {
         (
             self.start_ms,
             self.end_ms,
@@ -135,12 +135,12 @@ impl VerifiedHidFrame {
         )
     }
     #[cfg(test)]
-    pub(crate) fn with_fixture_identity(mut self, identity: HardwareIdentity) -> Self {
+    pub fn with_fixture_identity(mut self, identity: HardwareIdentity) -> Self {
         self.identity = Arc::new(identity);
         self
     }
     #[cfg(test)]
-    pub(crate) fn fixture(start_ms: u64, end_ms: u64, count: u32, active_ms: u64) -> Self {
+    pub fn fixture(start_ms: u64, end_ms: u64, count: u32, active_ms: u64) -> Self {
         Self {
             telemetry: TelemetryFrame {
                 struct_size: std::mem::size_of::<TelemetryFrame>() as u32,

@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 
 // Only the journal may construct these fragments from an admitted frame.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ObservedInterval {
+pub struct ObservedInterval {
     start_ms: u64,
     end_ms: u64,
     count: u64,
     active_ms: u64,
 }
 impl ObservedInterval {
-    pub(crate) fn parts(&self) -> (u64, u64, u64, u64) {
+    pub fn parts(&self) -> (u64, u64, u64, u64) {
         (self.start_ms, self.end_ms, self.count, self.active_ms)
     }
 }
@@ -48,12 +48,12 @@ struct Pending {
 type Queue = Arc<(Mutex<Pending>, Condvar)>;
 
 #[derive(Clone)]
-pub(crate) struct FitnessSink {
+pub struct FitnessSink {
     queue: Queue,
 }
 
 impl FitnessSink {
-    pub(crate) fn fail(&self, message: &str) {
+    pub fn fail(&self, message: &str) {
         let (lock, wake) = &*self.queue;
         let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
         if pending.fault.is_none() {
@@ -63,11 +63,11 @@ impl FitnessSink {
         wake.notify_one();
     }
 
-    pub(crate) fn push(&self, frame: VerifiedHidFrame) {
+    pub fn push(&self, frame: VerifiedHidFrame) {
         self.enqueue(Event::Frame(frame));
     }
 
-    pub(crate) fn finish(&self) {
+    pub fn finish(&self) {
         self.enqueue(Event::Finish);
     }
 
@@ -182,14 +182,14 @@ fn finish_session(
     Ok(())
 }
 
-pub(crate) struct ActivityView {
+pub struct ActivityView {
     pub profile: activity::Profile,
     pub sessions: Vec<activity::Session>,
     pub error: Option<String>,
     revision: u64,
 }
 
-pub(crate) struct FitnessJournal {
+pub struct FitnessJournal {
     data: Arc<Mutex<Activity>>,
     revision: Arc<AtomicU64>,
     sink: FitnessSink,
@@ -197,7 +197,7 @@ pub(crate) struct FitnessJournal {
 }
 
 impl FitnessJournal {
-    pub(crate) fn new(activity: Activity) -> Self {
+    pub fn new(activity: Activity) -> Self {
         Self::with_transport(activity, LocalOnly)
     }
 
@@ -205,7 +205,7 @@ impl FitnessJournal {
     /// Construction is lazy; call recover for explicit startup recovery.
     /// The default uses LocalOnly. Adapters must be bounded, avoid UI work,
     /// and never automatically resend a record with uncertain acceptance.
-    pub(crate) fn with_transport(
+    pub fn with_transport(
         activity: Activity,
         mut transport: impl SessionSink + Send + 'static,
     ) -> Self {
@@ -359,15 +359,15 @@ impl FitnessJournal {
     }
 
     /// Explicit startup recovery, separate from constructing an idle journal.
-    pub(crate) fn recover(&self) {
+    pub fn recover(&self) {
         self.sink.enqueue(Event::Recover);
     }
 
-    pub(crate) fn sink(&self) -> FitnessSink {
+    pub fn sink(&self) -> FitnessSink {
         self.sink.clone()
     }
 
-    pub(crate) fn view(&self) -> ActivityView {
+    pub fn view(&self) -> ActivityView {
         let data = self.data.lock().unwrap_or_else(|p| p.into_inner());
         ActivityView {
             profile: data.profile.clone(),
@@ -377,7 +377,7 @@ impl FitnessJournal {
         }
     }
 
-    pub(crate) fn refresh(&self, view: &mut ActivityView) {
+    pub fn refresh(&self, view: &mut ActivityView) {
         let revision = self.revision.load(Ordering::Acquire);
         let fault = self.sink.fault();
         if revision != view.revision {
@@ -394,7 +394,7 @@ impl FitnessJournal {
         }
     }
 
-    pub(crate) fn save_profile(&self, profile: activity::Profile) -> Result<(), String> {
+    pub fn save_profile(&self, profile: activity::Profile) -> Result<(), String> {
         self.data
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -403,7 +403,7 @@ impl FitnessJournal {
         Ok(())
     }
 
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         {
             let (lock, wake) = &*self.sink.queue;
             lock.lock().unwrap_or_else(|p| p.into_inner()).stopping = true;

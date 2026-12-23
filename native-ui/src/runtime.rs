@@ -1,14 +1,14 @@
-pub(crate) mod fitness_observer;
+pub mod fitness_observer;
 mod output;
 mod pose;
-pub(crate) mod replay;
+pub mod replay;
 #[cfg(test)]
 use output::OutputMailbox;
 use output::{MotionOutput, MotionTarget, StickOutput};
 #[cfg(test)]
 use pose::HmdYaw;
 use pose::VrPoseReaders;
-pub(crate) mod movement;
+pub mod movement;
 use movement::Model;
 
 use crate::calibration::{Capture, Sample};
@@ -73,7 +73,7 @@ const STOP: [u8; 6] = [0x1f, 0x55, 0xaa, 0, 0, 0x31];
 const SLEEP: [u8; 6] = [0x1f, 0x55, 0xaa, 0, 0, 0xa0];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ReceiverPhase {
+pub enum ReceiverPhase {
     #[default]
     Searching,
     Identifying,
