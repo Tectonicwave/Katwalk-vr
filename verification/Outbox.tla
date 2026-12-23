@@ -13,12 +13,6 @@ Init ==
   /\ receipt = [i \in Indices |-> FALSE]
   /\ durable = [i \in Indices |-> FALSE]
 
-ResetAt(i) ==
-  /\ state[i] \in {"accepted", "reconciled"}
-  /\ state' = [state EXCEPT ![i] = "empty"]
-  /\ receipt' = [receipt EXCEPT ![i] = FALSE]
-  /\ durable' = [durable EXCEPT ![i] = FALSE]
-
 QueueAt(i) ==
   /\ state[i] = "empty"
   /\ state' = [state EXCEPT ![i] = "pending"]
@@ -53,7 +47,6 @@ RecoverAt(i) ==
   /\ state' = [state EXCEPT ![i] = "uncertain"]
   /\ UNCHANGED <<receipt, durable>>
 
-Reset == \E i \in Indices : ResetAt(i)
 Queue == \E i \in Indices : QueueAt(i)
 Claim == \E i \in Indices : ClaimAt(i)
 DeliverAccepted == \E i \in Indices : DeliverAcceptedAt(i)
@@ -61,7 +54,7 @@ DeliverUncertain == \E i \in Indices : DeliverUncertainAt(i)
 Reconcile == \E i \in Indices : ReconcileAt(i)
 Recover == \E i \in Indices : RecoverAt(i)
 
-Next == Reset \/ Queue \/ Claim \/ DeliverAccepted \/ DeliverUncertain \/ Reconcile \/ Recover
+Next == Queue \/ Claim \/ DeliverAccepted \/ DeliverUncertain \/ Reconcile \/ Recover
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Claim)
