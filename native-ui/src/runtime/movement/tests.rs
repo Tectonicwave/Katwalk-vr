@@ -348,6 +348,142 @@ fn gait_sustained_slowdown_releases_old_running_energy() {
 }
 
 #[test]
+fn paired_gait_dampens_weak_slip_without_delaying_deliberate_steering() {
+    let params = Params {
+        pace_model: 1.0,
+        paired_steering: 1.0,
+        heading_mode: 1.0,
+        deadzone: 20.0,
+        accel_up: 0.6,
+        accel_down: 0.8,
+        ..Params::default()
+    };
+    let mut weak_angles = Vec::new();
+
+    for period in [5, 10, 20] {
+        let mut model = Model::default();
+        let mut sample = Sample {
+            time: Instant::now(),
+            q: [1.0, 0.0, 0.0, 0.0],
+            left: Some((0, 1000)),
+            right: Some((0, 1000)),
+            gl: true,
+            gr: true,
+            fresh_left: true,
+            fresh_right: true,
+        };
+        let advance = |model: &mut Model,
+                       sample: &mut Sample,
+                       duration: u64,
+                       left: (i16, i16),
+                       right: (i16, i16)| {
+            sample.left = Some(left);
+            sample.right = Some(right);
+            for _ in 0..duration / period {
+                sample.time += Duration::from_millis(period);
+                model.update_at(sample, &params);
+            }
+        };
+        let angle = |model: &Model| {
+            let (x, y) = model.stick_for_game(None, &params);
+            x.atan2(y).to_degrees()
+        };
+
+        advance(&mut model, &mut sample, 1200, (0, 1000), (0, 1000));
+        assert!(model.out_speed > 2.0);
+        // A short, weak 60-degree single-shoe slip during established gait.
+        advance(&mut model, &mut sample, 40, (-87, 50), (0, 0));
+        let weak_angle = angle(&model);
+        assert!(
+            (15.0..26.0).contains(&weak_angle),
+            "weak slip at {period}ms steered {weak_angle} degrees"
+        );
+        weak_angles.push(weak_angle);
+
+        advance(&mut model, &mut sample, 160, (0, 1000), (0, 1000));
+        assert!(angle(&model).abs() < 2.0);
+        // The same angle at normal gait strength must still steer promptly,
+        // even before the second shoe corroborates the turn.
+        advance(&mut model, &mut sample, 40, (-866, 500), (0, 0));
+        assert!(angle(&model) > 40.0, "strong turn at {period}ms");
+        advance(&mut model, &mut sample, 80, (-866, 500), (-866, 500));
+        assert!(angle_delta(angle(&model), 60.0).abs() < 5.0);
+        advance(&mut model, &mut sample, period, (866, -500), (866, -500));
+        assert!(angle_delta(angle(&model), -120.0).abs() < 1.0);
+
+        advance(&mut model, &mut sample, 300, (0, 0), (0, 0));
+        assert_eq!(model.out_speed, 0.0);
+        // After a stop, a genuinely small lateral precision step remains immediate.
+        advance(&mut model, &mut sample, period, (30, 0), (0, 0));
+        let (x, y) = model.stick_for_game(None, &params);
+        assert!(
+            x < -0.005 && y.abs() < 1e-8,
+            "precision at {period}ms: {x},{y}"
+        );
+    }
+
+    for angle in &weak_angles[1..] {
+        assert!((angle - weak_angles[0]).abs() < 0.1, "{weak_angles:?}");
+    }
+}
+
+#[test]
+fn gait_expiry_precedes_classification_of_first_returning_step() {
+    let params = Params {
+        pace_model: 1.0,
+        paired_steering: 1.0,
+        heading_mode: 1.0,
+        deadzone: 20.0,
+        accel_up: 0.6,
+        accel_down: 0.8,
+        ..Params::default()
+    };
+    for period in [5, 10, 20] {
+        for gap in [229, 230, 231, 249] {
+            let start = Instant::now();
+            let mut model = Model::default();
+            let mut sample = Sample {
+                time: start,
+                q: [1.0, 0.0, 0.0, 0.0],
+                left: Some((0, 1000)),
+                right: Some((0, 1000)),
+                gl: true,
+                gr: true,
+                fresh_left: true,
+                fresh_right: true,
+            };
+            for ms in (0..=1200).step_by(period as usize) {
+                sample.time = start + Duration::from_millis(ms);
+                model.update_at(&sample, &params);
+            }
+            assert!(model.out_speed > 2.0);
+            sample.left = Some((0, 0));
+            sample.right = Some((0, 0));
+            // No zero report occurs at or beyond the expiry boundary.
+            for ms in (period..230).step_by(period as usize) {
+                sample.time = start + Duration::from_millis(1200 + ms);
+                model.update_at(&sample, &params);
+            }
+            sample.time = start + Duration::from_millis(1200 + gap);
+            sample.left = Some((30, 0));
+            model.update_at(&sample, &params);
+            let (x, y) = model.stick_for_game(None, &params);
+            if gap < 230 {
+                assert!(
+                    x.abs() < 1e-8 && y > 0.05,
+                    "pre-expiry {period}/{gap}: {x},{y}"
+                );
+            } else {
+                assert!(
+                    x < -0.01 && x > -0.025 && y.abs() < 1e-8,
+                    "post-expiry {period}/{gap}: {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn gait_restart_after_stop_preserves_immediate_small_lateral_step() {
     let params = Params {
         pace_model: 1.0,
@@ -663,4 +799,62 @@ fn responsive_reversal_does_not_inherit_forward_speed() {
     let (x, y) = model.stick(0.0);
 
     assert!((-0.08 - 1e-8..0.0).contains(&x) && y.abs() < 1e-8);
+}
+
+#[test]
+fn cruise_requires_uninterrupted_walking_before_engagement() {
+    let params = Params {
+        pace_model: 1.0,
+        paired_steering: 1.0,
+        deadzone: 20.0,
+        accel_up: 0.6,
+        accel_down: 0.8,
+        cruise_enabled: 1.0,
+        cruise_engage_s: 1.0,
+        cruise_speed: 3.5,
+        ..Params::default()
+    };
+    let start = Instant::now();
+    let mut m = Model::default();
+    let tick = |m: &mut Model, ms: u64, y: i16| {
+        m.update_at(
+            &Sample {
+                time: start + Duration::from_millis(ms),
+                q: [1.0, 0.0, 0.0, 0.0],
+                left: Some((0, y)),
+                right: Some((0, y)),
+                gl: y != 0,
+                gr: y != 0,
+                fresh_left: true,
+                fresh_right: true,
+            },
+            &params,
+        );
+    };
+    for ms in (0..200).step_by(10) {
+        tick(&mut m, ms, 1800);
+    }
+    for ms in (200..1200).step_by(10) {
+        tick(&mut m, ms, 0);
+        if ms >= 430 {
+            assert!(!m.moving && m.out_speed == 0.0 && !m.cruise_on);
+        }
+    }
+    tick(&mut m, 1200, 100);
+    assert!(!m.cruise_on && m.out_speed < 1.0);
+    for ms in (1210..=2250).step_by(10) {
+        tick(&mut m, ms, 1800);
+    }
+    assert!(m.cruise_on);
+    for ms in (2260..=2600).step_by(10) {
+        tick(&mut m, ms, 0);
+    }
+    assert!(m.moving && m.cruise_on && m.out_speed >= 3.5);
+    for ms in (2610..=2850).step_by(10) {
+        tick(&mut m, ms, -1800);
+    }
+    for ms in (2860..=3200).step_by(10) {
+        tick(&mut m, ms, 0);
+    }
+    assert!(!m.moving && m.out_speed == 0.0 && !m.cruise_on);
 }

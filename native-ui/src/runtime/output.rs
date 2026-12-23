@@ -17,6 +17,7 @@ const INPUT_Y_BYTES: std::ops::Range<usize> = 4..8;
 const INPUT_BUTTON_BYTES: std::ops::Range<usize> = 8..12;
 const INPUT_SEQUENCE_BYTES: std::ops::Range<usize> = 12..16;
 const GAMEPAD_ROUTE_FLAG: u32 = 1u32 << 31;
+const NEUTRAL_RETRY_PERIOD: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MotionTarget {
@@ -46,11 +47,23 @@ impl MotionTarget {
     }
 }
 
-#[derive(Default)]
 pub(super) struct OutputMailbox {
     current: Option<MotionTarget>,
     generation: u64,
+    // A neutral transition cannot be replaced by a newer movement target.
+    neutral_pending: bool,
     stopping: bool,
+}
+
+impl Default for OutputMailbox {
+    fn default() -> Self {
+        Self {
+            current: None,
+            generation: 0,
+            neutral_pending: true,
+            stopping: false,
+        }
+    }
 }
 
 pub(super) struct StickOutput {
@@ -148,6 +161,14 @@ impl StickOutput {
     pub(super) fn submit(&self, target: MotionTarget) {
         let (lock, wake) = &*self.mailbox;
         let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .current
+            .is_some_and(|previous| Instant::now() >= previous.expires)
+        {
+            // A producer can beat the worker to the expiry deadline. Do not
+            // erase that neutral transition when replacing the expired target.
+            state.neutral_pending = true;
+        }
         state.current = Some(target);
         state.generation = state.generation.wrapping_add(1);
         wake.notify_one();
@@ -159,6 +180,7 @@ impl StickOutput {
 
         if state.current.take().is_some() {
             state.generation = state.generation.wrapping_add(1);
+            state.neutral_pending = true;
             wake.notify_one();
         }
 
@@ -260,6 +282,20 @@ impl StickOutput {
         rate: Arc<AtomicU16>,
         route_flags: u32,
     ) {
+        if files.is_empty() {
+            rate.store(0, Ordering::Release);
+            return;
+        }
+        Self::deliver_with(mailbox, rate, |x, y, sprint, sequence| {
+            Self::write_frame(&mut files, x, y, sprint, sequence, route_flags)
+        });
+    }
+
+    fn deliver_with(
+        mailbox: Arc<(Mutex<OutputMailbox>, Condvar)>,
+        rate: Arc<AtomicU16>,
+        mut write: impl FnMut(f64, f64, bool, u32) -> bool,
+    ) {
         let (lock, wake) = &*mailbox;
         let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut published_generation = u64::MAX;
@@ -272,14 +308,7 @@ impl StickOutput {
             let now = Instant::now();
 
             if state.stopping {
-                Self::write_frame(
-                    &mut files,
-                    0.0,
-                    0.0,
-                    false,
-                    sequence.wrapping_add(1),
-                    route_flags,
-                );
+                write(0.0, 0.0, false, sequence.wrapping_add(1));
                 rate.store(0, Ordering::Release);
 
                 return;
@@ -288,6 +317,36 @@ impl StickOutput {
             if state.current.is_some_and(|target| now >= target.expires) {
                 state.current = None;
                 state.generation = state.generation.wrapping_add(1);
+                state.neutral_pending = true;
+            }
+
+            if state.neutral_pending {
+                sequence = sequence.wrapping_add(1);
+                // Hold the same mailbox lock as ordinary publication. A newer
+                // target may be waiting, but no nonzero output can bypass the
+                // neutral transition, even when a route's neutral write fails.
+                let written = write(0.0, 0.0, false, sequence);
+                rate_meter = RateMeter::default();
+                previous_refresh_hz = None;
+                rate.store(0, Ordering::Release);
+                if !written {
+                    // Retry failed neutral publication at bounded cadence.
+                    // Release the lock for new targets/stop, but do not let
+                    // repeated submissions turn the retry into a busy loop.
+                    state = wake
+                        .wait_timeout_while(state, NEUTRAL_RETRY_PERIOD, |state| !state.stopping)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0;
+                    continue;
+                }
+                state.neutral_pending = false;
+                published_generation = if state.current.is_some() {
+                    state.generation.wrapping_sub(1)
+                } else {
+                    state.generation
+                };
+                // Recheck expiry and stop before writing the waiting target.
+                continue;
             }
 
             let target_changed = published_generation != state.generation;
@@ -304,8 +363,7 @@ impl StickOutput {
                 sequence = sequence.wrapping_add(1);
                 // Hold the lock through publication so an old target cannot follow an accepted
                 // neutral command.
-                let frame_written =
-                    Self::write_frame(&mut files, x, y, sprint, sequence, route_flags);
+                let frame_written = write(x, y, sprint, sequence);
 
                 let refresh_hz = state.current.and_then(|target| target.refresh_hz);
 
@@ -367,6 +425,155 @@ impl Drop for StickOutput {
             && worker.join().is_err()
         {
             eprintln!("Movement output worker failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod neutral_barrier_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    type Frame = (f64, f64, bool, u32);
+
+    fn established_output() -> StickOutput {
+        // The initial neutral has already been published. Delay worker startup
+        // so all producer actions deterministically coalesce before delivery.
+        let state = OutputMailbox {
+            neutral_pending: false,
+            ..OutputMailbox::default()
+        };
+        StickOutput {
+            mailbox: Arc::new((Mutex::new(state), Condvar::new())),
+            rate: Arc::new(AtomicU16::new(0)),
+            worker: None,
+        }
+    }
+
+    fn target(x: f64) -> MotionTarget {
+        let now = Instant::now();
+        MotionTarget {
+            at: now,
+            expires: now + Duration::from_secs(5),
+            x,
+            y: 0.0,
+            sprint: true,
+            refresh_hz: None,
+        }
+    }
+
+    fn start_writer(
+        output: &mut StickOutput,
+        mut succeeds: impl FnMut(Frame) -> bool + Send + 'static,
+    ) -> mpsc::Receiver<Frame> {
+        let mailbox = Arc::clone(&output.mailbox);
+        let rate = Arc::clone(&output.rate);
+        let (tx, rx) = mpsc::channel();
+        output.worker = Some(thread::spawn(move || {
+            StickOutput::deliver_with(mailbox, rate, |x, y, sprint, seq| {
+                let frame = (x, y, sprint, seq);
+                let success = succeeds(frame);
+                let _ = tx.send(frame);
+                success
+            });
+        }));
+        rx
+    }
+
+    fn next_frame(rx: &mpsc::Receiver<Frame>) -> Frame {
+        rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    }
+
+    #[test]
+    fn explicit_neutral_survives_coalesced_movement_and_repeated_neutral() {
+        let mut output = established_output();
+        output.submit(target(0.2));
+        output.neutral();
+        output.neutral();
+        output.submit(target(0.4));
+        output.neutral();
+        output.submit(target(0.6));
+        output.submit(target(0.8));
+        let frames = start_writer(&mut output, |_| true);
+
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
+        assert_eq!(next_frame(&frames), (0.8, 0.0, true, 2));
+        drop(output);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 3));
+        assert!(frames.recv().is_err());
+    }
+
+    #[test]
+    fn failed_neutral_write_blocks_motion_until_all_routes_recover() {
+        let mut output = established_output();
+        output.submit(target(0.2));
+        output.neutral();
+        output.submit(target(0.7));
+        output.rate.store(700, Ordering::Release);
+        let rate = Arc::clone(&output.rate);
+        let frames = start_writer(&mut output, move |frame| {
+            if frame.3 > 1 {
+                assert_eq!(rate.load(Ordering::Acquire), 0);
+            }
+            frame.3 != 1
+        });
+
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 2));
+        assert_eq!(next_frame(&frames), (0.7, 0.0, true, 3));
+        drop(output);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 4));
+    }
+
+    #[test]
+    fn expired_target_cannot_be_overwritten_without_neutral() {
+        let mut output = established_output();
+        let now = Instant::now();
+        let expired = MotionTarget {
+            at: now - Duration::from_millis(2),
+            expires: now - Duration::from_millis(1),
+            ..target(0.2)
+        };
+        output.submit(expired);
+        output.submit(target(0.9));
+        let frames = start_writer(&mut output, |_| true);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
+        assert_eq!(next_frame(&frames), (0.9, 0.0, true, 2));
+        drop(output);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 3));
+    }
+
+    #[test]
+    fn target_expiring_before_delivery_stays_neutral() {
+        let mut output = established_output();
+        output.submit(target(0.2));
+        output.neutral();
+        let now = Instant::now();
+        output.submit(MotionTarget {
+            at: now - Duration::from_millis(2),
+            expires: now - Duration::from_millis(1),
+            ..target(0.8)
+        });
+        let frames = start_writer(&mut output, |_| true);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
+        drop(output);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 2));
+        assert!(frames.recv().is_err());
+    }
+
+    #[test]
+    fn stop_preempts_pending_movement_even_with_failed_neutral() {
+        let mut output = established_output();
+        output.submit(target(0.2));
+        output.neutral();
+        output.submit(target(0.8));
+        let frames = start_writer(&mut output, |_| false);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
+        drop(output);
+        // The worker may have retried before drop acquired the lock; every
+        // frame must still be neutral, and the worker must terminate.
+        for frame in frames {
+            assert_eq!((frame.0, frame.1, frame.2), (0.0, 0.0, false));
         }
     }
 }

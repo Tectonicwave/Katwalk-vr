@@ -357,41 +357,60 @@ VirtualGamepad::~VirtualGamepad() {
     }
 }
 
-void VirtualGamepad::emit(std::uint16_t type, std::uint16_t code, std::int32_t value) {
+// Axis scaling is shared by left_stick, set_locomotion and the neutralization
+// path so a batched write can never drift from the single-event path.
+int scale_axis(double value) {
+    value = std::clamp(value, -1.0, 1.0);
+
+    return static_cast<int>(std::nearbyint(value * (value >= 0.0 ? 32767.0 : 32768.0)));
+}
+
+void VirtualGamepad::queue(std::uint16_t type, std::uint16_t code, std::int32_t value) {
     if (!fd_)
         return;
 
-    input_event event{};
+    // Bounded batching: a full batch is flushed so no event is ever dropped
+    // and the buffer cannot grow without limit.
+    if (batch_size_ == batch_.size())
+        flush();
+
+    input_event& event = batch_[batch_size_];
     event.type = type;
     event.code = code;
     event.value = value;
+    ++batch_size_;
+}
 
-    try {
-        safety::write_frame_once(fd_.get(), std::as_bytes(std::span(&event, 1)));
-    } catch (const std::system_error& error) {
-        throw std::system_error(error.code(), "write uinput event");
-    }
+void VirtualGamepad::flush() {
+    if (!fd_ || batch_size_ == 0)
+        return;
+
+    const std::size_t count = batch_size_;
+    // Consume the batch up front: a failed flush must not leave stale events
+    // that a later batch would resend out of order.
+    batch_size_ = 0;
+
+    write_uinput_events(fd_.get(), std::span<const input_event>(batch_.data(), count), ::write);
 }
 
 void VirtualGamepad::left_stick(double x, double y) {
-    auto scale = [](double value) {
-        value = std::clamp(value, -1.0, 1.0);
-
-        return static_cast<int>(std::nearbyint(value * (value >= 0.0 ? 32767.0 : 32768.0)));
-    };
-    emit(EV_ABS, ABS_X, scale(x));
-    emit(EV_ABS, ABS_Y, scale(-y));
+    queue(EV_ABS, ABS_X, scale_axis(x));
+    queue(EV_ABS, ABS_Y, scale_axis(-y));
+    flush();
 }
 
 void VirtualGamepad::button(std::uint16_t code, bool pressed) {
-    emit(EV_KEY, code, pressed ? 1 : 0);
+    queue(EV_KEY, code, pressed ? 1 : 0);
+    flush();
 }
 
 void VirtualGamepad::set_locomotion(double x, double y, bool sprint, bool jump) {
-    left_stick(x, y);
-    button(BTN_THUMBL, sprint);
-    button(BTN_A, jump);
-    emit(EV_SYN, SYN_REPORT, 0);
+    queue(EV_ABS, ABS_X, scale_axis(x));
+    queue(EV_ABS, ABS_Y, scale_axis(-y));
+    queue(EV_KEY, BTN_THUMBL, sprint ? 1 : 0);
+    queue(EV_KEY, BTN_A, jump ? 1 : 0);
+    queue(EV_SYN, SYN_REPORT, 0);
+    flush();
 }
 
 void VirtualGamepad::close() {
@@ -402,10 +421,12 @@ void VirtualGamepad::close() {
 
     if (created_) {
         try {
-            left_stick(0.0, 0.0);
-            button(BTN_THUMBL, false);
-            button(BTN_A, false);
-            emit(EV_SYN, SYN_REPORT, 0);
+            queue(EV_ABS, ABS_X, 0);
+            queue(EV_ABS, ABS_Y, 0);
+            queue(EV_KEY, BTN_THUMBL, 0);
+            queue(EV_KEY, BTN_A, 0);
+            queue(EV_SYN, SYN_REPORT, 0);
+            flush();
         } catch (...) {
             failure = std::current_exception();
         }

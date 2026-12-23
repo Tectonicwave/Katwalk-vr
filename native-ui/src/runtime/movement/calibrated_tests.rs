@@ -65,7 +65,9 @@ fn calibrated_sprint_reference_matches_independent_unboosted_model() {
         baseline.update_at(&sample, &reference_params);
         live.update_at(&sample, &p);
         let feature = baseline.classifier_features(!stale_l && !stale_r, sample.time);
-        let sprint = expected.update(&feature, &c);
+        let mut eligible_feature = feature;
+        eligible_feature.fresh &= !live.sprint_inhibited;
+        let sprint = expected.update(&eligible_feature, &c);
         assert_eq!(
             live.sprinting,
             sprint && live.moving && !stale_l && !stale_r
@@ -128,4 +130,260 @@ fn calibrated_sprint_parameter_changes_discard_engagement() {
     assert_eq!(model.out_speed, 0.0);
     assert!(!model.sprinting);
     assert!(model.sprint_reference.is_none());
+}
+
+#[test]
+fn manual_gait_sprint_release_grace_is_bounded_and_requires_new_entry() {
+    let p = Params {
+        sprint_threshold: 4.0,
+        ..Params::default()
+    };
+    let start = Instant::now();
+    let mut model = Model::default();
+    model.moving = true;
+    let update = |model: &mut Model, ms, speed| {
+        model.out_speed = speed;
+        model.update_sprint(start + Duration::from_millis(ms), true, &p);
+        model.sprinting
+    };
+
+    assert!(!update(&mut model, 0, 4.0));
+    assert!(!update(&mut model, 199, 4.0));
+    assert!(update(&mut model, 200, 4.0));
+    assert!(update(&mut model, 210, 3.7));
+    assert!(update(&mut model, 279, 3.7));
+    // Recovery at the release boundary cancels the accumulated grace.
+    assert!(update(&mut model, 280, 4.0 * 0.95));
+    assert!(model.sprint_below_since.is_none());
+    assert!(update(&mut model, 290, 4.0 * 0.90));
+    assert!(update(&mut model, 359, 3.7));
+    assert!(!update(&mut model, 360, 3.7));
+    assert!(model.sprint_since.is_none() && model.sprint_below_since.is_none());
+
+    // Being in the grace band cannot enter sprint.
+    assert!(!update(&mut model, 370, 3.7));
+    assert!(!update(&mut model, 570, 3.7));
+    assert!(!update(&mut model, 580, 4.0));
+    assert!(!update(&mut model, 779, 4.0));
+    assert!(update(&mut model, 780, 4.0));
+    // A deeper speed drop releases without waiting for the grace timer.
+    assert!(!update(&mut model, 781, 3.59));
+    assert!(model.sprint_since.is_none() && model.sprint_below_since.is_none());
+}
+
+#[test]
+fn manual_gait_sprint_hard_inhibits_clear_both_timers() {
+    let p = Params {
+        sprint_threshold: 4.0,
+        ..Params::default()
+    };
+    let start = Instant::now();
+    for stopped in [false, true] {
+        let mut model = Model::default();
+        model.moving = true;
+        let update = |model: &mut Model, ms, speed| {
+            model.out_speed = speed;
+            model.update_sprint(start + Duration::from_millis(ms), true, &p);
+            model.sprinting
+        };
+        assert!(!update(&mut model, 0, 4.0));
+        assert!(update(&mut model, 200, 4.0));
+        assert!(update(&mut model, 210, 3.7));
+        assert!(model.sprint_below_since.is_some());
+        model.moving = !stopped;
+        model.sprint_inhibited = !stopped;
+        assert!(!update(&mut model, 211, 4.0));
+        assert!(model.sprint_since.is_none() && model.sprint_below_since.is_none());
+        model.moving = true;
+        model.sprint_inhibited = false;
+        assert!(!update(&mut model, 220, 4.0));
+        assert!(!update(&mut model, 419, 4.0));
+        assert!(update(&mut model, 420, 4.0));
+    }
+}
+
+#[test]
+fn gait_sprint_stale_shoe_and_reversal_require_fresh_engagement() {
+    for calibrated in [false, true] {
+        let p = Params {
+            pace_model: 1.0,
+            paired_steering: 1.0,
+            sprint_classifier_enabled: if calibrated { 1.0 } else { 0.0 },
+            sprint_speed_weight: if calibrated { 1.0 } else { 0.0 },
+            sprint_speed_mid: 1.0,
+            sprint_classifier_floor: 0.2,
+            ..Params::default()
+        };
+        let mut model = Model::default();
+        let mut sample = Sample {
+            time: Instant::now(),
+            q: [1.0, 0.0, 0.0, 0.0],
+            left: Some((0, 2100)),
+            right: Some((0, 2100)),
+            gl: true,
+            gr: true,
+            fresh_left: true,
+            fresh_right: true,
+        };
+        let advance = |model: &mut Model, sample: &mut Sample| {
+            sample.time += Duration::from_millis(10);
+            model.update_at(sample, &p);
+        };
+        for _ in 0..150 {
+            advance(&mut model, &mut sample);
+        }
+        assert!(model.sprinting, "calibrated={calibrated}");
+
+        // One stale shoe must inhibit sprint even when the remaining shoe is fast.
+        sample.fresh_right = false;
+        advance(&mut model, &mut sample);
+        assert!(model.moving && model.out_speed >= f64::from(p.sprint_threshold));
+        assert!(model.sprint_inhibited && !model.sprinting);
+        assert!(!model.classifier_features(true, sample.time).fresh);
+        assert!(!model.sprint_classifier_state.active);
+        sample.fresh_right = true;
+        for _ in 0..20 {
+            advance(&mut model, &mut sample);
+            assert!(!model.sprinting, "stale reentry before 200 ms");
+        }
+        advance(&mut model, &mut sample);
+        assert!(model.sprinting);
+
+        // A strong accepted reversal must release despite continued fast motion.
+        sample.left = Some((0, -2100));
+        sample.right = Some((0, -2100));
+        advance(&mut model, &mut sample);
+        assert!(model.moving && model.out_speed >= f64::from(p.sprint_threshold));
+        assert!(model.sprint_inhibited && !model.sprinting);
+        assert!(!model.classifier_features(true, sample.time).fresh);
+        assert!(!model.sprint_classifier_state.active);
+        if let Some(reference) = &model.sprint_reference {
+            assert!(!reference.classifier_features(true, sample.time).fresh);
+        }
+        for _ in 0..20 {
+            advance(&mut model, &mut sample);
+            assert!(!model.sprinting, "reversal reentry before 200 ms");
+        }
+        advance(&mut model, &mut sample);
+        assert!(model.sprinting);
+
+        // Opposed, equally strong shoes cancel rather than holding sprint.
+        sample.left = Some((0, 2100));
+        advance(&mut model, &mut sample);
+        assert!(!model.moving && !model.sprinting);
+        assert!(model.sprint_inhibited);
+        assert!(!model.sprint_classifier_state.active);
+    }
+}
+
+#[test]
+fn accepted_reversal_requires_new_completed_stride_evidence() {
+    for calibrated in [false, true] {
+        let p = Params {
+            pace_model: 1.0,
+            paired_steering: 1.0,
+            deadzone: 20.0,
+            sprint_classifier_enabled: if calibrated { 1.0 } else { 0.0 },
+            sprint_speed_weight: if calibrated { 1.0 } else { 0.0 },
+            sprint_speed_mid: 1.0,
+            sprint_classifier_floor: 0.2,
+            ..Params::default()
+        };
+        let mut model = Model::default();
+        let mut sample = Sample {
+            time: Instant::now(),
+            q: [1.0, 0.0, 0.0, 0.0],
+            left: Some((0, 0)),
+            right: Some((0, 0)),
+            gl: false,
+            gr: false,
+            fresh_left: true,
+            fresh_right: true,
+        };
+        let advance = |model: &mut Model, sample: &mut Sample, left: i16, right: i16| {
+            sample.time += Duration::from_millis(10);
+            sample.left = Some((0, left));
+            sample.right = Some((0, right));
+            sample.gl = left != 0;
+            sample.gr = right != 0;
+            model.update_at(sample, &p);
+        };
+        // Record multiple complete alternating forward pulses.
+        for i in 0..120 {
+            let left = if i % 40 < 24 { 1800 } else { 0 };
+            let right = if (i + 20) % 40 < 24 { 1800 } else { 0 };
+            advance(&mut model, &mut sample, left, right);
+        }
+        assert!(model.moving && model.stride_score().is_some());
+        if let Some(reference) = &model.sprint_reference {
+            assert!(reference.stride_score().is_some());
+        }
+        // One accepted sharp reversal must invalidate evidence from the old
+        // forward episode, not merely clear the sprint engagement timer.
+        advance(&mut model, &mut sample, -2100, -2100);
+        assert!(model.moving && model.sprint_inhibited);
+        assert_eq!(model.stride_score(), None, "pre-reversal stride leaked");
+        assert_eq!(model.stride_complete, [None; 2]);
+        assert_eq!(model.stride_start, [None; 2]);
+        if let Some(reference) = &model.sprint_reference {
+            assert_eq!(reference.stride_score(), None);
+        }
+
+        // A continuing reverse pulse is not a new completed pair.
+        for _ in 0..22 {
+            advance(&mut model, &mut sample, -2100, -2100);
+            assert!(model.stride_score().is_none());
+        }
+
+        // Genuine new alternating motion can rebuild the feature.
+        for i in 0..90 {
+            let left = if i % 40 < 24 { -1800 } else { 0 };
+            let right = if (i + 20) % 40 < 24 { -1800 } else { 0 };
+            advance(&mut model, &mut sample, left, right);
+        }
+        assert!(model.stride_score().is_some());
+        // A stale channel also invalidates all partial and completed strides.
+        sample.fresh_left = false;
+        advance(&mut model, &mut sample, -1800, -1800);
+        assert_eq!(model.stride_score(), None);
+        assert_eq!(model.stride_complete, [None; 2]);
+    }
+}
+
+#[test]
+fn calibrated_cadence_rejects_too_fast_opposite_contact_without_consuming_next_step() {
+    let p = Params {
+        pace_model: 1.0,
+        deadzone: 20.0,
+        ..Params::default()
+    };
+    for period in [5, 10] {
+        let mut model = Model::default();
+        let start = Instant::now();
+        for ms in (0..=700_u64).step_by(period) {
+            // True alternating contact starts at 0, 300 and 600 ms.
+            // A brief opposite contact at 50 ms is too close to count.
+            let gl = ms < 260 || ms >= 600;
+            let gr = (50..80).contains(&ms) || (300..560).contains(&ms);
+            let sample = Sample {
+                time: start + Duration::from_millis(ms),
+                q: [1.0, 0.0, 0.0, 0.0],
+                left: Some((0, if gl { 1400 } else { 0 })),
+                right: Some((0, if gr { 1400 } else { 0 })),
+                gl,
+                gr,
+                fresh_left: true,
+                fresh_right: true,
+            };
+            model.update_at(&sample, &p);
+            if ms == 50 {
+                assert_eq!(model.calibration_cadence.last_foot, Some(true));
+                assert_eq!(model.calibration_cadence.last_step, Some(start));
+            }
+            if ms == 300 {
+                assert!((model.cadence_hz() - 1.0 / 0.6).abs() < 1e-10);
+            }
+        }
+        assert!((model.cadence_hz() - 2.5).abs() < 1e-10);
+    }
 }

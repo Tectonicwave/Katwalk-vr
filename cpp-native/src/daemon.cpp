@@ -59,6 +59,9 @@ constexpr auto kRecenterCheckInterval = 200ms;
 constexpr auto kRecenterRequestMaxAge = 2s;
 constexpr auto kReceiverPollInterval = 1s;
 constexpr auto kSeatKeepaliveInterval = 300ms;
+// Bound the reports consumed per poll wake so one wakeup cannot starve the
+// loop; every report keeps its own timestamp and is processed immediately.
+constexpr std::size_t kHidBatchMax = 8;
 
 constexpr const char* kHudStatePath = "/tmp/katwalk/state.json";
 
@@ -376,7 +379,7 @@ struct ShoeReading {
         expire();
     }
 
-    void update_contact(bool idle, bool modern, bool responsive) {
+    void update_contact(bool idle, bool modern, bool responsive, bool quality_supported = false) {
         constexpr int contact_samples = 2;
         constexpr double confidence_gain = 0.2;
         constexpr double grounded_threshold = 0.65;
@@ -384,16 +387,23 @@ struct ShoeReading {
         contact_count = idle ? 0 : std::min(contact_samples, contact_count + 1);
         confidence += confidence_gain * ((idle ? 0.0 : 1.0) - confidence);
         grounded = responsive ? contact_count >= contact_samples
-                              : (!modern || !idle) && confidence > grounded_threshold;
+                              : ((!modern && !quality_supported) || !idle) &&
+                                    confidence > grounded_threshold;
     }
+};
+
+struct MotionSnapshot {
+    LocomotionState state;
+    double stick_x{0.0};
+    double stick_y{0.0};
 };
 
 class Receiver {
   public:
     explicit Receiver(LocomotionModel model, std::string output, Json params,
-                      std::string record_label)
+                      std::string record_label, fs::path hud_path = kHudStatePath)
         : model_(std::move(model)), output_(std::move(output)), params_(std::move(params)),
-          record_label_(std::move(record_label)) {
+          record_label_(std::move(record_label)), publisher_(std::move(hud_path)) {
         latest_ = make_hud_state(params_, "Starting");
     }
 
@@ -431,6 +441,7 @@ class Receiver {
         }
 
         std::cout << "receiver: " << receiver->name << " (c4f4:" << lower(receiver->pid) << ")\n";
+        optical_quality_supported_ = lower(receiver->pid) == "2f37";
         UniqueFd seat_fd;
 
         if (seat) {
@@ -494,17 +505,19 @@ class Receiver {
             rate.samples.clear();
 
         motion_rate_.samples.clear();
+        streaming_ = false;
         neutralize_hud_state(latest_, "Runtime error: " + message);
 
         try {
-            update_rate_fields(Clock::now());
-            publish_state(true);
+            publish_state(true, false);
         } catch (const std::exception& error) {
             std::cerr << "could not publish failure state: " << error.what() << '\n';
         }
     }
 
   private:
+    friend void test_receiver_expiry(const fs::path& directory);
+
     void setup_outputs() {
         // Set up outputs before the receiver's init/quiet/poll handshake. Extra work
         // between the final init command and the first poll can let the sensors sleep.
@@ -520,7 +533,9 @@ class Receiver {
             hmd_ = std::make_unique<HmdYaw>();
             hmd_openvr_ = std::make_unique<HmdYaw>("/tmp/katwalk/poses_openvr");
 
-            if (hmd_->start() || hmd_openvr_->start())
+            const bool primary_ready = hmd_->start();
+            const bool fallback_ready = hmd_openvr_->start();
+            if (primary_ready || fallback_ready)
                 std::cout << "HMD yaw ON (head-relative direction)\n";
             else
                 std::cout
@@ -579,11 +594,12 @@ class Receiver {
 
         while (!g_stop.load(std::memory_order_relaxed)) {
             const auto now = Clock::now();
+            expire_inputs(now);
             const bool inputs_ready = inputs_fresh(now);
 
             if (!inputs_ready) {
                 const auto status = waiting_status(now);
-                publish_waiting_if_changed(status);
+                publish_waiting_if_changed(status, now);
             }
 
             check_recenter_request(now, last_recenter_check, inputs_ready);
@@ -616,8 +632,14 @@ class Receiver {
                 throw std::system_error(errno, std::generic_category(), "poll KATVR receiver");
             }
 
-            if (ready == 0)
+            if (ready == 0) {
+                const auto tick = Clock::now();
+                expire_inputs(tick);
+                if (!inputs_fresh(tick))
+                    publish_waiting_if_changed(waiting_status(tick), tick);
+                publish_state(false);
                 continue;
+            }
 
             if (poll_fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("KATVR receiver disconnected");
@@ -627,23 +649,32 @@ class Receiver {
             if (!(poll_fds[0].revents & POLLIN))
                 continue;
 
-            std::array<std::uint8_t, 64> bytes{};
-            const auto count_read = ::read(receiver_fd.get(), bytes.data(), bytes.size());
+            // Drain up to kHidBatchMax reports per wake: fewer poll syscalls,
+            // while every report keeps its own timestamp and is processed
+            // immediately. EAGAIN ends the drain; EOF and hard errors still
+            // fail the stream.
+            for (std::size_t batch = 0;
+                 batch < kHidBatchMax && !g_stop.load(std::memory_order_relaxed); ++batch) {
+                std::array<std::uint8_t, 64> bytes{};
+                const auto count_read = ::read(receiver_fd.get(), bytes.data(), bytes.size());
 
-            if (count_read <= 0) {
-                if (count_read < 0 && (errno == EAGAIN || errno == EINTR))
-                    continue;
+                if (count_read < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                        break;
+
+                    throw std::system_error(errno, std::generic_category(),
+                                            "read KATVR receiver");
+                }
 
                 if (count_read == 0)
                     throw std::runtime_error("KATVR receiver returned EOF");
 
-                throw std::system_error(errno, std::generic_category(), "read KATVR receiver");
+                const auto sample_now = Clock::now();
+                const auto frame =
+                    decoder.parse(std::span(bytes.data(), static_cast<std::size_t>(count_read)),
+                                  recorder_.recording());
+                process_frame(frame, sample_now);
             }
-
-            std::vector<std::uint8_t> raw(bytes.begin(), bytes.begin() + count_read);
-            const auto frame = decoder.parse(raw);
-            const auto sample_now = Clock::now();
-            process_frame(frame, sample_now);
         }
     }
 
@@ -679,8 +710,8 @@ class Receiver {
             const auto count_read = ::read(arm_fd.get(), bytes.data(), bytes.size());
 
             if (count_read > 0) {
-                std::vector<std::uint8_t> raw(bytes.begin(), bytes.begin() + count_read);
-                const auto frame = decoder.parse(raw);
+                const auto frame =
+                    decoder.parse(std::span(bytes.data(), static_cast<std::size_t>(count_read)));
 
                 if (frame.kind == "armband" && frame.heart_rate && *frame.heart_rate) {
                     heart_rate_ = frame.heart_rate;
@@ -696,6 +727,9 @@ class Receiver {
     }
 
     void process_frame(const SensorFrame& frame, Clock::time_point sample_now) {
+        // Expire the old measurements before this report can renew a timestamp
+        // or change the adaptive freshness window. This also covers batched reads.
+        expire_inputs(sample_now);
         recorder_.write(sample_now, frame);
 
         bool measurement = false;
@@ -710,12 +744,11 @@ class Receiver {
             measurement = modern;
         } else if (frame.kind == "status_direction" || frame.kind == "status_left" ||
                    frame.kind == "status_right") {
-            update_sensor_status(frame);
+            update_sensor_status(frame, sample_now);
         } else if (frame.kind == "body") {
             if (!frame.quat || !valid_quaternion(*frame.quat)) {
-                last_body_.reset();
-                body_quat_.reset();
-                publish_disconnected("Invalid direction sensor orientation");
+                invalidate_direction_epoch();
+                publish_disconnected("Invalid direction sensor orientation", sample_now);
                 return;
             }
 
@@ -726,12 +759,10 @@ class Receiver {
         }
 
         if (measurement) {
-            if (!body_quat_ || !inputs_fresh(sample_now)) {
+            if (!inputs_fresh(sample_now)) {
                 const auto status = waiting_status(sample_now);
 
-                publish_waiting_if_changed(status);
-
-                update_rate_fields(sample_now);
+                publish_waiting_if_changed(status, sample_now);
                 publish_state(false);
                 return;
             }
@@ -739,10 +770,9 @@ class Receiver {
             update_motion(frame, sample_now);
         }
 
-        if (latest_.value("connected", false) && !inputs_fresh(sample_now))
-            publish_disconnected(waiting_status(sample_now));
+        if (streaming_ && !inputs_fresh(sample_now))
+            publish_disconnected(waiting_status(sample_now), sample_now);
 
-        update_rate_fields(sample_now);
         publish_state(false);
     }
 
@@ -778,17 +808,19 @@ class Receiver {
         shutdown_step([&] {
             if (hmd_)
                 hmd_->stop();
+            if (hmd_openvr_)
+                hmd_openvr_->stop();
         });
         shutdown_step([&] {
             if (writer_)
                 writer_->close();
         });
         shutdown_step([&] { recorder_.stop(); });
+        streaming_ = false;
         neutralize_hud_state(latest_, terminal_error_.empty()
                                           ? "Stopped (device asleep)"
                                           : "Stopped after error: " + terminal_error_);
-        update_rate_fields(Clock::now());
-        publish_state(true);
+        publish_state(true, false);
 
         return terminal_error_.empty() ? 0 : 1;
     }
@@ -801,22 +833,22 @@ class Receiver {
         const std::size_t channel = left ? 1 : 2;
         auto& shoe = left ? left_shoe_ : right_shoe_;
 
+        sensor_rates_[channel].observe(sample_now);
         if (!frame.foot) {
             shoe.invalidate();
             return;
         }
 
-        shoe.position = frame.foot;
-
         if (!fresh(shoe.last_sample, channel, sample_now))
-            shoe.contact_count = 0;
+            shoe.expire();
 
+        shoe.position = frame.foot;
         shoe.last_sample = sample_now;
-        sensor_rates_[channel].observe(sample_now);
-        shoe.update_contact(frame.idle, modern, responsive);
+        shoe.update_contact(optical_contact_idle(frame, optical_quality_supported_), modern,
+                            responsive, optical_quality_supported_);
     }
 
-    void update_sensor_status(const SensorFrame& frame) {
+    void update_sensor_status(const SensorFrame& frame, Clock::time_point sample_now) {
         if (frame.changed) {
             // A reassigned slot invalidates the previous sensor measurements.
             last_body_.reset();
@@ -831,7 +863,7 @@ class Receiver {
             batteries_ = {};
             battery_.reset();
             firmware_.reset();
-            publish_disconnected("Identifying sensor channels");
+            publish_disconnected("Identifying sensor channels", sample_now);
         }
 
         if (frame.battery) {
@@ -853,8 +885,9 @@ class Receiver {
 
         if (hmd_) {
             hmd_yaw_ = hmd_->poll(sample_now);
+            // Observe both sequences so a live fallback is already warm when
+            // the primary fails; a pre-existing pose file alone is not live.
             const auto openvr_yaw = hmd_openvr_->poll(sample_now);
-
             if (!hmd_yaw_)
                 hmd_yaw_ = openvr_yaw;
         }
@@ -864,26 +897,21 @@ class Receiver {
 
         recenter_pending_ = false;
 
-        // Express movement in the head-relative frame captured at recentering.
-        const double move_offset = state.direction - state.heading;
-        const double body_rotation = state.heading - calibrated_heading_;
-        double head_rotation = 0.0;
-
-        if (calibrated_hmd_)
-            head_rotation = hmd_yaw_.value_or(*calibrated_hmd_) - *calibrated_hmd_;
-        else if (recenter_sequence_ == 0)
-            head_rotation = hmd_yaw_.value_or(0.0);
-
-        const double angle = move_offset - body_rotation + head_rotation;
-        const auto [stick_x, stick_y] = stick_from_state(angle, state.speed, 0.0);
+        const auto [stick_x, stick_y] = stick_for_game(
+            state, model_.params(), hmd_yaw_, calibrated_heading_, calibrated_hmd_,
+            recenter_sequence_);
         write_motion_output(stick_x, stick_y, state.sprinting);
-        update_motion_telemetry(state, stick_x, stick_y, sample_now);
+        // Motion fields are published on the state tick; capturing them here
+        // keeps per-frame JSON traffic out of the hot path.
+        motion_snapshot_ = MotionSnapshot{state, stick_x, stick_y};
+        streaming_ = true;
     }
 
-    void update_motion_telemetry(const LocomotionState& state, double stick_x, double stick_y,
-                                 Clock::time_point sample_now) {
+    void apply_motion_snapshot() {
+        const auto now = Clock::now();
+        const auto& state = motion_snapshot_.state;
         const auto fresh_hr =
-            heart_rate_ && sample_now - heart_rate_time_ < 5s ? heart_rate_ : std::optional<int>{};
+            heart_rate_ && now - heart_rate_time_ < 5s ? heart_rate_ : std::optional<int>{};
         latest_["connected"] = true;
         latest_["status"] = "Streaming";
         latest_["heading"] = state.heading;
@@ -904,20 +932,25 @@ class Receiver {
         latest_["right_ready"] = true;
         latest_["hr"] = fresh_hr ? Json(*fresh_hr) : Json(nullptr);
         latest_["hmd_yaw"] = hmd_yaw_ ? Json(*hmd_yaw_) : Json(nullptr);
-        latest_["stick"] = {stick_x, stick_y};
-        latest_["recenter_seq"] = recenter_sequence_;
-        latest_["cal_offset"] = calibrated_heading_;
-        latest_["cal_hmd_offset"] = calibrated_hmd_ ? Json(*calibrated_hmd_) : Json(nullptr);
+        latest_["stick"] = {motion_snapshot_.stick_x, motion_snapshot_.stick_y};
     }
 
-    void publish_state(bool force = false) {
+    void publish_state(bool force = false, bool include_rates = true) {
         const auto now = Clock::now();
 
         if (!force && last_state_publish_ != Clock::time_point{} &&
             now - last_state_publish_ < kStatePublishPeriod)
             return;
 
+        if (streaming_)
+            apply_motion_snapshot();
+
         latest_["params"] = params_;
+        latest_["recenter_seq"] = recenter_sequence_;
+        latest_["cal_offset"] = calibrated_heading_;
+        latest_["cal_hmd_offset"] = calibrated_hmd_ ? Json(*calibrated_hmd_) : Json(nullptr);
+        if (include_rates)
+            update_rate_fields(now);
         publisher_.submit(latest_);
         last_state_publish_ = now;
     }
@@ -927,8 +960,8 @@ class Receiver {
             {sensor_rates_[0].hz(now), sensor_rates_[1].hz(now), sensor_rates_[2].hz(now)});
         latest_["motion_rate_hz"] = motion_rate_.hz(now);
         latest_["output_rate_hz"] = output_rate_.hz(now);
-        latest_["left_ready"] = fresh(left_shoe_.last_sample, 1, now);
-        latest_["right_ready"] = fresh(right_shoe_.last_sample, 2, now);
+        latest_["left_ready"] = shoe_ready(left_shoe_, 1, now);
+        latest_["right_ready"] = shoe_ready(right_shoe_, 2, now);
     }
 
     Clock::duration freshness_window(std::size_t channel, Clock::time_point now) const {
@@ -946,9 +979,42 @@ class Receiver {
         return sensor_fresh(last, now, freshness_window(channel, now));
     }
 
+    bool body_ready(Clock::time_point now) const {
+        return body_quat_.has_value() && fresh(last_body_, 0, now);
+    }
+
+    bool shoe_ready(const ShoeReading& shoe, std::size_t channel, Clock::time_point now) const {
+        return shoe.position.has_value() && fresh(shoe.last_sample, channel, now);
+    }
+
     bool inputs_fresh(Clock::time_point now) const {
-        return fresh(last_body_, 0, now) && fresh(left_shoe_.last_sample, 1, now) &&
-               fresh(right_shoe_.last_sample, 2, now);
+        return body_ready(now) && shoe_ready(left_shoe_, 1, now) &&
+               shoe_ready(right_shoe_, 2, now);
+    }
+
+    void invalidate_direction_epoch() {
+        // Neither shoe may carry position/contact into a new direction epoch.
+        body_quat_.reset();
+        last_body_.reset();
+        left_shoe_.invalidate();
+        right_shoe_.invalidate();
+    }
+
+    void expire_inputs(Clock::time_point now) {
+        if (body_quat_ && !body_ready(now)) {
+            invalidate_direction_epoch();
+            publish_disconnected(waiting_status(now), now);
+            return;
+        }
+
+        // Discard expired measurements even while already waiting. Retained
+        // timestamps are useful for rate accounting, but cannot restore readiness.
+        if (left_shoe_.position && !shoe_ready(left_shoe_, 1, now))
+            left_shoe_.expire();
+        if (right_shoe_.position && !shoe_ready(right_shoe_, 2, now))
+            right_shoe_.expire();
+        if (streaming_ && !inputs_fresh(now))
+            publish_disconnected(waiting_status(now), now);
     }
 
     int next_poll_timeout(Clock::time_point now) const {
@@ -1004,17 +1070,17 @@ class Receiver {
     std::string waiting_status(Clock::time_point now) const {
         std::string missing;
 
-        if (!fresh(last_body_, 0, now))
+        if (!body_ready(now))
             missing += "direction";
 
-        if (!fresh(left_shoe_.last_sample, 1, now)) {
+        if (!shoe_ready(left_shoe_, 1, now)) {
             if (!missing.empty())
                 missing += ", ";
 
             missing += "left shoe";
         }
 
-        if (!fresh(right_shoe_.last_sample, 2, now)) {
+        if (!shoe_ready(right_shoe_, 2, now)) {
             if (!missing.empty())
                 missing += ", ";
 
@@ -1024,24 +1090,25 @@ class Receiver {
         return missing.empty() ? "Waiting for sensor stream" : "Waiting for " + missing;
     }
 
-    void publish_waiting_if_changed(const std::string& status) {
-        if (latest_.value("connected", false) || latest_.value("status", std::string{}) != status ||
+    void publish_waiting_if_changed(const std::string& status, Clock::time_point now) {
+        if (streaming_ || latest_.value("connected", false) ||
+            latest_.value("status", std::string{}) != status ||
             latest_.value("moving", false))
-            publish_disconnected(status);
+            publish_disconnected(status, now);
     }
 
-    void publish_disconnected(const std::string& status) {
+    void publish_disconnected(const std::string& status, Clock::time_point now) {
+        streaming_ = false;
+        recenter_pending_ = false;
         neutral_output();
         model_.reset_motion();
-        const auto now = Clock::now();
-
-        if (!fresh(last_body_, 0, now))
+        if (!body_ready(now))
             body_quat_.reset();
 
-        if (!fresh(left_shoe_.last_sample, 1, now))
+        if (!shoe_ready(left_shoe_, 1, now))
             left_shoe_.expire();
 
-        if (!fresh(right_shoe_.last_sample, 2, now))
+        if (!shoe_ready(right_shoe_, 2, now))
             right_shoe_.expire();
 
         neutralize_hud_state(latest_, status);
@@ -1049,7 +1116,6 @@ class Receiver {
         latest_["footR"] = Json::array({0, 0});
         latest_["left_ready"] = false;
         latest_["right_ready"] = false;
-        update_rate_fields(now);
         publish_state(true);
     }
 
@@ -1098,7 +1164,7 @@ class Receiver {
                 throw std::runtime_error("receiver returned EOF during sensor assessment");
 
             const auto frame =
-                decoder.parse(std::vector<std::uint8_t>(bytes.begin(), bytes.begin() + count));
+                decoder.parse(std::span(bytes.data(), static_cast<std::size_t>(count)));
 
             if (frame.kind == "body" && frame.quat) {
                 double norm = 0.0;
@@ -1149,7 +1215,7 @@ class Receiver {
     Json params_;
     std::string record_label_;
     Json latest_;
-    StatePublisher publisher_{kHudStatePath};
+    StatePublisher publisher_;
     std::string terminal_error_;
     ShoeReading left_shoe_;
     ShoeReading right_shoe_;
@@ -1169,6 +1235,9 @@ class Receiver {
     double calibrated_heading_{0.0};
     std::optional<double> calibrated_hmd_;
     std::uint32_t recenter_sequence_{0};
+    bool optical_quality_supported_{false};
+    MotionSnapshot motion_snapshot_;
+    bool streaming_{false};
     std::unique_ptr<VirtualGamepad> pad_;
     std::unique_ptr<StickWriter> writer_;
     std::unique_ptr<HmdYaw> hmd_;
@@ -1375,6 +1444,24 @@ void test_shoe_reading() {
 
     shoe.invalidate();
     require(!shoe.last_sample, "invalid report clears sample timestamp");
+
+    // The 2F37 gate rejects contact immediately even when legacy confidence
+    // would still indicate ground contact. Old receiver behavior is unchanged.
+    ShoeReading legacy;
+    ShoeReading optical;
+    for (int i = 0; i < 16; ++i) {
+        legacy.update_contact(false, false, false);
+        optical.update_contact(false, false, false, true);
+    }
+    require(legacy.grounded && optical.grounded, "established shoe contact");
+    legacy.update_contact(true, false, false);
+    optical.update_contact(true, false, false, true);
+    require(legacy.grounded && !optical.grounded && optical.contact_count == 0,
+            "2F37 optical rejection clears legacy contact immediately");
+    optical.expire();
+    optical.update_contact(false, false, false, true);
+    require(!optical.grounded && optical.contact_count == 1,
+            "first report after expiry cannot inherit confidence");
 }
 
 void test_sensor_freshness() {
@@ -1388,6 +1475,125 @@ void test_sensor_freshness() {
             "stale shoe input rejects locomotion");
     require(!all_sensors_fresh(fresh_body, fresh_left, std::nullopt, fresh_at),
             "missing shoe input rejects locomotion");
+}
+
+void test_receiver_expiry(const fs::path& directory) {
+    LocomotionParams params;
+    params.pace_model = 1.0;
+    params.deadzone = 20.0;
+    params.accel_up = .6;
+    Receiver receiver(LocomotionModel(params), "none", default_params(), "",
+                      directory / "receiver-state.json");
+    const auto input_path = directory / "receiver-input";
+    receiver.writer_ = std::make_unique<StickWriter>(std::vector<fs::path>{input_path});
+
+    SensorFrame body, left, right;
+    body.kind = "body";
+    body.quat = std::array<double, 4>{1., 0., 0., 0.};
+    left.kind = "foot_left";
+    right.kind = "foot_right";
+    left.foot = right.foot = std::pair<std::int16_t, std::int16_t>{0, 1800};
+    const auto start = Clock::now() - 1s;
+    for (int i = 0; i < 10; ++i) {
+        const auto at = start + i * 10ms;
+        receiver.body_quat_ = body.quat;
+        receiver.last_body_ = at;
+        receiver.sensor_rates_[0].observe(at);
+        receiver.update_foot(left, at, Receiver::FootSide::left, true, false);
+        receiver.update_foot(right, at, Receiver::FootSide::right, true, false);
+        receiver.update_motion(body, at);
+    }
+    require(receiver.streaming_ && receiver.motion_snapshot_.state.speed > 0.0 &&
+                receiver.left_shoe_.grounded && receiver.right_shoe_.grounded,
+            "fixture establishes active movement and contact");
+
+    // No outer poll tick between these reports: a returning direction packet
+    // must not renew the expired tracking epoch before it is neutralized.
+    receiver.process_frame(left, start + 120ms);
+    receiver.process_frame(right, start + 120ms);
+    require(receiver.inputs_fresh(start + 130ms), "direction freshness boundary is inclusive");
+    require(!receiver.inputs_fresh(start + 131ms), "old direction expires before return");
+    receiver.process_frame(body, start + 131ms);
+    require(!receiver.streaming_ && !receiver.inputs_fresh(start + 131ms) &&
+                !receiver.left_shoe_.position && !receiver.right_shoe_.position &&
+                !receiver.left_shoe_.last_sample && !receiver.right_shoe_.last_sample &&
+                !receiver.left_shoe_.grounded && !receiver.right_shoe_.grounded &&
+                receiver.body_quat_ == body.quat && receiver.last_body_ == start + 131ms,
+            "returning direction ends old epoch before accepting new body");
+    {
+        std::array<std::uint8_t, sizeof(KatInput)> bytes{};
+        std::ifstream stream(input_path, std::ios::binary);
+        stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+        require(stream.good() && read_f32_le(bytes.data()) == 0.f &&
+                    read_f32_le(bytes.data() + 4) == 0.f && read_u32_le(bytes.data() + 8) == 0u,
+                "direction expiry writes neutral axes and buttons");
+    }
+    receiver.process_frame(left, start + 132ms);
+    require(!receiver.streaming_, "only one reacquired shoe cannot resume movement");
+    receiver.process_frame(right, start + 133ms);
+    require(receiver.streaming_ && receiver.motion_snapshot_.state.speed == 0.0 &&
+                !receiver.left_shoe_.grounded && !receiver.right_shoe_.grounded,
+            "both shoes must reacquire contact without old movement history");
+
+    // A rate window can widen after expiry; timestamps alone are insufficient.
+    receiver.left_shoe_.expire();
+    require(receiver.left_shoe_.last_sample && !receiver.left_shoe_.position &&
+                !receiver.inputs_fresh(start + 133ms),
+            "expired position cannot become ready from timestamp alone");
+
+    // Invalid direction reports end an epoch just like timeout, even if the
+    // next valid body report arrives within the old shoe freshness windows.
+    for (int i = 0; i < 10; ++i) {
+        const auto at = start + 140ms + i * 10ms;
+        receiver.process_frame(body, at);
+        receiver.process_frame(left, at);
+        receiver.process_frame(right, at);
+    }
+    require(receiver.streaming_ && receiver.motion_snapshot_.state.speed > 0.0 &&
+                receiver.left_shoe_.grounded && receiver.right_shoe_.grounded,
+            "invalid direction fixture establishes active movement");
+    for (bool missing : {false, true}) {
+        const auto at = start + (missing ? 350ms : 231ms);
+        SensorFrame invalid = body;
+        if (missing)
+            invalid.quat.reset();
+        else
+            invalid.quat = std::array<double, 4>{0., 0., 0., 0.};
+        require(receiver.inputs_fresh(at), "invalid direction arrives before expiry");
+        receiver.process_frame(invalid, at);
+        require(!receiver.streaming_ && !receiver.body_quat_ && !receiver.last_body_ &&
+                    !receiver.left_shoe_.position && !receiver.right_shoe_.position &&
+                    !receiver.left_shoe_.last_sample && !receiver.right_shoe_.last_sample &&
+                    !receiver.left_shoe_.grounded && !receiver.right_shoe_.grounded &&
+                    receiver.left_shoe_.confidence == 0.0 && receiver.right_shoe_.confidence == 0.0,
+                "invalid direction clears old shoe epoch");
+        {
+            std::array<std::uint8_t, sizeof(KatInput)> bytes{};
+            std::ifstream stream(input_path, std::ios::binary);
+            stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+            require(stream.good() && read_f32_le(bytes.data()) == 0.f &&
+                        read_f32_le(bytes.data() + 4) == 0.f && read_u32_le(bytes.data() + 8) == 0u,
+                    "invalid direction writes neutral axes and buttons");
+        }
+        receiver.process_frame(body, at + 1ms);
+        require(!receiver.streaming_ && !receiver.inputs_fresh(at + 1ms),
+                "immediate valid direction cannot restore old shoe epoch");
+        receiver.process_frame(left, at + 2ms);
+        require(!receiver.streaming_, "invalid direction recovery needs both shoes");
+        receiver.process_frame(right, at + 3ms);
+        require(receiver.streaming_ && receiver.motion_snapshot_.state.speed == 0.0 &&
+                    !receiver.left_shoe_.grounded && !receiver.right_shoe_.grounded,
+                "invalid direction recovery starts with fresh contact");
+        if (!missing) {
+            for (int i = 0; i < 11; ++i) {
+                const auto next = start + 240ms + i * 10ms;
+                receiver.process_frame(body, next);
+                receiver.process_frame(left, next);
+                receiver.process_frame(right, next);
+            }
+        }
+    }
+    receiver.publisher_.stop();
 }
 
 void test_recorder_and_publisher(const Json& hud) {
@@ -1456,6 +1662,7 @@ void test_recorder_and_publisher(const Json& hud) {
 
     require(publication_failure_reported,
             "publisher joins worker and reports filesystem failure during shutdown");
+    test_receiver_expiry(temporary);
     fs::remove_all(temporary);
 }
 

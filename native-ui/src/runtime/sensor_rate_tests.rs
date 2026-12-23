@@ -400,6 +400,11 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
         assert_eq!(live.game_appid.as_deref(), Some("test-game"));
         assert_eq!(live.params.speed_multiplier, 1.25);
         assert_eq!(live.stick, [0.0, 0.0]);
+        // The UI treats any sequence change as an acknowledgement.
+        // Disconnect must not manufacture one by reverting to defaults.
+        assert_eq!(live.recenter_seq, session.model.recenter_seq);
+        assert_eq!(live.cal_offset, session.model.cal_heading);
+        assert_eq!(live.cal_hmd_offset, Some(30.0));
     }
 
     drop(publisher);
@@ -438,6 +443,395 @@ fn state_publisher_flushes_latest_neutral_snapshot_on_shutdown() {
     assert_eq!(json["status"], "Stopped");
 
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn invalid_quaternion_ends_shoe_epoch_before_direction_recovery() {
+    let dir = std::env::temp_dir().join(format!(
+        "katwalk-invalid-orientation-epoch-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.join("receiver-fixture"))
+        .unwrap();
+    let state = RwLock::new(LiveState::default());
+    let store = RwLock::new(Store::default());
+    let recenter = AtomicBool::new(false);
+    let calibration = Mutex::new(Capture::default());
+    calibration.lock().unwrap().begin(0);
+    let output = StickOutput {
+        mailbox: Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new())),
+        rate: Arc::new(AtomicU16::new(700)),
+        worker: None,
+    };
+    let publisher = StatePublisher::new(dir.join("state.json"));
+    let services = RuntimeServices {
+        state: &state,
+        store: &store,
+        recenter: &recenter,
+        games: &[],
+        calibration: &calibration,
+        output: &output,
+        publisher: &publisher,
+        fitness: None,
+    };
+    let mut session = SensorSession::new();
+    let start = Instant::now();
+    let quat = [1.0, 0.0, 0.0, 0.0];
+    for index in 0..=10 {
+        let at = start + Duration::from_millis(index);
+        for (role, shoe) in [
+            (Role::Left, &mut session.left_shoe),
+            (Role::Right, &mut session.right_shoe),
+        ] {
+            shoe.observe(
+                Some((0, 600)),
+                false,
+                at,
+                &session.sensor_rates,
+                role.index(),
+            );
+        }
+        session.last_body = at;
+    }
+    session.body_quat = Some(quat);
+    let bad = start + Duration::from_millis(11);
+    assert!(
+        session
+            .process_frame(
+                &mut file,
+                Frame::Body {
+                    quat: [0.0; 4],
+                    recenter: false
+                },
+                bad,
+                &services,
+            )
+            .is_break()
+    );
+    assert_eq!(output.hz(), 0);
+    // Both pre-invalid readings would still fall within the default freshness
+    // window. A returning body must not revive them.
+    let recovered = session.sample_at(bad + Duration::from_millis(1), quat);
+    assert!(!recovered.fresh_left && !recovered.fresh_right);
+    assert!(recovered.left.is_none() && recovered.right.is_none());
+    assert!(!recovered.gl && !recovered.gr);
+    {
+        let live = state.read().unwrap();
+        assert!(!live.connected && !live.left_ready && !live.right_ready);
+        assert_eq!(live.foot_l, [0, 0]);
+        assert_eq!(live.foot_r, [0, 0]);
+    }
+    // A new shoe report between invalid and recovered orientation is usable;
+    // no contact confidence is inherited.
+    let at = bad + Duration::from_millis(2);
+    assert!(
+        session
+            .process_frame(
+                &mut file,
+                Frame::Foot {
+                    role: Role::Left,
+                    pos: Some((0, 600)),
+                    idle: false,
+                    optical: None
+                },
+                at,
+                &services,
+            )
+            .is_continue()
+    );
+    let sample = session.sample_at(at, quat);
+    assert!(sample.fresh_left && !sample.fresh_right);
+    assert!(!sample.gl);
+    assert_eq!(session.left_shoe.contact_reports, 1);
+    let mut capture = calibration.lock().unwrap();
+    assert!(capture.observe(sample, [false; 2]));
+    assert!(capture.run.as_ref().unwrap().samples.is_empty());
+    drop(capture);
+    drop(publisher);
+    drop(file);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn expired_shoe_position_cannot_become_ready_when_rate_window_widens() {
+    let mut session = SensorSession::new();
+    let start = Instant::now();
+    for index in 0..=60 {
+        let at = start + Duration::from_millis(index);
+        session.sensor_rates.observe(Role::Left.index(), at);
+        session.left_shoe.observe(
+            Some((0, 500)),
+            false,
+            at,
+            &session.sensor_rates,
+            Role::Left.index(),
+        );
+    }
+    let expired = start + Duration::from_millis(90);
+    assert_eq!(
+        session
+            .sensor_rates
+            .freshness_window(Role::Left.index(), expired),
+        SENSOR_FRESHNESS_MIN
+    );
+    let sample = session.sample_at(expired, [1.0, 0.0, 0.0, 0.0]);
+    assert!(!sample.fresh_left);
+    assert!(sample.left.is_none());
+    assert!(session.left_shoe.last_report.is_some());
+
+    session.sensor_rates = SensorRates::default();
+    assert_eq!(
+        session
+            .sensor_rates
+            .freshness_window(Role::Left.index(), expired),
+        SENSOR_FRESHNESS_DEFAULT
+    );
+    let sample = session.sample_at(expired, [1.0, 0.0, 0.0, 0.0]);
+    assert!(
+        !sample.fresh_left,
+        "an expired position cannot become ready again"
+    );
+    assert!(sample.left.is_none());
+}
+
+#[test]
+fn direction_timeout_does_not_readmit_pre_stall_shoes_to_calibration() {
+    let dir = std::env::temp_dir().join(format!(
+        "katwalk-direction-epoch-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.join("receiver-fixture"))
+        .unwrap();
+    let state = RwLock::new(LiveState {
+        connected: true,
+        moving: true,
+        stick: [0.0, 0.5],
+        ..LiveState::default()
+    });
+    let store = RwLock::new(Store::default());
+    let recenter = AtomicBool::new(false);
+    let calibration = Mutex::new(Capture::default());
+    calibration.lock().unwrap().begin(0);
+    let output = StickOutput {
+        mailbox: Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new())),
+        rate: Arc::new(AtomicU16::new(700)),
+        worker: None,
+    };
+    let publisher = StatePublisher::new(dir.join("state.json"));
+    let services = RuntimeServices {
+        state: &state,
+        store: &store,
+        recenter: &recenter,
+        games: &[],
+        calibration: &calibration,
+        output: &output,
+        publisher: &publisher,
+        fitness: None,
+    };
+
+    // Exercise both the quiet-loop timeout and a report that arrives before
+    // the loop has had a chance to notice the expired direction.
+    for incoming_report in [false, true] {
+        let mut session = SensorSession::new();
+        let start = Instant::now();
+        let quat = [1.0, 0.0, 0.0, 0.0];
+        for index in 0..=60 {
+            let at = start + Duration::from_millis(index);
+            for role in [Role::Direction, Role::Left, Role::Right] {
+                session.sensor_rates.observe(role.index(), at);
+            }
+            session.left_shoe.observe(
+                Some((0, 500)),
+                false,
+                at,
+                &session.sensor_rates,
+                Role::Left.index(),
+            );
+            session.right_shoe.observe(
+                Some((0, 500)),
+                false,
+                at,
+                &session.sensor_rates,
+                Role::Right.index(),
+            );
+            session.last_body = at;
+        }
+        session.body_quat = Some(quat);
+        assert!(session.left_shoe.grounded && session.right_shoe.grounded);
+        let at = start + Duration::from_millis(90);
+        assert_eq!(
+            session
+                .sensor_rates
+                .freshness_window(Role::Direction.index(), at),
+            SENSOR_FRESHNESS_MIN
+        );
+        output.rate.store(700, Ordering::Release);
+        if incoming_report {
+            assert!(
+                session
+                    .process_frame(
+                        &mut file,
+                        Frame::Foot {
+                            role: Role::Left,
+                            pos: Some((0, 600)),
+                            idle: false,
+                            optical: None,
+                        },
+                        at,
+                        &services,
+                    )
+                    .is_continue()
+            );
+        } else {
+            session.expire_direction_if_due(&mut file, at, &services);
+        }
+        assert!(session.stall);
+        assert!(session.body_quat.is_none());
+        assert_eq!(output.hz(), 0);
+        assert!(session.right_shoe.last_report.is_none());
+        assert_eq!(session.left_shoe.last_report, incoming_report.then_some(at));
+        assert_eq!(session.left_shoe.contact_reports, u8::from(incoming_report));
+        assert!(!session.left_shoe.grounded && !session.right_shoe.grounded);
+
+        // The next body quaternion must not create a valid calibration
+        // sample until both shoes have fresh post-stall readings.
+        let sample = session.sample_at(at, quat);
+        assert_eq!(sample.fresh_left, incoming_report);
+        assert!(!sample.fresh_right);
+        assert!(sample.right.is_none());
+        let mut capture = calibration.lock().unwrap();
+        assert!(capture.observe(sample, [false; 2]));
+        assert!(capture.run.as_ref().unwrap().samples.is_empty());
+    }
+    drop(publisher);
+    drop(file);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ui_snapshot_gate_preserves_urgent_motion_and_connection_changes() {
+    let start = Instant::now();
+    let between = start + Duration::from_millis(1);
+    let mut live = LiveState {
+        connected: true,
+        left_ready: true,
+        right_ready: true,
+        moving: true,
+        sprinting: false,
+        stick: [0.0, 0.5],
+        hmd_yaw: Some(1.0),
+        ..LiveState::default()
+    };
+    let flags = MotionDisplayFlags {
+        ready: [true, true],
+        moving: true,
+        sprinting: false,
+        neutral: false,
+        hmd_available: true,
+    };
+
+    assert!(display_due(None, start, false));
+    assert!(!flags.changed(&live));
+    assert!(!display_due(Some(start), between, flags.changed(&live)));
+    assert!(display_due(Some(start), start + UI_SNAPSHOT_PERIOD, false));
+
+    // The native UI uses moving and sprinting to guard updates.
+    live.moving = false;
+    assert!(display_due(Some(start), between, flags.changed(&live)));
+    live.moving = true;
+    live.sprinting = true;
+    assert!(flags.changed(&live));
+    live.sprinting = false;
+    live.stick = [0.0, 0.0];
+    assert!(flags.changed(&live));
+    live.stick = [0.0, 0.5];
+    live.left_ready = false;
+    assert!(flags.changed(&live));
+    live.left_ready = true;
+    live.hmd_yaw = None;
+    assert!(flags.changed(&live));
+    live.hmd_yaw = Some(2.0);
+    assert!(!flags.changed(&live));
+    live.connected = false;
+    assert!(flags.changed(&live));
+    // Recenter and haptics changes are supplied by the caller.
+    assert!(display_due(Some(start), between, true));
+}
+
+#[test]
+fn calibration_resumption_discards_cruise_state_and_keeps_recenter() {
+    let mut session = SensorSession::new();
+    let capture = Mutex::new(Capture::default());
+    capture.lock().unwrap().begin(0);
+    let start = Instant::now();
+    let params = Params {
+        cruise_enabled: 1.0,
+        cruise_engage_s: 1.0,
+        ..Params::default()
+    };
+    session.model.recenter(Some(30.0));
+    let walking = Sample {
+        time: start,
+        q: [1.0, 0.0, 0.0, 0.0],
+        left: Some((0, 600)),
+        right: Some((0, 600)),
+        gl: true,
+        gr: true,
+        fresh_left: true,
+        fresh_right: true,
+    };
+    // Establish actual cruise in the live model during muted measurement.
+    for index in 0..=200 {
+        let sample = Sample {
+            time: start + Duration::from_millis(index * 10),
+            ..walking
+        };
+        assert!(session.observe_calibration(sample, [true; 2], &capture));
+        session.model.update_at(&sample, &params);
+    }
+    let stationary = Sample {
+        time: start + Duration::from_millis(2010),
+        left: Some((0, 0)),
+        right: Some((0, 0)),
+        gl: false,
+        gr: false,
+        ..walking
+    };
+    session.model.update_at(&stationary, &params);
+    assert!(session.model.moving);
+    assert!(session.model.out_speed >= f64::from(params.cruise_speed));
+
+    // Cancellation/failure leaves the original cruise profile in place.
+    capture.lock().unwrap().run.take();
+    let resumed = Sample {
+        time: start + Duration::from_millis(2020),
+        ..stationary
+    };
+    assert!(!session.observe_calibration(resumed, [false; 2], &capture));
+    session.model.update_at(&resumed, &params);
+    assert!(!session.model.moving);
+    assert!(!session.model.sprinting);
+    assert_eq!(session.model.out_speed, 0.0);
+    assert_eq!(session.model.recenter_seq, 1);
+    assert_eq!(session.model.cal_hmd, Some(30.0));
+    // Resumption does not permanently disable legitimate movement.
+    let new_step = Sample {
+        time: start + Duration::from_millis(2030),
+        ..walking
+    };
+    assert!(!session.observe_calibration(new_step, [true; 2], &capture));
+    session.model.update_at(&new_step, &params);
+    assert!(session.model.out_speed > 0.0);
 }
 
 #[test]
