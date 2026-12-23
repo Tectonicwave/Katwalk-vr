@@ -445,12 +445,9 @@ class Receiver {
         }
 
         if (output_ != "none") {
-            hmd_ = std::make_unique<HmdYaw>();
-            hmd_openvr_ = std::make_unique<HmdYaw>("/tmp/katwalk/poses_openvr");
+            hmd_ = std::make_unique<HmdReaders>();
 
-            const bool primary_ready = hmd_->start();
-            const bool fallback_ready = hmd_openvr_->start();
-            if (primary_ready || fallback_ready)
+            if (hmd_->start())
                 std::cout << "HMD yaw ON (head-relative direction)\n";
             else
                 std::cout
@@ -703,8 +700,6 @@ class Receiver {
         shutdown_step([&] {
             if (hmd_)
                 hmd_->stop();
-            if (hmd_openvr_)
-                hmd_openvr_->stop();
         });
         shutdown_step([&] {
             if (writer_)
@@ -779,15 +774,9 @@ class Receiver {
                                          left_shoe_.grounded, right_shoe_.grounded, sample_now);
 
         if (hmd_) {
-            hmd_yaw_ = hmd_->poll(sample_now);
-            // Observe both sequences so a live fallback is already warm when
-            // the primary fails; a pre-existing pose file alone is not live.
-            const auto openvr_yaw = hmd_openvr_->poll(sample_now);
-            if (!hmd_yaw_)
-                hmd_yaw_ = openvr_yaw;
-            const bool primary_recenter = hmd_->take_recenter();
-            const bool fallback_recenter = hmd_openvr_->take_recenter();
-            if (primary_recenter || fallback_recenter)
+            const auto pose = hmd_->poll(sample_now);
+            hmd_yaw_ = pose.yaw;
+            if (pose.recenter)
                 recenter_pending_ = true;
         }
 
@@ -1140,8 +1129,7 @@ class Receiver {
     bool streaming_{false};
     std::unique_ptr<VirtualGamepad> pad_;
     std::unique_ptr<StickWriter> writer_;
-    std::unique_ptr<HmdYaw> hmd_;
-    std::unique_ptr<HmdYaw> hmd_openvr_;
+    std::unique_ptr<HmdReaders> hmd_;
     MotionRecorder recorder_;
 };
 

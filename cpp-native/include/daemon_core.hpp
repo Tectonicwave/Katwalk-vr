@@ -225,6 +225,20 @@ class LocomotionModel {
     std::deque<std::pair<std::chrono::steady_clock::time_point, double>> heading_window_;
 };
 
+struct PoseReadout {
+    std::optional<double> yaw;
+    bool recenter{false};
+};
+
+class RecenterTracker {
+  public:
+    bool observe(std::uint32_t sequence);
+    void reset();
+
+  private:
+    std::optional<std::uint32_t> last_;
+};
+
 class HmdYaw {
   public:
     explicit HmdYaw(std::string path = "/tmp/katwalk/poses") : path_(std::move(path)) {}
@@ -234,9 +248,7 @@ class HmdYaw {
     HmdYaw& operator=(const HmdYaw&) = delete;
 
     bool start();
-    std::optional<double>
-    poll(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    bool take_recenter();
+    PoseReadout poll(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void stop();
 
   private:
@@ -247,11 +259,22 @@ class HmdYaw {
     safety::UniqueFd fd_;
     std::optional<double> yaw_;
     std::optional<std::uint32_t> last_sequence_;
-    std::optional<std::uint32_t> last_recenter_seq_;
-    bool recenter_pending_{false};
+    RecenterTracker recenter_;
     std::chrono::steady_clock::time_point last_change_{};
     std::chrono::steady_clock::time_point next_try_{};
     std::chrono::steady_clock::time_point next_identity_check_{};
+};
+
+class HmdReaders {
+  public:
+    HmdReaders();
+    bool start();
+    PoseReadout poll(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    void stop();
+
+  private:
+    HmdYaw openxr_;
+    HmdYaw openvr_;
 };
 
 class StickWriter {
