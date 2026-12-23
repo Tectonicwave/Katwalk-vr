@@ -51,6 +51,18 @@ pub struct FitnessSink {
 }
 
 impl FitnessSink {
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            queue: Arc::new((Mutex::new(Pending::default()), Condvar::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fault_message(&self) -> Option<String> {
+        self.fault()
+    }
+
     pub fn fail(&self, message: &str) {
         let (lock, wake) = &*self.queue;
         let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -436,6 +448,65 @@ mod tests {
         assert!(!dir.exists());
         drop(journal);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn queue_overflow_latches_fault_and_rejects_later_enqueue() {
+        let sink = FitnessSink::detached();
+        let frame = || VerifiedHidFrame::fixture(0, 1, 0, 0);
+        for _ in 0..4096 {
+            sink.push(frame());
+        }
+        assert!(sink.fault_message().is_none());
+        assert_eq!(
+            sink.queue.0.lock().unwrap().events.len(),
+            4096,
+            "queue must hold exactly 4096 events"
+        );
+        sink.push(frame());
+        let fault = sink.fault_message();
+        assert!(
+            fault
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cannot keep up"),
+            "unexpected fault: {fault:?}"
+        );
+        sink.push(frame());
+        sink.finish();
+        assert_eq!(sink.queue.0.lock().unwrap().events.len(), 4096);
+        assert_eq!(sink.fault_message(), fault);
+    }
+
+    #[test]
+    fn stopping_blocks_enqueue_and_shutdown_drains_queued_frames() {
+        let sink = FitnessSink::detached();
+        sink.queue.0.lock().unwrap().stopping = true;
+        sink.push(VerifiedHidFrame::fixture(0, 1, 0, 0));
+        sink.finish();
+        assert!(sink.queue.0.lock().unwrap().events.is_empty());
+
+        let dir =
+            std::env::temp_dir().join(format!("katwalk-journal-drain-test-{}", std::process::id()));
+        assert!(!dir.exists());
+        let journal = FitnessJournal::new(Activity::load(dir.clone()));
+        let live_sink = journal.sink();
+        let start = 1796990000000;
+        for i in 0..6 {
+            let t = start + i * 200;
+            live_sink.push(VerifiedHidFrame::fixture(
+                t,
+                t + 200,
+                u32::from(i % 2 == 0),
+                200,
+            ));
+        }
+        journal.shutdown();
+        let reloaded = Activity::load(dir.clone());
+        assert_eq!(reloaded.sessions.len(), 1);
+        assert_eq!(reloaded.sessions[0].steps, 3.0);
+        assert!(journal.view().error.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
