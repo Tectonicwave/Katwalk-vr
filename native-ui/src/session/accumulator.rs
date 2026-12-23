@@ -16,7 +16,7 @@ pub(super) const WALK_GAP_MS: u64 = 60_000;
 /// and hardware; mutable counters are deliberately not an extension API.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CompletedSession {
+pub struct CompletedSession {
     pub(super) receiver_product: u16,
     pub(super) receiver_serial: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

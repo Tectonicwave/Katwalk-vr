@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Placement {
+pub struct Placement {
     pub hand: bool,
     pub offset: [f32; 3],
     pub rot: [f32; 3],
@@ -56,7 +56,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 #[cfg(not(test))]
-pub(crate) fn path() -> io::Result<PathBuf> {
+pub fn path() -> io::Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -309,14 +309,13 @@ fn original(path: &Path) -> io::Result<Option<Original>> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Snapshot {
+pub struct Snapshot {
     path: PathBuf,
     original: Option<Original>,
     pub placement: Placement,
 }
 
 impl Snapshot {
-    #[cfg(test)]
     pub fn test_preview() -> Self {
         Self {
             path: PathBuf::new(),
@@ -402,7 +401,7 @@ impl Snapshot {
 // The default overlay holds this exact lock for its writer lifetime. Never
 // create or truncate the lock from the desktop settings UI.
 #[cfg(not(test))]
-pub(crate) fn idle_overlay_guard() -> io::Result<Option<File>> {
+pub fn idle_overlay_guard() -> io::Result<Option<File>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

@@ -10,19 +10,19 @@ const ACK_SEQUENCE_OFFSET: usize = 4;
 const ACK_FLAGS_OFFSET: usize = 8;
 const ACK_X_OFFSET: usize = 12;
 const ACK_Y_OFFSET: usize = 16;
-pub(crate) const ACK_READY: u32 = 1;
-pub(crate) const ACK_ERROR: u32 = 2;
+pub const ACK_READY: u32 = 1;
+pub const ACK_ERROR: u32 = 2;
 const ACK_MAX_AGE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Backend {
+pub enum Backend {
     OpenXr,
     OpenVr,
     Gamepad,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Ack {
+pub struct Ack {
     pub backend: Backend,
     pub flags: u32,
     pub x: f32,
@@ -68,7 +68,7 @@ fn parse(name: &str, bytes: &[u8]) -> Option<Ack> {
     })
 }
 
-pub(crate) fn live() -> Vec<Ack> {
+pub fn live() -> Vec<Ack> {
     let Ok(entries) = fs::read_dir("/tmp/katwalk") else {
         return Vec::new();
     };

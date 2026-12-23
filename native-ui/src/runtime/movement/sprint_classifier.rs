@@ -3,32 +3,32 @@ use crate::store::Params;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FeaturePoint {
-    pub(crate) t: Instant,
-    pub(crate) x: [Option<f64>; 4],
-    pub(crate) moving: bool,
-    pub(crate) fresh: bool,
+pub struct FeaturePoint {
+    pub t: Instant,
+    pub x: [Option<f64>; 4],
+    pub moving: bool,
+    pub fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Norm {
-    pub(crate) mid: f64,
-    pub(crate) scale: f64,
-    pub(crate) direction: f64,
+pub struct Norm {
+    pub mid: f64,
+    pub scale: f64,
+    pub direction: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Classifier {
-    pub(crate) norm: [Option<Norm>; 4],
-    pub(crate) weights: [f64; 4],
-    pub(crate) cut: f64,
-    pub(crate) release: f64,
-    pub(crate) delay: f64,
-    pub(crate) floor: f64,
+pub struct Classifier {
+    pub norm: [Option<Norm>; 4],
+    pub weights: [f64; 4],
+    pub cut: f64,
+    pub release: f64,
+    pub delay: f64,
+    pub floor: f64,
 }
 
 impl Classifier {
-    pub(crate) fn from_params(p: &Params) -> Option<Self> {
+    pub fn from_params(p: &Params) -> Option<Self> {
         if p.sprint_classifier_enabled != 1.0 || !p.valid_calibration_model() {
             return None;
         }
@@ -74,7 +74,7 @@ impl Classifier {
         })
     }
 
-    pub(crate) fn score(&self, p: &FeaturePoint) -> Option<f64> {
+    pub fn score(&self, p: &FeaturePoint) -> Option<f64> {
         let pace = p.x[0]?;
         if !p.fresh || !p.moving || !pace.is_finite() || pace < self.floor {
             return None;
@@ -97,15 +97,15 @@ impl Classifier {
 }
 
 #[derive(Default)]
-pub(crate) struct ClassifierState {
-    pub(crate) active: bool,
+pub struct ClassifierState {
+    pub active: bool,
     since: Option<Instant>,
     below: Option<Instant>,
     last: Option<Instant>,
 }
 
 impl ClassifierState {
-    pub(crate) fn update(&mut self, p: &FeaturePoint, c: &Classifier) -> bool {
+    pub fn update(&mut self, p: &FeaturePoint, c: &Classifier) -> bool {
         if self
             .last
             .is_some_and(|t| p.t < t || p.t.duration_since(t) > Duration::from_millis(250))

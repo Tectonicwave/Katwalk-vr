@@ -5,8 +5,8 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-pub(crate) const MIN_OUTPUT_REFRESH_HZ: u16 = 250;
-pub(crate) const MAX_OUTPUT_REFRESH_HZ: u16 = 1000;
+pub const MIN_OUTPUT_REFRESH_HZ: u16 = 250;
+pub const MAX_OUTPUT_REFRESH_HZ: u16 = 1000;
 
 // Cross-process settings transaction, shared with cpp-native/config.hpp.
 // A separate inode remains locked across atomic config.json replacement.
@@ -315,7 +315,7 @@ fn decode_profile(values: &serde_json::Value) -> io::Result<Params> {
 
 impl Params {
     // Validate every fitted coefficient, even when disabled.
-    pub(crate) fn valid_calibration_model(&self) -> bool {
+    pub fn valid_calibration_model(&self) -> bool {
         let range = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
         if !range(self.pace_cadence_weight, 0.0, 3.0)
             || !range(self.pace_cadence_floor, 0.0, 4.0)

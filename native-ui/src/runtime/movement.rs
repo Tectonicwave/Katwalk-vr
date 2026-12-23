@@ -5,18 +5,18 @@ use crate::store::Params;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub(crate) mod sprint_classifier;
+pub mod sprint_classifier;
 use sprint_classifier::{Classifier, ClassifierState, FeaturePoint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PaceModel {
+pub enum PaceModel {
     Legacy,
     Gait,
     Responsive,
 }
 
 impl PaceModel {
-    pub(crate) fn from_param(value: f32) -> Self {
+    pub fn from_param(value: f32) -> Self {
         if value >= 1.5 {
             Self::Responsive
         } else if value >= 0.5 {
@@ -26,14 +26,14 @@ impl PaceModel {
         }
     }
 
-    pub(crate) fn is_driven(self) -> bool {
+    pub fn is_driven(self) -> bool {
         self != Self::Legacy
     }
 }
 
 /// Linear response for small steps, with a quadratic shoulder that still reaches full stick
 /// deflection.
-pub(crate) fn pace_to_stick(speed: f64, headroom: f64) -> f64 {
+pub fn pace_to_stick(speed: f64, headroom: f64) -> f64 {
     let raw_magnitude = (speed / 5.0).max(0.0);
     let max_headroom = headroom.clamp(1.0, 1.4);
     let knee = 2.0 - max_headroom;
@@ -50,7 +50,7 @@ pub(crate) fn pace_to_stick(speed: f64, headroom: f64) -> f64 {
     knee + (1.0 - knee) * (2.0 * blend - blend * blend)
 }
 
-pub(crate) fn cadence_feature(optical: f64, cadence: f64, floor: f64, gate: f64) -> f64 {
+pub fn cadence_feature(optical: f64, cadence: f64, floor: f64, gate: f64) -> f64 {
     // Product of two nonnegative monotone hinges; zero at optical <= gate.
     ((optical - gate.max(0.0)) / gate.max(0.25)).clamp(0.0, 1.0)
         * (cadence - floor.max(0.0)).max(0.0)
@@ -84,7 +84,7 @@ const TURN_RATE_WINDOW: Duration = Duration::from_millis(500);
 const TURN_RATE_MIN_SECONDS: f64 = 0.5;
 const REVERSAL_ANGLE_DEGREES: f64 = 90.0;
 const SPRINT_ENGAGE_TIME: Duration = Duration::from_millis(200);
-pub(crate) const SPRINT_RELEASE_RATIO: f64 = 0.95;
+pub const SPRINT_RELEASE_RATIO: f64 = 0.95;
 // A short release grace handles marginal stride troughs, not genuine slowing.
 // Entry and the calibrated classifier's independently fitted timing are unchanged.
 const SPRINT_RELEASE_GRACE: Duration = Duration::from_millis(70);
@@ -248,23 +248,23 @@ fn turn_pace_factor(rate: f64, reduction: f64) -> f64 {
 
 /// Controls steering response for corroborated direction changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DirectionResponse {
-    pub(crate) start_deg: f64,
-    pub(crate) fast_factor: f64,
-    pub(crate) corroborated_only: bool,
+pub struct DirectionResponse {
+    pub start_deg: f64,
+    pub fast_factor: f64,
+    pub corroborated_only: bool,
     #[cfg(test)]
-    pub(crate) weak_bilateral: bool,
+    pub weak_bilateral: bool,
 }
 
 impl DirectionResponse {
     #[cfg(test)]
-    pub(crate) const BASELINE: Self = Self {
+    pub const BASELINE: Self = Self {
         start_deg: 25.0,
         fast_factor: 1.0,
         corroborated_only: false,
         weak_bilateral: false,
     };
-    pub(crate) const ACTIVE: Self = Self {
+    pub const ACTIVE: Self = Self {
         start_deg: 10.0,
         fast_factor: 0.15,
         corroborated_only: true,
@@ -348,10 +348,10 @@ impl CadenceState {
 }
 
 #[derive(Default)]
-pub(crate) struct Model {
-    pub(crate) heading: f64,
+pub struct Model {
+    pub heading: f64,
     speed: f64,
-    pub(crate) out_speed: f64,
+    pub out_speed: f64,
     speed_headroom: f64,
     pub(super) direction: f64,
     move_offset: f64,
@@ -383,8 +383,8 @@ pub(crate) struct Model {
     stride_prev: [f64; 2],
     stride_complete: [Option<(Instant, f64)>; 2],
     stride_score: Option<f64>,
-    pub(crate) fit_optical: f64,
-    pub(crate) fit_cadence: f64,
+    pub fit_optical: f64,
+    pub fit_cadence: f64,
     legacy_cadence: CadenceState,
     calibration_cadence: CadenceState,
     cruise_on: bool,
@@ -392,8 +392,8 @@ pub(crate) struct Model {
     pub(super) cal_heading: f64,
     pub(super) cal_hmd: Option<f64>,
     pub(super) recenter_seq: u32,
-    pub(crate) moving: bool,
-    pub(crate) sprinting: bool,
+    pub moving: bool,
+    pub sprinting: bool,
     // Shadow has no classifier or boost; update_core cannot construct a shadow.
     sprint_reference: Option<Box<Model>>,
     sprint_classifier_state: ClassifierState,
@@ -418,17 +418,17 @@ impl Model {
         self.stride_score = None;
     }
 
-    pub(crate) fn stride_score(&self) -> Option<f64> {
+    pub fn stride_score(&self) -> Option<f64> {
         self.stride_score
     }
-    pub(crate) fn contact_score(&self) -> Option<f64> {
+    pub fn contact_score(&self) -> Option<f64> {
         self.contact_score
     }
-    pub(crate) fn cadence_hz(&self) -> f64 {
+    pub fn cadence_hz(&self) -> f64 {
         self.calibration_cadence.hz
     }
 
-    pub(crate) fn classifier_features(&self, fresh: bool, time: Instant) -> FeaturePoint {
+    pub fn classifier_features(&self, fresh: bool, time: Instant) -> FeaturePoint {
         FeaturePoint {
             t: time,
             x: [
@@ -441,13 +441,13 @@ impl Model {
             fresh: fresh && !self.sprint_inhibited,
         }
     }
-    pub(crate) fn recenter(&mut self, hmd: Option<f64>) {
+    pub fn recenter(&mut self, hmd: Option<f64>) {
         self.cal_heading = self.heading;
         self.cal_hmd = hmd;
         self.recenter_seq = self.recenter_seq.wrapping_add(1);
     }
 
-    pub(crate) fn stick(&self, hmd: f64) -> (f64, f64) {
+    pub fn stick(&self, hmd: f64) -> (f64, f64) {
         let angle = (self.direction - self.heading) - (self.heading - self.cal_heading)
             + self.cal_hmd.map_or(
                 if self.recenter_seq == 0 { hmd } else { 0.0 },
@@ -457,7 +457,7 @@ impl Model {
         stick_from_state(angle, self.out_speed, self.speed_headroom)
     }
 
-    pub(crate) fn stick_for_game(&self, hmd: Option<f64>, params: &Params) -> (f64, f64) {
+    pub fn stick_for_game(&self, hmd: Option<f64>, params: &Params) -> (f64, f64) {
         // Headset-guided games already apply HMD yaw. Before calibration, shoe direction is the
         // only shared reference.
         if params.heading_mode >= 0.5 || self.recenter_seq == 0 {
@@ -471,15 +471,15 @@ impl Model {
         self.stick(hmd.unwrap_or(self.cal_hmd.unwrap_or(0.0)))
     }
 
-    pub(crate) fn unscaled_gait_pace(&self, params: &Params) -> f64 {
+    pub fn unscaled_gait_pace(&self, params: &Params) -> f64 {
         self.speed / (f64::from(params.speed_scale) * f64::from(params.speed_multiplier)).max(1e-6)
     }
 
-    pub(crate) fn update_at(&mut self, sample: &Sample, params: &Params) {
+    pub fn update_at(&mut self, sample: &Sample, params: &Params) {
         self.update_with_direction_response(sample, params, DirectionResponse::ACTIVE);
     }
 
-    pub(crate) fn update_with_direction_response(
+    pub fn update_with_direction_response(
         &mut self,
         sample: &Sample,
         params: &Params,

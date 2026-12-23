@@ -490,11 +490,11 @@ impl Activity {
     /// No official step definition, speed classification or native parity is
     /// inferred. The receiver supplies ordered optical-event estimates.
     /// The persistence owner must call flush after ingestion.
-    pub(crate) fn directory(&self) -> &Path {
+    pub fn directory(&self) -> &Path {
         &self.directory
     }
 
-    pub(crate) fn flush_completed(&mut self) -> Result<(), String> {
+    pub fn flush_completed(&mut self) -> Result<(), String> {
         self.flush();
         if self.dirty || !self.history_writable {
             return Err("Cannot complete session: activity history was not persisted".into());
@@ -502,7 +502,7 @@ impl Activity {
         Ok(())
     }
 
-    pub(crate) fn record_verified_interval(
+    pub fn record_verified_interval(
         &mut self,
         interval: &crate::session::journal::ObservedInterval,
     ) -> Result<(), String> {

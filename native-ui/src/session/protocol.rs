@@ -2,11 +2,11 @@
 use serde::{Deserialize, Serialize};
 use std::mem::{align_of, offset_of, size_of};
 
-pub(crate) const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DeviceIdentity {
+pub struct DeviceIdentity {
     pub struct_size: u32,
     pub abi_version: u32,
     pub receiver_sn: [u8; 64],
@@ -24,7 +24,7 @@ pub(crate) struct DeviceIdentity {
 
 impl DeviceIdentity {
     // Call only after open_verified_hid checked the opened descriptor.
-    pub(crate) fn from_receiver(pid: u16, serial: &str) -> Self {
+    pub fn from_receiver(pid: u16, serial: &str) -> Self {
         let mut result = Self {
             struct_size: size_of::<Self>() as u32,
             abi_version: ABI_VERSION,
@@ -47,13 +47,13 @@ impl DeviceIdentity {
         result
     }
 
-    pub(crate) fn receiver_serial(&self) -> Option<&str> {
+    pub fn receiver_serial(&self) -> Option<&str> {
         serial_text(&self.receiver_sn, self.known_fields & 1 != 0)
     }
 
     // Freeze only the stable, observed identity. The live connection mask
     // changes with each report and is not a persistent hardware descriptor.
-    pub(crate) fn snapshot(&self) -> Result<HardwareIdentity, String> {
+    pub fn snapshot(&self) -> Result<HardwareIdentity, String> {
         if self.struct_size as usize != size_of::<Self>()
             || self.abi_version != ABI_VERSION
             || self.known_fields & !255 != 0
@@ -86,7 +86,7 @@ impl DeviceIdentity {
         Ok(result)
     }
 
-    pub(crate) fn connections(&mut self, mask: u32) {
+    pub fn connections(&mut self, mask: u32) {
         self.sensor_connection_mask = mask & 7;
         self.known_fields |= 2;
     }
@@ -106,23 +106,23 @@ fn serial_text(bytes: &[u8], known: bool) -> Option<&str> {
 /// A missing field is explicitly null, never a guessed device property.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct HardwareIdentity {
-    pub(crate) abi_version: u32,
-    pub(crate) usb_vendor: u16,
-    pub(crate) usb_product: u16,
-    pub(crate) receiver_sn: Option<String>,
-    pub(crate) left_sensor_sn: Option<String>,
-    pub(crate) right_sensor_sn: Option<String>,
-    pub(crate) waist_sensor_sn: Option<String>,
-    pub(crate) firmware_version: Option<String>,
-    pub(crate) device_type: Option<u32>,
-    pub(crate) vehicle_hub: Option<u32>,
+pub struct HardwareIdentity {
+    pub abi_version: u32,
+    pub usb_vendor: u16,
+    pub usb_product: u16,
+    pub receiver_sn: Option<String>,
+    pub left_sensor_sn: Option<String>,
+    pub right_sensor_sn: Option<String>,
+    pub waist_sensor_sn: Option<String>,
+    pub firmware_version: Option<String>,
+    pub device_type: Option<u32>,
+    pub vehicle_hub: Option<u32>,
 }
 impl HardwareIdentity {
-    pub(crate) fn receiver_serial(&self) -> Option<&str> {
+    pub fn receiver_serial(&self) -> Option<&str> {
         self.receiver_sn.as_deref()
     }
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         fn valid(value: &Option<String>, size: usize) -> bool {
             value
                 .as_ref()
@@ -145,7 +145,7 @@ impl HardwareIdentity {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TelemetryFrame {
+pub struct TelemetryFrame {
     pub struct_size: u32,
     pub abi_version: u32,
     pub monotonic_ns: u64,

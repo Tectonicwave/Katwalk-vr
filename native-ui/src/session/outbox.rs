@@ -93,7 +93,7 @@ fn private_directory(path: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum State {
+pub enum State {
     Pending,
     InFlight,
     Accepted,
@@ -190,7 +190,7 @@ impl Snapshot {
 /// physical attestation. Never infer missing measurements or persist secrets
 /// in a receipt. Returning an error or no receipt after a claim leaves the
 /// record uncertain; the worker will not retry delivery automatically.
-pub(crate) trait OutboxTransport {
+pub trait OutboxTransport {
     /// False means do not claim a pending entry or invoke this adapter.
     fn enabled(&self) -> bool {
         false
@@ -208,7 +208,7 @@ pub(crate) trait OutboxTransport {
     }
 }
 #[derive(Default)]
-pub(crate) struct LocalOnly;
+pub struct LocalOnly;
 impl OutboxTransport for LocalOnly {}
 
 struct LedgerLock(File);

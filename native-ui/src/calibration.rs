@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Stage indices are persisted in saved calibration recordings.
-pub(crate) mod stage_index {
+pub mod stage_index {
     pub const STILL: usize = 0;
     pub const FINE: usize = 1;
     pub const WALK: usize = 2;
@@ -25,7 +25,7 @@ mod combined;
 
 const WALKING_STAGES: [usize; 4] = [FINE, WALK, TURN, BRISK];
 const FORWARD_GAIT_STAGES: [usize; 4] = [FINE, WALK, BRISK, RUN];
-pub(crate) const MOVEMENT_STAGES: [usize; 5] = [FINE, WALK, TURN, BRISK, RUN];
+pub const MOVEMENT_STAGES: [usize; 5] = [FINE, WALK, TURN, BRISK, RUN];
 const MIN_CAPTURE_SAMPLES_PER_SECOND: u64 = 15;
 const CAPTURE_EDGE_TOLERANCE_SECONDS: f64 = 0.6;
 const MAX_CAPTURE_SAMPLE_GAP_SECONDS: f64 = 0.5;

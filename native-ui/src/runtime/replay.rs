@@ -83,7 +83,7 @@ struct InputLine {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
-pub(crate) enum InputEvent {
+pub enum InputEvent {
     Connect,
     Hid {
         bytes: String,
@@ -104,7 +104,7 @@ pub(crate) enum InputEvent {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RecenterSource {
+pub enum RecenterSource {
     Ui,
     Xr,
 }
@@ -305,13 +305,13 @@ fn trace_lines(scenario: &Path, params: &[(String, f32)]) -> Result<Vec<TraceLin
     Ok(trace)
 }
 
-pub(crate) struct ReplayRecorder {
+pub struct ReplayRecorder {
     file: Mutex<File>,
     start: Instant,
 }
 
 impl ReplayRecorder {
-    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -324,7 +324,7 @@ impl ReplayRecorder {
         })
     }
 
-    pub(crate) fn record(&self, now: Instant, event: InputEvent) {
+    pub fn record(&self, now: Instant, event: InputEvent) {
         let t_ms = u64::try_from(now.saturating_duration_since(self.start).as_millis())
             .unwrap_or(u64::MAX);
         let line = match serde_json::to_string(&InputLine {
@@ -341,7 +341,7 @@ impl ReplayRecorder {
     }
 }
 
-pub(crate) fn cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+pub fn cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
     let args: Vec<std::ffi::OsString> = args.collect();
     let mut scenario = None;
     let mut golden = None;

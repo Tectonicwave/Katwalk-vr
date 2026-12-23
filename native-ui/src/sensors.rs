@@ -1,5 +1,5 @@
-pub(crate) const HID_PAYLOAD_BYTES: usize = 32;
-pub(crate) const HID_REPORT_BYTES: usize = HID_PAYLOAD_BYTES + 1; // Leading HID report ID.
+pub const HID_PAYLOAD_BYTES: usize = 32;
+pub const HID_REPORT_BYTES: usize = HID_PAYLOAD_BYTES + 1; // Leading HID report ID.
 
 const REPORT_MAGIC: [u8; 3] = [0x1f, 0x55, 0xaa];
 const REPORT_KIND_OFFSET: usize = 5;
@@ -110,7 +110,7 @@ impl Default for Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn supports_receiver(pid: u16) -> bool {
+    pub fn supports_receiver(pid: u16) -> bool {
         matches!(pid, 0x2f37 | 0x3f37 | LEGACY_RECEIVER_PID)
     }
 
