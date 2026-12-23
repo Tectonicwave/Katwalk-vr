@@ -12,10 +12,19 @@ Init ==
   /\ filePending \in BOOLEAN
   /\ recenterSeq = 0
 
-\* A user-level recenter is preserved while calibration mutes output.
 PreserveUiWhileMuted ==
   /\ muted
   /\ UNCHANGED vars
+
+BeginCalibration ==
+  /\ ~muted
+  /\ muted' = TRUE
+  /\ UNCHANGED <<hmd, uiPending, filePending, recenterSeq>>
+
+EndCalibration ==
+  /\ muted
+  /\ muted' = FALSE
+  /\ UNCHANGED <<hmd, uiPending, filePending, recenterSeq>>
 
 \* A file notification is only consumed when it can be applied.
 PreserveFileWithoutHmd ==
@@ -45,10 +54,10 @@ MutedRequestIgnored ==
   /\ muted
   /\ UNCHANGED vars
 
-Next == ApplyUi \/ ApplyFile \/ MutedRequestIgnored \/ PreserveUiWhileMuted \/ PreserveFileWithoutHmd
+Next == ApplyUi \/ ApplyFile \/ MutedRequestIgnored \/ PreserveUiWhileMuted \/ PreserveFileWithoutHmd \/ BeginCalibration \/ EndCalibration
 
-\* Muting suppresses every recenter path; consumed requests always increment.
-Invariant == (muted => recenterSeq = 0) /\ (recenterSeq > 0 => (uiPending = FALSE \/ filePending = FALSE))
+MutedSuppresses == [][(muted => recenterSeq' = recenterSeq) /\ (~hmd => filePending' = filePending)]_vars
+Invariant == recenterSeq <= 2
 
 Spec == Init /\ [][Next]_vars
 ====

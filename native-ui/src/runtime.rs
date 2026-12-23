@@ -564,6 +564,7 @@ struct SensorSession {
     calibration_muted: bool,
     replay_hmd: Option<Option<f32>>,
     replay_xr_recenter: bool,
+    replay_mode: bool,
 }
 
 impl ReceiverConnection {
@@ -773,6 +774,7 @@ impl SensorSession {
             calibration_muted: false,
             replay_hmd: None,
             replay_xr_recenter: false,
+            replay_mode: false,
         }
     }
 
@@ -1079,8 +1081,8 @@ impl SensorSession {
     }
 
     fn runtime_recenter_request(&mut self, muted: bool, hmd: Option<f32>, path: &Path) -> bool {
-        if self.replay_xr_recenter {
-            let consumed = !muted && hmd.is_some();
+        if self.replay_mode || self.replay_xr_recenter {
+            let consumed = !muted && hmd.is_some() && self.replay_xr_recenter;
             if consumed {
                 self.replay_xr_recenter = false;
             }
@@ -1150,13 +1152,15 @@ impl SensorSession {
         };
         self.model.update_at(&motion_sample, &params);
         self.motion_rate.observe(sample_now);
-        let hmd = self.replay_hmd.unwrap_or_else(|| {
+        let hmd = if self.replay_mode {
+            self.replay_hmd.flatten()
+        } else {
             self.hmd_reader.poll_paths(
                 Path::new(POSE_OPENXR_PATH),
                 Path::new(POSE_OPENVR_PATH),
                 sample_now,
             )
-        });
+        };
         // Starting calibration can race with motion processing after the
         // capture observation. Serialize the final output decision with
         // begin/cancel/finish, and keep a report muted if either check saw

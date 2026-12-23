@@ -898,7 +898,7 @@ fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().collect();
 
     if args.get(1).is_some_and(|v| v == "--replay") {
-        std::process::exit(runtime::replay::cli(std::env::args().skip(2)));
+        std::process::exit(runtime::replay::cli(std::env::args_os().skip(2)));
     }
 
     if args.get(1).is_some_and(|v| v == "--replay-calibration") {

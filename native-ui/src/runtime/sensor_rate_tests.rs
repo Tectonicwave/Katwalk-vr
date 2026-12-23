@@ -1518,15 +1518,10 @@ mod invariant_properties {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             }
             let mut session = SensorSession::new();
-            session.replay_xr_recenter = file_present;
             let flag = AtomicBool::new(ui);
             let runtime_recenter = session.runtime_recenter_request(muted, hmd, &path);
             let expected_runtime = file_present && !muted && hmd.is_some();
             prop_assert_eq!(runtime_recenter, expected_runtime);
-            prop_assert_eq!(
-                session.replay_xr_recenter,
-                file_present && !expected_runtime
-            );
             let applied =
                 session.apply_recenter(physical, muted, hmd, &flag, runtime_recenter);
             let expected = !muted && (physical || ui || expected_runtime);
@@ -1537,6 +1532,10 @@ mod invariant_properties {
             } else {
                 prop_assert!(!flag.load(Ordering::Acquire));
             }
+            if file_present {
+                prop_assert_eq!(path.exists(), !expected_runtime);
+            }
+            let _ = fs::remove_file(&path);
         }
 
         #[test]
