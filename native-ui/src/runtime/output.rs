@@ -739,3 +739,72 @@ mod neutral_barrier_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn written_frames_encode_inputs(
+            x in -1.0f32..1.0,
+            y in -1.0f32..1.0,
+            sprint: bool,
+            sequence in any::<u32>(),
+            route_flags in any::<u32>(),
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "katwalk-output-prop-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("input");
+            let mut files = OutputFiles::new(vec![path.clone()]);
+            prop_assert!(files.write_at(Instant::now(), f64::from(x), f64::from(y), sprint, sequence, route_flags));
+            let mut bytes = [0u8; INPUT_FRAME_BYTES];
+            fs::File::open(&path).unwrap().read_exact_at(&mut bytes, 0).unwrap();
+            prop_assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), x);
+            prop_assert_eq!(f32::from_le_bytes(bytes[4..8].try_into().unwrap()), y);
+            prop_assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), route_flags | u32::from(sprint));
+            prop_assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), sequence);
+            drop(files);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn refresh_deadline_is_strictly_future_and_within_one_period(
+            period_ms in 1u64..10,
+            offset_ms in 0u64..50,
+            observed_ms in 0u64..50,
+            changed in any::<bool>(),
+        ) {
+            let base = Instant::now();
+            let period = Duration::from_millis(period_ms);
+            let next_refresh = base + Duration::from_millis(offset_ms);
+            let observed_at = base + Duration::from_millis(observed_ms);
+            let after_write = base + Duration::from_millis(observed_ms + offset_ms);
+            let deadline = StickOutput::next_refresh_deadline(
+                next_refresh,
+                period,
+                observed_at,
+                after_write,
+                changed,
+            );
+            prop_assert!(deadline > after_write);
+            let anchor = if changed {
+                observed_at.max(after_write)
+            } else {
+                next_refresh.max(after_write)
+            };
+            prop_assert!(deadline <= anchor + period);
+        }
+    }
+}

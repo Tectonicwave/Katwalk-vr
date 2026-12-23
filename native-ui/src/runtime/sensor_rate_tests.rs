@@ -1173,7 +1173,12 @@ struct SessionFixture {
 
 impl SessionFixture {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("katwalk-{name}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequential = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "katwalk-{name}-{}-{sequential}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let file = OpenOptions::new()
             .read(true)
@@ -1391,4 +1396,227 @@ fn shared_runtime_directory_has_no_group_or_other_write() {
     std::os::unix::fs::symlink(&dir, &link).unwrap();
     assert!(create_shared_dir(&link).is_err());
     fs::remove_dir_all(&root).unwrap();
+}
+
+mod invariant_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn optical_admission_has_one_policy(
+            quality in any::<u8>(),
+            metadata in any::<i16>(),
+            supported in any::<bool>(),
+            idle in any::<bool>(),
+        ) {
+            let reading = crate::sensors::OpticalReading {
+                displacement: (0, 0),
+                metadata,
+                quality,
+            };
+            let admitted = quality >= 25 && metadata != 0x4e20;
+            prop_assert_eq!(
+                crate::sensors::optical_admitted(Some(reading), supported),
+                !supported || admitted
+            );
+            prop_assert_eq!(
+                optical_contact_idle(idle, Some(reading), supported),
+                idle || (supported && !admitted)
+            );
+            prop_assert_eq!(optical_contact_idle(idle, None, supported), idle || supported);
+        }
+
+        #[test]
+        fn motion_target_values_stay_bounded(
+            x in -10.0f64..10.0,
+            y in -10.0f64..10.0,
+            dt_ms in 0u64..100,
+            sprint in any::<bool>(),
+        ) {
+            let at = Instant::now();
+            let target = MotionTarget {
+                at,
+                expires: at + Duration::from_millis(50),
+                x,
+                y,
+                sprint,
+                refresh_hz: Some(500),
+            };
+            let now = at + Duration::from_millis(dt_ms);
+            let (vx, vy, returned_sprint) = target.value(now);
+            if now >= target.expires {
+                prop_assert_eq!((vx, vy, returned_sprint), (0.0, 0.0, false));
+            } else {
+                prop_assert!(vx.is_finite() && vy.is_finite());
+                prop_assert!(vx.hypot(vy) <= 1.0 + 1e-9);
+                prop_assert_eq!(returned_sprint, sprint);
+            }
+        }
+
+        #[test]
+        fn nonfinite_or_premature_targets_are_neutral(
+            value in prop_oneof![Just(f64::NAN), Just(f64::INFINITY), -2.0f64..2.0],
+            use_nan_y in any::<bool>(),
+        ) {
+            let at = Instant::now();
+            let target = MotionTarget {
+                at: at + Duration::from_millis(10),
+                expires: at + Duration::from_secs(1),
+                x: value,
+                y: if use_nan_y { f64::NAN } else { value },
+                sprint: true,
+                refresh_hz: None,
+            };
+            prop_assert_eq!(target.value(at), (0.0, 0.0, false));
+            prop_assert_eq!(target.value(target.expires), (0.0, 0.0, false));
+            let delivered = target.value(target.at + Duration::from_millis(1));
+            if !target.x.is_finite() || !target.y.is_finite() {
+                prop_assert_eq!(delivered, (0.0, 0.0, false));
+            } else {
+                prop_assert!(delivered.0.is_finite() && delivered.1.is_finite());
+            }
+        }
+
+        #[test]
+        fn freshness_windows_stay_in_bounds(intervals in prop::collection::vec(1u64..50, 1..30)) {
+            let mut rates = SensorRates::default();
+            let mut at = Instant::now();
+            for interval in &intervals {
+                at += Duration::from_millis(*interval);
+                rates.observe(Role::Direction.index(), at);
+                let window = rates.freshness_window(Role::Direction.index(), at);
+                prop_assert!(window >= SENSOR_FRESHNESS_MIN && window <= SENSOR_FRESHNESS_MAX);
+                prop_assert!(rates.snapshot(at)[0] < 1100);
+            }
+        }
+
+        #[test]
+        fn recenter_application_follows_mute_hmd_and_flags(
+            muted in any::<bool>(),
+            physical in any::<bool>(),
+            ui in any::<bool>(),
+            file_present in any::<bool>(),
+            hmd in prop::option::of(-180.0f32..180.0),
+        ) {
+            use std::os::unix::fs::PermissionsExt;
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "katwalk-recenter-prop-{}-{sequence}",
+                std::process::id()
+            ));
+            if file_present {
+                fs::write(&path, []).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let mut session = SensorSession::new();
+            let flag = AtomicBool::new(ui);
+            let applied = session.apply_recenter(physical, muted, hmd, &flag, &path);
+            let expected = !muted && (physical || ui || (file_present && hmd.is_some()));
+            prop_assert_eq!(applied, expected);
+            prop_assert_eq!(session.model.recenter_seq, u32::from(expected));
+            if muted {
+                prop_assert_eq!(flag.load(Ordering::Acquire), ui);
+            } else {
+                prop_assert!(!flag.load(Ordering::Acquire));
+            }
+            let consumes_file = !muted && hmd.is_some();
+            if file_present {
+                prop_assert_eq!(path.exists(), !consumes_file);
+                if path.exists() {
+                    fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn charging_status_restarts_only_on_rising_edge(
+            events in prop::collection::vec((any::<bool>(), 0u8..3), 0..24)
+        ) {
+            let mut fixture = SessionFixture::new("fitness-charging-prop");
+            let mut file = fixture.file.take().unwrap();
+            let services = fixture.services();
+            let mut session = SensorSession::new();
+            session.fitness_observer.set_supported(true);
+            session.fitness_observer.set_identity(0x2f37, "serial");
+            let generation = |session: &SensorSession| {
+                session.fitness_observer.telemetry().fitness_generation
+            };
+            let before = generation(&session);
+            let mut previous = [None::<bool>; 3];
+            let mut expected_rises = 0u64;
+            for (step, (charging, role_index)) in events.iter().enumerate() {
+                let role = match role_index {
+                    0 => Role::Left,
+                    1 => Role::Right,
+                    _ => Role::Direction,
+                };
+                let index = role.index();
+                if role != Role::Direction && *charging && previous[index] != Some(true) {
+                    expected_rises += 1;
+                }
+                previous[index] = Some(*charging);
+                session
+                    .process_frame(
+                        &mut file,
+                        Frame::Status {
+                            role,
+                            battery: Some(80),
+                            firmware: 4,
+                            charging: *charging,
+                            changed: false,
+                        },
+                        Instant::now() + Duration::from_millis(step as u64),
+                        &services,
+                    )
+                    .is_continue();
+            }
+            prop_assert_eq!(generation(&session), before + expected_rises);
+        }
+
+        #[test]
+        fn invalid_direction_resets_rate_and_epoch(valid_reports in 0usize..12) {
+            let mut fixture = SessionFixture::new("invalid-direction-prop");
+            let mut file = fixture.file.take().unwrap();
+            let services = fixture.services();
+            let mut session = SensorSession::new();
+            let start = Instant::now();
+            for step in 0..=valid_reports {
+                session
+                    .process_frame(
+                        &mut file,
+                        Frame::Body {
+                            quat: [1.0, 0.0, 0.0, 0.0],
+                            recenter: false,
+                        },
+                        start + Duration::from_millis(step as u64),
+                        &services,
+                    )
+                    .is_continue();
+            }
+            let last_body = session.last_body;
+            let invalid_at = start + Duration::from_millis(valid_reports as u64 + 1);
+            let result = session.process_frame(
+                &mut file,
+                Frame::Body {
+                    quat: [0.0; 4],
+                    recenter: false,
+                },
+                invalid_at,
+                &services,
+            );
+            prop_assert!(result.is_break());
+            prop_assert_eq!(session.last_body, last_body);
+            prop_assert!(session.body_quat.is_none());
+            prop_assert!(session.left_shoe.position.is_none());
+            prop_assert!(session.right_shoe.position.is_none());
+            prop_assert_eq!(
+                session.sensor_rates.freshness_window(Role::Direction.index(), invalid_at),
+                SENSOR_FRESHNESS_DEFAULT
+            );
+        }
+    }
 }

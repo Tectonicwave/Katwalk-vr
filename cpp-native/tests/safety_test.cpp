@@ -402,8 +402,19 @@ void test_shared_path_trust_checks() {
     require(::link(file.c_str(), (base + "/link").c_str()) == 0, "test hardlinks file");
     require(::stat(file.c_str(), &st) == 0 && !kat::safety::owned_shared_file(st),
             "singly linked file is required");
-    require(::unlink((base + "/link").c_str()) == 0 && ::unlink(file.c_str()) == 0 &&
-                ::rmdir(base.c_str()) == 0,
+    require(::unlink((base + "/link").c_str()) == 0, "test removes hardlink");
+    for (mode_t mode = 0; mode <= 0777; ++mode) {
+        require(::chmod(base.c_str(), mode) == 0, "test sets directory mode");
+        require(kat::safety::ensure_owned_directory(base), "owned directory is accepted");
+        require(::lstat(base.c_str(), &st) == 0 && (st.st_mode & 0022) == 0,
+                "group and other write bits are removed for every input mode");
+        require(::fchmod(fd.get(), mode) == 0, "test sets file mode");
+        require(::fstat(fd.get(), &st) == 0, "test stats shared file");
+        require(kat::safety::owned_shared_file(st) == ((mode & 0022) == 0),
+                "shared file ownership depends only on write bits for owned regular files");
+    }
+    require(::chmod(file.c_str(), 0600) == 0, "test restores file mode");
+    require(::unlink(file.c_str()) == 0 && ::rmdir(base.c_str()) == 0,
             "test cleans up trust fixtures");
 }
 
