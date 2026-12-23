@@ -1,0 +1,41 @@
+{"kind":"metadata","synthetic":true,"source":"synthetic-hid-and-headset"}
+{"kind":"output","t_ms":0,"x":0.0,"y":0.0,"sprint":false}
+{"kind":"state","t_ms":0,"connected":false,"status":"Identifying sensors · synthetic receiver","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":10,"connected":false,"status":"Identifying sensor channels","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":100,"connected":false,"status":"Waiting for sensor signal","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":101,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":111,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":false,"right_ready":true}
+{"kind":"state","t_ms":122,"connected":true,"status":"Streaming","recenter_seq":0,"left_ready":true,"right_ready":true}
+{"kind":"output","t_ms":199,"x":0.0,"y":0.027273,"sprint":false}
+{"kind":"output","t_ms":200,"x":0.0,"y":0.03,"sprint":false}
+{"kind":"output","t_ms":210,"x":0.0,"y":0.057273,"sprint":false}
+{"kind":"output","t_ms":211,"x":0.0,"y":0.06,"sprint":false}
+{"kind":"output","t_ms":221,"x":0.0,"y":0.087273,"sprint":false}
+{"kind":"output","t_ms":222,"x":0.0,"y":0.09,"sprint":false}
+{"kind":"output","t_ms":232,"x":0.0,"y":0.117273,"sprint":false}
+{"kind":"output","t_ms":233,"x":0.0,"y":0.12,"sprint":false}
+{"kind":"output","t_ms":243,"x":0.0,"y":0.147273,"sprint":false}
+{"kind":"output","t_ms":244,"x":0.0,"y":0.15,"sprint":false}
+{"kind":"output","t_ms":254,"x":0.0,"y":0.177273,"sprint":false}
+{"kind":"output","t_ms":255,"x":0.0,"y":0.18,"sprint":false}
+{"kind":"output","t_ms":265,"x":0.0,"y":0.207273,"sprint":false}
+{"kind":"output","t_ms":266,"x":0.0,"y":0.21,"sprint":false}
+{"kind":"output","t_ms":276,"x":0.0,"y":0.237273,"sprint":false}
+{"kind":"output","t_ms":277,"x":0.0,"y":0.24,"sprint":false}
+{"kind":"output","t_ms":287,"x":0.0,"y":0.267273,"sprint":false}
+{"kind":"output","t_ms":288,"x":0.0,"y":0.27,"sprint":false}
+{"kind":"output","t_ms":298,"x":0.0,"y":0.297273,"sprint":false}
+{"kind":"output","t_ms":299,"x":0.0,"y":0.3,"sprint":false}
+{"kind":"output","t_ms":309,"x":0.0,"y":0.327273,"sprint":false}
+{"kind":"output","t_ms":310,"x":0.0,"y":0.33,"sprint":false}
+{"kind":"output","t_ms":370,"x":0.0,"y":0.0,"sprint":false}
+{"kind":"state","t_ms":370,"connected":false,"status":"Waiting for sensor signal","recenter_seq":0,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":371,"connected":true,"status":"Streaming","recenter_seq":1,"left_ready":true,"right_ready":false}
+{"kind":"state","t_ms":381,"connected":true,"status":"Streaming","recenter_seq":1,"left_ready":true,"right_ready":true}
+{"kind":"output","t_ms":458,"x":0.0,"y":0.027273,"sprint":false}
+{"kind":"output","t_ms":459,"x":0.0,"y":0.03,"sprint":false}
+{"kind":"output","t_ms":469,"x":0.0,"y":0.057273,"sprint":false}
+{"kind":"output","t_ms":470,"x":0.0,"y":0.06,"sprint":false}
+{"kind":"output","t_ms":520,"x":0.0,"y":0.0,"sprint":false}
+{"kind":"state","t_ms":540,"connected":true,"status":"Streaming","recenter_seq":2,"left_ready":false,"right_ready":false}
+{"kind":"state","t_ms":560,"connected":false,"status":"Stopped · SLEEP and STOP reports sent","recenter_seq":2,"left_ready":false,"right_ready":false}
