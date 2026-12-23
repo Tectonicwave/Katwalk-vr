@@ -403,7 +403,7 @@ mod tests {
 
     fn golden(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden")
+            .join("src/runtime/golden")
             .join(name)
     }
 

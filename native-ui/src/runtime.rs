@@ -5,7 +5,9 @@ pub(crate) mod replay;
 #[cfg(test)]
 use output::OutputMailbox;
 use output::{MotionOutput, MotionTarget, StickOutput};
-use pose::{HmdYaw, VrPoseReaders};
+#[cfg(test)]
+use pose::HmdYaw;
+use pose::VrPoseReaders;
 pub(crate) mod movement;
 use movement::Model;
 
