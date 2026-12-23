@@ -276,6 +276,22 @@ fn perf_report() {
 }
 
 #[test]
+fn allocation_probe_detects_heap_allocation() {
+    let (_, allocations) = crate::alloc_probe::count(|| {
+        let bytes = vec![0u8; 64];
+        std::hint::black_box(&bytes);
+    });
+    assert!(
+        allocations > 0,
+        "allocation probe did not detect a heap allocation"
+    );
+    let (_, clean) = crate::alloc_probe::count(|| {
+        std::hint::black_box(1u64);
+    });
+    assert_eq!(clean, 0, "allocation probe reported a phantom allocation");
+}
+
+#[test]
 fn snapshot_stack_bound_and_zero_allocation_report_path() {
     let live = LiveState::default();
     let dir = std::env::temp_dir().join(format!("katwalk-alloc-probe-{}", std::process::id()));
