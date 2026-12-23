@@ -29,7 +29,9 @@ jobs:
           bash scripts/check-public-boundary.sh
 
       - name: Check backend workaround markers
-        run: python3 scripts/check-no-workaround-markers.py
+        run: |
+          python3 scripts/check-no-workaround-markers.py --self-test
+          python3 scripts/check-no-workaround-markers.py
 
       - name: Check backend comments and suppressions
         run: |

@@ -13,6 +13,17 @@ SCOPES = ("native-ui/src", "cpp-native/src", "cpp-native/include",
 SKIP = ("nlohmann/", "/tests/", "tests.rs", "_tests.rs", "perf_tests.rs",
         "vendor/", "openxr/headers/", "openvr/headers/")
 PATTERN = re.compile(r"\b(TODO|FIXME|HACK|XXX|workaround)\b", re.IGNORECASE)
+
+def scan(text):
+    return [line.strip() for line in text.splitlines() if PATTERN.search(line)]
+
+if "--self-test" in sys.argv:
+    if scan("// TODO: fix later\nlet workaround = 1;\n") != ["// TODO: fix later", "let workaround = 1;"]:
+        sys.exit("self-test failed: bad markers were not rejected")
+    if scan("let clean = 1;\n// SPDX-License-Identifier: MIT\n"):
+        sys.exit("self-test failed: clean sample was rejected")
+    print("Backend workaround marker self-test: PASS")
+
 findings = []
 for scope in SCOPES:
     for path in sorted((ROOT / scope).rglob("*")):

@@ -6,6 +6,7 @@ cargo clippy --locked --release --all-targets --manifest-path native-ui/Cargo.to
 cargo test --locked --release --manifest-path native-ui/Cargo.toml
 python3 scripts/check-backend-deps.py --self-test
 python3 scripts/check-backend-deps.py
+python3 scripts/check-no-workaround-markers.py --self-test
 python3 scripts/check-no-workaround-markers.py
 python3 scripts/check-backend-comments.py --self-test
 python3 scripts/check-backend-comments.py
