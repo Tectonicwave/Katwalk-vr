@@ -2353,9 +2353,12 @@ impl SensorSession {
             return ControlFlow::Continue(());
         }
 
+        let mut status_buffer = std::mem::take(&mut shared.status);
+        status_buffer.clear();
+        status_buffer.push_str("Streaming");
         let live = LiveState {
             connected: true,
-            status: "Streaming".into(),
+            status: status_buffer,
             phase: self.phase,
             speed: self.model.out_speed,
             heading: self.model.heading,
