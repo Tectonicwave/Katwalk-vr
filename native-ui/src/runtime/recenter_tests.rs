@@ -1,22 +1,6 @@
 use super::*;
 
 #[test]
-fn xr_recenter_notification_is_consumed_once() {
-    let dir = std::env::temp_dir().join(format!("katwalk-recenter-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("recenter");
-
-    assert!(!take_xr_recenter(&path));
-
-    fs::write(&path, []).unwrap();
-
-    assert!(take_xr_recenter(&path));
-    assert!(!take_xr_recenter(&path));
-
-    fs::remove_dir(dir).unwrap();
-}
-
-#[test]
 fn hmd_pose_requires_live_sequence_and_finite_valid_heading() {
     let mut reader = HmdYaw::default();
     let start = Instant::now();
@@ -131,69 +115,54 @@ fn pose_reader_follows_replaced_pose_file() {
 }
 
 #[test]
-fn xr_recenter_check_is_throttled_to_period() {
-    let dir = std::env::temp_dir().join(format!(
-        "katwalk-recenter-throttle-test-{}",
-        std::process::id()
-    ));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("recenter");
+fn pose_recenter_sequence_triggers_once_and_ignores_initial_or_reset_value() {
     let start = Instant::now();
-    let mut session = SensorSession::new();
-    fs::write(&path, []).unwrap();
-    assert!(session.runtime_recenter_request(false, Some(10.0), &path, start));
-    fs::write(&path, []).unwrap();
-    assert!(!session.runtime_recenter_request(
-        false,
-        Some(10.0),
-        &path,
-        start + RECENTER_CHECK_PERIOD - Duration::from_millis(1)
-    ));
-    assert!(path.exists());
-    assert!(session.runtime_recenter_request(
-        false,
-        Some(10.0),
-        &path,
-        start + RECENTER_CHECK_PERIOD
-    ));
-    assert!(!path.exists());
-    fs::remove_dir_all(dir).unwrap();
+    let frame = |seq: u32, recenter: u32| {
+        let mut bytes = [0u8; POSE_FRAME_BYTES];
+        bytes[0..4].copy_from_slice(&seq.to_le_bytes());
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[160..164].copy_from_slice(&32f32.to_le_bytes());
+        bytes[164..168].copy_from_slice(&recenter.to_le_bytes());
+        bytes
+    };
+    let mut reader = HmdYaw::default();
+    reader.observe(&frame(1, 5), start);
+    reader.observe(&frame(2, 5), start + Duration::from_millis(10));
+    assert!(!reader.take_recenter());
+    reader.observe(&frame(3, 6), start + Duration::from_millis(20));
+    assert!(reader.take_recenter());
+    assert!(!reader.take_recenter());
+    reader.observe(&frame(4, 6), start + Duration::from_millis(30));
+    assert!(!reader.take_recenter());
+    reader.observe(&frame(5, 0), start + Duration::from_millis(40));
+    assert!(!reader.take_recenter());
+    reader.observe(&frame(6, 1), start + Duration::from_millis(50));
+    assert!(reader.take_recenter());
 }
 
 #[test]
 fn xr_recenter_is_preserved_while_muted_or_without_hmd() {
-    let dir = std::env::temp_dir().join(format!(
-        "katwalk-recenter-preserve-test-{}",
-        std::process::id()
-    ));
-    fs::create_dir(&dir).unwrap();
-    let path = dir.join("recenter");
-    fs::write(&path, []).unwrap();
     let mut session = SensorSession::new();
     let ui = AtomicBool::new(false);
-    let now = Instant::now();
-    assert!(!session.runtime_recenter_request(true, Some(15.0), &path, now));
-    assert!(path.exists());
-    assert!(!session.runtime_recenter_request(false, None, &path, now));
-    assert!(path.exists());
-    let runtime_recenter = session.runtime_recenter_request(false, Some(15.0), &path, now);
+    session.hmd_reader.openxr.recenter_pending = true;
+    assert!(!session.runtime_recenter_request(true, Some(15.0)));
+    assert!(session.hmd_reader.openxr.recenter_pending);
+    assert!(!session.runtime_recenter_request(false, None));
+    assert!(session.hmd_reader.openxr.recenter_pending);
+    let runtime_recenter = session.runtime_recenter_request(false, Some(15.0));
     assert!(runtime_recenter);
-    assert!(!path.exists());
+    assert!(!session.hmd_reader.openxr.recenter_pending);
     assert!(session.apply_recenter(false, false, Some(15.0), &ui, runtime_recenter));
     assert_eq!(session.model.recenter_seq, 1);
 
     session.replay_mode = true;
     session.replay_xr_recenter = true;
-    fs::write(&path, []).unwrap();
-    assert!(!session.runtime_recenter_request(true, Some(15.0), &path, now));
+    assert!(!session.runtime_recenter_request(true, Some(15.0)));
     assert!(session.replay_xr_recenter);
-    assert!(!session.runtime_recenter_request(false, None, &path, now));
+    assert!(!session.runtime_recenter_request(false, None));
     assert!(session.replay_xr_recenter);
-    assert!(session.runtime_recenter_request(false, Some(15.0), &path, now));
+    assert!(session.runtime_recenter_request(false, Some(15.0)));
     assert!(!session.replay_xr_recenter);
-    assert!(path.exists());
-
-    fs::remove_dir_all(dir).unwrap();
 }
 
 fn write_pose(path: &Path, seq: u32) {
@@ -301,28 +270,6 @@ fn pose_reader_detects_deleted_and_recreated_file() {
         reader.poll_paths(&path, &missing, now + Duration::from_millis(800)),
         Some(4.0)
     );
-    fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
-fn xr_recenter_rejects_untrusted_files() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = std::env::temp_dir().join(format!("katwalk-recenter-trust-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    create_shared_dir(&root).unwrap();
-    let path = root.join("recenter");
-    fs::write(&path, []).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(!take_xr_recenter(&path));
-    assert!(path.exists());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    let target = root.join("target");
-    fs::write(&target, []).unwrap();
-    fs::remove_file(&path).unwrap();
-    std::os::unix::fs::symlink(&target, &path).unwrap();
-    assert!(!take_xr_recenter(&path));
-    assert!(path.exists());
     fs::remove_dir_all(&root).unwrap();
 }
 

@@ -51,8 +51,6 @@ constexpr auto kInitCommandInterval = 50ms;
 constexpr auto kReceiverSettleTime = 3500ms;
 constexpr auto kSleepToStopInterval = 100ms;
 constexpr auto kReceiverQuietTime = 5s;
-constexpr auto kRecenterCheckInterval = 200ms;
-constexpr auto kRecenterRequestMaxAge = 2s;
 constexpr auto kReceiverPollInterval = 1s;
 constexpr auto kSeatKeepaliveInterval = 300ms;
 // Bound the reports consumed per poll wake so one wakeup cannot starve the
@@ -504,7 +502,6 @@ class Receiver {
     void stream_receiver(UniqueFd& receiver_fd, UniqueFd& seat_fd, UniqueFd& arm_fd) {
         auto last_poll = Clock::time_point{};
         auto last_keepalive = Clock::time_point{};
-        auto last_recenter_check = Clock::time_point{};
         last_body_.reset();
         left_shoe_.last_sample.reset();
         right_shoe_.last_sample.reset();
@@ -520,8 +517,6 @@ class Receiver {
                 const auto status = waiting_status(now);
                 publish_waiting_if_changed(status, now);
             }
-
-            check_recenter_request(now, last_recenter_check, inputs_ready);
 
             if (now - last_poll >= kReceiverPollInterval) {
                 checked_write_command(receiver_fd.get(), vibration_protocol::poll_command(), "poll KATVR receiver");
@@ -593,27 +588,6 @@ class Receiver {
                     decoder.parse(std::span(bytes.data(), static_cast<std::size_t>(count_read)),
                                   recorder_.recording());
                 process_frame(frame, sample_now);
-            }
-        }
-    }
-
-    void check_recenter_request(Clock::time_point now, Clock::time_point& last_check,
-                                bool inputs_ready) {
-        if (now - last_check >= kRecenterCheckInterval) {
-            last_check = now;
-            std::error_code ec;
-            const fs::path flag("/tmp/katwalk/recenter");
-
-            struct stat recenter_info{};
-            if (::lstat(flag.c_str(), &recenter_info) == 0 &&
-                safety::owned_shared_file(recenter_info)) {
-                const auto stamp = fs::last_write_time(flag, ec);
-                const auto age = fs::file_time_type::clock::now() - stamp;
-                const bool recent = !ec && age >= fs::file_time_type::duration::zero() &&
-                                    age <= kRecenterRequestMaxAge;
-
-                if ((!recent || inputs_ready) && fs::remove(flag, ec) && !ec && recent)
-                    recenter_pending_ = true;
             }
         }
     }
@@ -811,6 +785,10 @@ class Receiver {
             const auto openvr_yaw = hmd_openvr_->poll(sample_now);
             if (!hmd_yaw_)
                 hmd_yaw_ = openvr_yaw;
+            const bool primary_recenter = hmd_->take_recenter();
+            const bool fallback_recenter = hmd_openvr_->take_recenter();
+            if (primary_recenter || fallback_recenter)
+                recenter_pending_ = true;
         }
 
         if (frame.recenter || (recenter_pending_ && hmd_yaw_)) {

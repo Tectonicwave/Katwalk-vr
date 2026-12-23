@@ -236,6 +236,7 @@ class HmdYaw {
     bool start();
     std::optional<double>
     poll(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    bool take_recenter();
     void stop();
 
   private:
@@ -246,6 +247,8 @@ class HmdYaw {
     safety::UniqueFd fd_;
     std::optional<double> yaw_;
     std::optional<std::uint32_t> last_sequence_;
+    std::optional<std::uint32_t> last_recenter_seq_;
+    bool recenter_pending_{false};
     std::chrono::steady_clock::time_point last_change_{};
     std::chrono::steady_clock::time_point next_try_{};
     std::chrono::steady_clock::time_point next_identity_check_{};

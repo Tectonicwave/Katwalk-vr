@@ -287,26 +287,6 @@ void reportInjectedMovement(const XrActionStateGetInfo& action_info, XrBool32& c
 std::atomic<uint32_t> g_recenterSeq{0}; // bumped on runtime recenter; published via katwalk/poses
 
 void requestRecenter() {
-    if (!kat::safety::ensure_owned_directory("/tmp/katwalk")) {
-        layer_log("recenter request: shared runtime directory is not owned by this user");
-        return;
-    }
-    kat::safety::UniqueFd fd(::open("/tmp/katwalk/recenter",
-                                    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644));
-    if (!fd) {
-        layer_log("recenter request failed to open command file");
-        return;
-    }
-
-    ssize_t written;
-    do {
-        written = ::write(fd.get(), "1", 1);
-    } while (written < 0 && errno == EINTR);
-    if (written != 1) {
-        layer_log("recenter request failed to write command file");
-        return;
-    }
-
     g_recenterSeq.fetch_add(1, std::memory_order_relaxed);
     layer_log("recenter requested (OpenXR reference space changed)");
 }
