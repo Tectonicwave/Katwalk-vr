@@ -18,6 +18,8 @@ const INPUT_BUTTON_BYTES: std::ops::Range<usize> = 8..12;
 const INPUT_SEQUENCE_BYTES: std::ops::Range<usize> = 12..16;
 const GAMEPAD_ROUTE_FLAG: u32 = 1u32 << 31;
 const NEUTRAL_RETRY_PERIOD: Duration = Duration::from_millis(16);
+const OUTPUT_RETRY_PERIOD: Duration = Duration::from_millis(250);
+const OUTPUT_IDENTITY_PERIOD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MotionTarget {
@@ -74,21 +76,23 @@ pub(super) struct StickOutput {
 
 impl StickOutput {
     pub(super) fn new() -> Self {
-        let mut files = Self::open_output_files();
-
+        let mailbox = Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new()));
+        let rate = Arc::new(AtomicU16::new(0));
         let route_flags = match std::env::var("KATWALK_OUTPUT_MODE") {
             Ok(mode) if mode == "gamepad" => GAMEPAD_ROUTE_FLAG,
             Ok(mode) if mode == "vr" => 0,
             Err(std::env::VarError::NotPresent) => 0,
             _ => {
                 eprintln!("Invalid KATWALK_OUTPUT_MODE; movement output disabled");
-                files.clear();
 
-                0
+                return Self {
+                    mailbox,
+                    rate,
+                    worker: None,
+                };
             }
         };
-        let mailbox = Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new()));
-        let rate = Arc::new(AtomicU16::new(0));
+        let files = OutputFiles::new(Self::output_paths());
         let worker_mailbox = Arc::clone(&mailbox);
         let worker_rate = Arc::clone(&rate);
         let worker = thread::Builder::new()
@@ -103,7 +107,7 @@ impl StickOutput {
         }
     }
 
-    fn open_output_files() -> Vec<(File, bool)> {
+    fn output_paths() -> Vec<PathBuf> {
         let mut paths = Vec::new();
 
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -113,23 +117,8 @@ impl StickOutput {
         paths.push(PathBuf::from("/tmp/katwalk/input"));
         paths.sort();
         paths.dedup();
-        let mut files = Vec::new();
 
-        for path in paths {
-            if let Some(parent) = path.parent()
-                && let Err(error) = fs::create_dir_all(parent)
-            {
-                eprintln!("Movement output directory {}: {error}", parent.display());
-
-                continue;
-            }
-            match Self::open_output_file(&path) {
-                Ok(file) => files.push((file, false)),
-                Err(error) => eprintln!("Movement output {}: {error}", path.display()),
-            }
-        }
-
-        files
+        paths
     }
 
     pub(super) fn open_output_file(path: &Path) -> std::io::Result<File> {
@@ -154,6 +143,7 @@ impl StickOutput {
         }
 
         file.set_len(INPUT_FRAME_BYTES as u64)?;
+        Self::write_frame_once(&file, &[0u8; INPUT_FRAME_BYTES])?;
 
         Ok(file)
     }
@@ -212,44 +202,6 @@ impl StickOutput {
         Ok(())
     }
 
-    fn write_frame(
-        files: &mut [(File, bool)],
-        x: f64,
-        y: f64,
-        sprint: bool,
-        sequence: u32,
-        route_flags: u32,
-    ) -> bool {
-        let buttons: u32 = route_flags | u32::from(sprint);
-        let mut frame = [0u8; INPUT_FRAME_BYTES];
-        frame[INPUT_X_BYTES].copy_from_slice(&(x as f32).to_le_bytes());
-        frame[INPUT_Y_BYTES].copy_from_slice(&(y as f32).to_le_bytes());
-        frame[INPUT_BUTTON_BYTES].copy_from_slice(&buttons.to_le_bytes());
-        frame[INPUT_SEQUENCE_BYTES].copy_from_slice(&sequence.to_le_bytes());
-        let mut all_written = !files.is_empty();
-
-        for (file, had_error) in files {
-            match Self::write_frame_once(file, &frame) {
-                Ok(()) => {
-                    if *had_error {
-                        eprintln!("Movement output recovered");
-                    }
-
-                    *had_error = false;
-                }
-                Err(error) => {
-                    all_written = false;
-                    if !*had_error {
-                        eprintln!("Movement output write: {error}");
-                    }
-
-                    *had_error = true;
-                }
-            }
-        }
-
-        all_written
-    }
 
     fn next_refresh_deadline(
         mut next_refresh: Instant,
@@ -277,17 +229,13 @@ impl StickOutput {
     }
 
     pub(super) fn deliver(
-        mut files: Vec<(File, bool)>,
+        mut files: OutputFiles,
         mailbox: Arc<(Mutex<OutputMailbox>, Condvar)>,
         rate: Arc<AtomicU16>,
         route_flags: u32,
     ) {
-        if files.is_empty() {
-            rate.store(0, Ordering::Release);
-            return;
-        }
         Self::deliver_with(mailbox, rate, |x, y, sprint, sequence| {
-            Self::write_frame(&mut files, x, y, sprint, sequence, route_flags)
+            files.write(x, y, sprint, sequence, route_flags)
         });
     }
 
@@ -413,6 +361,134 @@ impl StickOutput {
     }
 }
 
+struct OutputRoute {
+    path: PathBuf,
+    file: Option<File>,
+    had_error: bool,
+    next_open: Instant,
+    next_identity_check: Instant,
+}
+
+impl OutputRoute {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            had_error: false,
+            next_open: Instant::now(),
+            next_identity_check: Instant::now(),
+        }
+    }
+
+    fn refresh(&mut self, now: Instant) {
+        if now >= self.next_identity_check
+            && let Some(file) = &self.file
+        {
+            self.next_identity_check = now + OUTPUT_IDENTITY_PERIOD;
+            let same_file = file.metadata().ok().is_some_and(|opened| {
+                fs::symlink_metadata(&self.path).ok().is_some_and(|path| {
+                    path.dev() == opened.dev() && path.ino() == opened.ino()
+                })
+            });
+            if !same_file {
+                self.file = None;
+            }
+        }
+        if self.file.is_none() && now >= self.next_open {
+            if let Some(parent) = self.path.parent()
+                && let Err(error) = fs::create_dir_all(parent)
+            {
+                if !self.had_error {
+                    eprintln!("Movement output directory {}: {error}", parent.display());
+                    self.had_error = true;
+                }
+                self.next_open = now + OUTPUT_RETRY_PERIOD;
+
+                return;
+            }
+            match StickOutput::open_output_file(&self.path) {
+                Ok(file) => self.file = Some(file),
+                Err(error) => {
+                    if !self.had_error {
+                        eprintln!("Movement output {}: {error}", self.path.display());
+                        self.had_error = true;
+                    }
+                    self.next_open = now + OUTPUT_RETRY_PERIOD;
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct OutputFiles {
+    routes: Vec<OutputRoute>,
+}
+
+impl OutputFiles {
+    pub(super) fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            routes: paths.into_iter().map(OutputRoute::new).collect(),
+        }
+    }
+
+    fn write(&mut self, x: f64, y: f64, sprint: bool, sequence: u32, route_flags: u32) -> bool {
+        self.write_at(
+            Instant::now(),
+            x,
+            y,
+            sprint,
+            sequence,
+            route_flags,
+        )
+    }
+
+    fn write_at(
+        &mut self,
+        now: Instant,
+        x: f64,
+        y: f64,
+        sprint: bool,
+        sequence: u32,
+        route_flags: u32,
+    ) -> bool {
+        let buttons: u32 = route_flags | u32::from(sprint);
+        let mut frame = [0u8; INPUT_FRAME_BYTES];
+        frame[INPUT_X_BYTES].copy_from_slice(&(x as f32).to_le_bytes());
+        frame[INPUT_Y_BYTES].copy_from_slice(&(y as f32).to_le_bytes());
+        frame[INPUT_BUTTON_BYTES].copy_from_slice(&buttons.to_le_bytes());
+        frame[INPUT_SEQUENCE_BYTES].copy_from_slice(&sequence.to_le_bytes());
+        let mut all_written = !self.routes.is_empty();
+
+        for route in &mut self.routes {
+            route.refresh(now);
+            let Some(file) = route.file.as_ref() else {
+                all_written = false;
+
+                continue;
+            };
+            match StickOutput::write_frame_once(file, &frame) {
+                Ok(()) => {
+                    if route.had_error {
+                        eprintln!("Movement output recovered");
+                    }
+                    route.had_error = false;
+                }
+                Err(error) => {
+                    all_written = false;
+                    if !route.had_error {
+                        eprintln!("Movement output write: {error}");
+                    }
+                    route.had_error = true;
+                    route.file = None;
+                    route.next_open = now + OUTPUT_RETRY_PERIOD;
+                }
+            }
+        }
+
+        all_written
+    }
+}
+
 impl Drop for StickOutput {
     fn drop(&mut self) {
         let (lock, wake) = &*self.mailbox;
@@ -482,6 +558,107 @@ mod neutral_barrier_tests {
 
     fn next_frame(rx: &mpsc::Receiver<Frame>) -> Frame {
         rx.recv_timeout(Duration::from_secs(2)).unwrap()
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("katwalk-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn opening_existing_movement_output_starts_neutral() {
+        let dir = temp_dir("output-open-neutral");
+        let path = dir.join("input");
+        fs::write(&path, [0xffu8; INPUT_FRAME_BYTES]).unwrap();
+        let file = StickOutput::open_output_file(&path).unwrap();
+        let mut bytes = [0xffu8; INPUT_FRAME_BYTES];
+        assert_eq!(file.read_at(&mut bytes, 0).unwrap(), INPUT_FRAME_BYTES);
+        assert_eq!(bytes, [0u8; INPUT_FRAME_BYTES]);
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn output_files_recreate_deleted_and_replaced_paths() {
+        let dir = temp_dir("output-route-reopen");
+        let path = dir.join("input");
+        let mut files = OutputFiles::new(vec![path.clone()]);
+        let start = Instant::now();
+        assert!(files.write_at(start, 0.5, 0.0, false, 1, 0));
+        let read = |path: &Path| {
+            let mut frame = [0u8; INPUT_FRAME_BYTES];
+            File::open(path).unwrap().read_at(&mut frame, 0).unwrap();
+            frame
+        };
+        assert_eq!(
+            f32::from_le_bytes(read(&path)[0..4].try_into().unwrap()),
+            0.5
+        );
+
+        fs::remove_file(&path).unwrap();
+        assert!(files.write_at(
+            start + OUTPUT_IDENTITY_PERIOD * 2,
+            0.25,
+            0.0,
+            false,
+            2,
+            0
+        ));
+        assert_eq!(
+            f32::from_le_bytes(read(&path)[0..4].try_into().unwrap()),
+            0.25
+        );
+
+        let replacement = dir.join("replacement");
+        fs::File::create(&replacement).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let moved = files.write_at(
+            start + OUTPUT_IDENTITY_PERIOD * 4,
+            0.75,
+            0.0,
+            false,
+            3,
+            0
+        );
+        assert!(moved);
+        assert_eq!(
+            f32::from_le_bytes(read(&path)[0..4].try_into().unwrap()),
+            0.75
+        );
+        drop(files);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn output_files_retry_after_unavailable_path() {
+        let dir = temp_dir("output-route-retry");
+        let parent = dir.join("nested");
+        let path = parent.join("input");
+        fs::write(&parent, b"blocker").unwrap();
+        let mut files = OutputFiles::new(vec![path.clone()]);
+        let start = Instant::now();
+        assert!(!files.write_at(start, 0.3, 0.0, false, 1, 0));
+        assert!(!path.exists());
+        // Retries before the throttle window also fail without side effects.
+        assert!(!files.write_at(start + Duration::from_millis(1), 0.3, 0.0, false, 2, 0));
+        fs::remove_file(&parent).unwrap();
+        assert!(files.write_at(
+            start + OUTPUT_RETRY_PERIOD + Duration::from_millis(1),
+            0.4,
+            0.0,
+            false,
+            3,
+            0
+        ));
+        let mut frame = [0u8; INPUT_FRAME_BYTES];
+        File::open(&path)
+            .unwrap()
+            .read_at(&mut frame, 0)
+            .unwrap();
+        assert_eq!(f32::from_le_bytes(frame[0..4].try_into().unwrap()), 0.4);
+        drop(files);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
