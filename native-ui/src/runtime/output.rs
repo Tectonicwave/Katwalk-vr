@@ -130,9 +130,7 @@ impl StickOutput {
             .open(path)?;
         let metadata = file.metadata()?;
 
-        // SAFETY: geteuid takes no arguments and does not dereference memory.
-        let euid = unsafe { libc::geteuid() };
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != euid {
+        if !super::owned_regular_file(&metadata) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "movement output must be a regular, singly linked file owned by this user",
@@ -236,7 +234,7 @@ impl StickOutput {
         route_flags: u32,
     ) {
         Self::deliver_with(mailbox, rate, |x, y, sprint, sequence| {
-            files.write(x, y, sprint, sequence, route_flags)
+            files.write_at(Instant::now(), x, y, sprint, sequence, route_flags)
         });
     }
 
@@ -430,10 +428,6 @@ impl OutputFiles {
         Self {
             routes: paths.into_iter().map(OutputRoute::new).collect(),
         }
-    }
-
-    fn write(&mut self, x: f64, y: f64, sprint: bool, sequence: u32, route_flags: u32) -> bool {
-        self.write_at(Instant::now(), x, y, sprint, sequence, route_flags)
     }
 
     fn write_at(

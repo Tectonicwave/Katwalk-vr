@@ -35,6 +35,7 @@ static_assert(sizeof(KatPoses) == 168, "KatPoses layout drifted");
 
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -102,6 +103,22 @@ void layer_log(const std::string& msg) {
         std::fprintf(f.get(), "%s\n", msg.c_str());
         std::fflush(f.get());
     }
+}
+
+void layer_logf(std::size_t capacity, const char* format, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+void layer_logf(std::size_t capacity, const char* format, ...) {
+    char message[256];
+    const std::size_t limit = capacity < sizeof message ? capacity : sizeof message;
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(message, limit, format, args);
+    va_end(args);
+    layer_log(message);
 }
 
 kat::WalkInput& walkInput() {
@@ -411,11 +428,6 @@ struct HudCfg {
 
 HudCfg g_cfg;
 
-// Preserve the configuration's existing zero/nonzero hand selection.
-int anchor_hand_index() {
-    return g_cfg.hand ? right_hand : left_hand;
-}
-
 int pointing_hand_index() {
     return g_cfg.hand ? left_hand : right_hand;
 }
@@ -495,13 +507,10 @@ void loadCfg() {
     }
 
     g_cfg = c;
-    char m[160];
-    std::snprintf(m, sizeof m,
-                  "HUD: conf reloaded  hand=%d off=%.3f,%.3f,%.3f rot=%.0f,%.0f,%.0f w=%.2f "
+    layer_logf(160, "HUD: conf reloaded  hand=%d off=%.3f,%.3f,%.3f rot=%.0f,%.0f,%.0f w=%.2f "
                   "face=%.2f/%.2f always=%d",
                   c.hand, c.off[0], c.off[1], c.off[2], c.rotdeg[0], c.rotdeg[1], c.rotdeg[2],
                   c.width, c.faceShow, c.faceHide, c.always);
-    layer_log(m);
 }
 
 XrQuaternionf qmul(const XrQuaternionf& a, const XrQuaternionf& b) {
@@ -659,10 +668,8 @@ void writeConfPose(const XrVector3f& off, float rx, float ry, float rz) {
     struct stat st{}; // swallow our own rewrite so loadCfg doesn't re-log it
     if (::stat(confPath(), &st) == 0)
         g_cfgMtime = st.st_mtime;
-    char m[128];
-    std::snprintf(m, sizeof m, "HUD: drag saved  offset=%.3f,%.3f,%.3f rot=%.0f,%.0f,%.0f", off.x,
+    layer_logf(128, "HUD: drag saved  offset=%.3f,%.3f,%.3f rot=%.0f,%.0f,%.0f", off.x,
                   off.y, off.z, rx, ry, rz);
-    layer_log(m);
 }
 
 static inline int iabs(int v) {
@@ -846,11 +853,8 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
     nsb.suggestedBindings = v.data();
     XrResult res = g.nextSuggest(instance, &nsb);
     if (XR_FAILED(res)) {
-        char m[160];
-        std::snprintf(m, sizeof m,
-                      "HUD: suggest with buttons REJECTED for %s (res=%d) - retrying poses-only",
+        layer_logf(160, "HUD: suggest with buttons REJECTED for %s (res=%d) - retrying poses-only",
                       prof, (int)res);
-        layer_log(m);
             v.assign(sb->suggestedBindings, sb->suggestedBindings + sb->countSuggestedBindings);
         v.insert(v.end(), poses.begin(), poses.end());
         nsb.countSuggestedBindings = (uint32_t)v.size();
@@ -861,9 +865,7 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
             res = g.nextSuggest(instance, sb);
         }
     } else {
-        char m[128];
-        std::snprintf(m, sizeof m, "HUD: bindings accepted for %s", prof);
-        layer_log(m);
+        layer_logf(128, "HUD: bindings accepted for %s", prof);
     }
 
     return res;
@@ -1061,11 +1063,8 @@ bool releaseAcquiredSwapchainImage() noexcept {
         waitInfo.timeout = XR_INFINITE_DURATION;
         const XrResult waited = g.nextWaitImage(g_h.swapchain, &waitInfo);
         if (XR_FAILED(waited)) {
-            char message[128];
-            std::snprintf(message, sizeof(message),
-                          "HUD: retry wait for acquired swapchain image failed (%d)",
+            layer_logf(128, "HUD: retry wait for acquired swapchain image failed (%d)",
                           static_cast<int>(waited));
-            layer_log(message);
             return false;
         }
 
@@ -1075,11 +1074,8 @@ bool releaseAcquiredSwapchainImage() noexcept {
     XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     const XrResult released = g.nextReleaseImage(g_h.swapchain, &releaseInfo);
     if (XR_FAILED(released)) {
-        char message[128];
-        std::snprintf(message, sizeof(message),
-                      "HUD: release of acquired swapchain image failed (%d)",
+        layer_logf(128, "HUD: release of acquired swapchain image failed (%d)",
                       static_cast<int>(released));
-        layer_log(message);
         return false;
     }
 
@@ -1103,12 +1099,9 @@ void destroySessionState(bool failed) noexcept {
             // when determining whether submitted work is still pending/in use.
             if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
                 vk_safe = false;
-                char message[144];
-                std::snprintf(message, sizeof(message),
-                              "HUD: vkQueueWaitIdle failed during cleanup (%d); leaking owned "
+                layer_logf(144, "HUD: vkQueueWaitIdle failed during cleanup (%d); leaking owned "
                               "resources",
                               static_cast<int>(result));
-                layer_log(message);
             }
         }
     }
@@ -1119,10 +1112,8 @@ void destroySessionState(bool failed) noexcept {
         if (g.nextDestroySwapchain) {
             const XrResult result = g.nextDestroySwapchain(g_h.swapchain);
             if (XR_FAILED(result)) {
-                char message[128];
-                std::snprintf(message, sizeof(message), "HUD: xrDestroySwapchain failed (%d)",
+                layer_logf(128, "HUD: xrDestroySwapchain failed (%d)",
                               static_cast<int>(result));
-                layer_log(message);
             }
         } else
             layer_log("HUD: xrDestroySwapchain entry point unavailable");
@@ -1135,10 +1126,8 @@ void destroySessionState(bool failed) noexcept {
         if (g.nextDestroySpace) {
             const XrResult result = g.nextDestroySpace(*space);
             if (XR_FAILED(result)) {
-                char message[128];
-                std::snprintf(message, sizeof(message), "HUD: xrDestroySpace failed (%d)",
+                layer_logf(128, "HUD: xrDestroySpace failed (%d)",
                               static_cast<int>(result));
-                layer_log(message);
             }
         } else
             layer_log("HUD: xrDestroySpace entry point unavailable");
@@ -1259,10 +1248,8 @@ bool createHudSwapchain(XrSession s, bool& debug_readback) {
 
     g_h.bgra = (fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM);
     {
-        char m[160];
-        std::snprintf(m, sizeof m, "HUD: chosen swapchain format=%lld bgra=%d requested %dx%d",
+        layer_logf(160, "HUD: chosen swapchain format=%lld bgra=%d requested %dx%d",
                       (long long)fmt, (int)g_h.bgra, KATWALK_HUD_W, KATWALK_HUD_H);
-        layer_log(m);
     }
 
     XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -1316,9 +1303,7 @@ bool createHudSwapchain(XrSession s, bool& debug_readback) {
     for (size_t i = 0; i < images.size(); ++i)
         g_h.images[i] = images[i].image;
     {
-        char m[96];
-        std::snprintf(m, sizeof m, "HUD: swapchain image count=%zu", images.size());
-        layer_log(m);
+        layer_logf(96, "HUD: swapchain image count=%zu", images.size());
     }
 
     return true;
@@ -1475,20 +1460,9 @@ QueueOperationResult uploadTo(VkImage img) {
     if (idle == VK_ERROR_DEVICE_LOST)
         return QueueOperationResult::safe_failure;
 
-    char message[128];
-    std::snprintf(message, sizeof(message),
-                  "HUD: upload queue did not reach idle (%d); staging use is not yet safe",
+    layer_logf(128, "HUD: upload queue did not reach idle (%d); staging use is not yet safe",
                   static_cast<int>(idle));
-    layer_log(message);
-
     return QueueOperationResult::pending_failure;
-}
-
-// Host-shared runtime directory
-std::string hudDir() {
-    (void)kat::safety::ensure_owned_directory("/tmp/katwalk");
-
-    return "/tmp/katwalk";
 }
 
 kat::HudFrameReader g_hudReader{"/tmp/katwalk/hud"};
@@ -1634,7 +1608,8 @@ QueueOperationResult saveReadbackPixels() {
 
     bool written = false;
     try {
-        written = writePPM(hudDir() + "/hud-gpu.ppm", static_cast<const uint8_t*>(map),
+        (void)kat::safety::ensure_owned_directory("/tmp/katwalk");
+        written = writePPM("/tmp/katwalk/hud-gpu.ppm", static_cast<const uint8_t*>(map),
                            KATWALK_HUD_W, KATWALK_HUD_H, g_h.bgra);
     } catch (...) {
         g_h.vk.UnmapMemory(g_h.vkDevice, g_h.readbackMem);
@@ -1703,11 +1678,8 @@ QueueOperationResult readbackDump(VkImage img) {
         return QueueOperationResult::safe_failure;
 
     if (idle != VK_SUCCESS) {
-        char message[128];
-        std::snprintf(message, sizeof(message),
-                      "HUD: readback queue did not reach idle (%d); retaining acquired image",
+        layer_logf(128, "HUD: readback queue did not reach idle (%d); retaining acquired image",
                       static_cast<int>(idle));
-        layer_log(message);
         return QueueOperationResult::pending_failure;
     }
 
@@ -1934,11 +1906,8 @@ void updateLaser(XrSession s, XrTime displayTime, const XrPosef& panelW, bool an
     g_hand.lastSqz = sqz;
     static uint32_t ldbg = 0; // 1/s: is the ray/button pipeline alive at all?
     if ((ldbg++ % diagnostic_interval_frames) == 0) {
-        char m[128];
-        std::snprintf(m, sizeof m,
-                      "HUD: laser aim_ok=1 on_panel=%u px=%.0f,%.0f trig=%d sqz=%d seq=%u", onPanel,
+        layer_logf(128, "HUD: laser aim_ok=1 on_panel=%u px=%.0f,%.0f trig=%d sqz=%d seq=%u", onPanel,
                       px, py, (int)trig, (int)sqz, g_laserSeq);
-        layer_log(m);
     }
 }
 
@@ -1991,14 +1960,12 @@ bool updateHudVisibility(XrSpace grip, XrTime displayTime) {
     // Periodic visibility diagnostics.
     static uint32_t dbgN = 0;
     if ((dbgN++ % diagnostic_interval_frames) == 0) {
-        char m[192];
-        std::snprintf(
-            m, sizeof m,
-            "HUD: gate flags=0x%llx tracked=%d visible=%d always=%d pos=%.2f,%.2f,%.2f syncs/s=%u",
-            (unsigned long long)loc.locationFlags, (int)tracked, (int)g_hand.visible, g_cfg.always,
-            panel.position.x, panel.position.y, panel.position.z,
-            g_syncCalls.exchange(0, std::memory_order_relaxed));
-        layer_log(m);
+        layer_logf(192,
+                   "HUD: gate flags=0x%llx tracked=%d visible=%d always=%d pos=%.2f,%.2f,%.2f "
+                   "syncs/s=%u",
+                   (unsigned long long)loc.locationFlags, (int)tracked, (int)g_hand.visible,
+                   g_cfg.always, panel.position.x, panel.position.y, panel.position.z,
+                   g_syncCalls.exchange(0, std::memory_order_relaxed));
     }
 
     if (!(g_hand.visible || g_cfg.always || g_hand.dragging) || (!tracked && !g_hand.dragging))
@@ -2055,20 +2022,15 @@ void makeHudQuad(const XrPosef& panelW, PreparedFrame& out) {
 
     static uint64_t submitted = 0;
     if (submitted == 0) {
-        char m[160];
-        std::snprintf(m, sizeof m,
-                      "HUD: FIRST quad returned (space=LOCAL pos %.2f %.2f %.2f size %.2fx%.2f m)",
+        layer_logf(160, "HUD: FIRST quad returned (space=LOCAL pos %.2f %.2f %.2f size %.2fx%.2f m)",
                       quad.pose.position.x, quad.pose.position.y, quad.pose.position.z,
                       quad.size.width, quad.size.height);
-        layer_log(m);
     }
 
     if ((++submitted % submission_report_frames) ==
         0) { // ~ every 5-10 s: confirms it keeps submitting
-        char m[64];
-        std::snprintf(m, sizeof m, "HUD: %llu quads submitted so far",
+        layer_logf(64, "HUD: %llu quads submitted so far",
                       (unsigned long long)submitted);
-        layer_log(m);
     }
 }
 
@@ -2130,7 +2092,7 @@ void prepareFrame(XrSession s, XrTime displayTime, PreparedFrame& out) {
     if ((g_cfgPoll++ % config_poll_frames) == 0)
         loadCfg(); // live placement tuning (~1 Hz check)
 
-    XrSpace grip = g_hand.gripSpace[anchor_hand_index()];
+    XrSpace grip = g_hand.gripSpace[g_cfg.hand ? right_hand : left_hand];
     if (!g_hand.attached || grip == XR_NULL_HANDLE || !g.nextLocateSpace)
         return;
 
@@ -2183,22 +2145,18 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(XrSession session,
         ni.layers = layers.data();
         XrResult res = g.nextEndFrame(session, &ni);
         if (dbg) {
-            char m[128];
-            std::snprintf(m, sizeof m, "HUD: endFrame app_layers=%u type0=%d + quad -> res=%d",
+            layer_logf(128, "HUD: endFrame app_layers=%u type0=%d + quad -> res=%d",
                           frameEndInfo->layerCount,
                           frameEndInfo->layerCount ? (int)frameEndInfo->layers[0]->type : -1,
                           (int)res);
-            layer_log(m);
         }
 
         return res;
     }
 
     if (dbg && frameEndInfo) {
-        char m[128];
-        std::snprintf(m, sizeof m, "HUD: endFrame app_layers=%u NO quad appended",
+        layer_logf(128, "HUD: endFrame app_layers=%u NO quad appended",
                       frameEndInfo->layerCount);
-        layer_log(m);
     }
 
     return g.nextEndFrame ? g.nextEndFrame(session, frameEndInfo) : XR_ERROR_FUNCTION_UNSUPPORTED;

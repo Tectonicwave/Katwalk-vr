@@ -25,23 +25,16 @@ template <typename Frame> class FrameOutput {
         if (file_)
             return true;
 
-        safety::UniqueFd directory(
-            ::open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         struct stat info{};
-
-        if (!directory || ::fstat(directory.get(), &info) != 0 || info.st_uid != getuid() ||
-            (info.st_mode & 0022))
+        auto directory = safety::open_owned_directory(directory_, info);
+        if (!directory)
             return false;
 
         directory_device_ = info.st_dev;
         directory_inode_ = info.st_ino;
 
-        safety::UniqueFd file(::openat(directory.get(), name_.c_str(),
-                                       O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                                       0600));
-
-        if (!file || ::fstat(file.get(), &info) != 0 || !S_ISREG(info.st_mode) ||
-            info.st_uid != getuid() || info.st_nlink != 1 || (info.st_mode & 0022))
+        auto file = safety::open_owned_shared_at(directory.get(), name_.c_str(), info);
+        if (!file)
             return false;
 
         if (info.st_size != 0 && info.st_size < static_cast<off_t>(sizeof(Frame)))
@@ -86,16 +79,16 @@ template <typename Frame> class FrameOutput {
   private:
     bool current_file() const {
         struct stat directory_info{};
-        if (::lstat(directory_.c_str(), &directory_info) != 0 || !S_ISDIR(directory_info.st_mode) ||
-            directory_info.st_uid != getuid() || (directory_info.st_mode & 0022) ||
+        if (::lstat(directory_.c_str(), &directory_info) != 0 ||
+            !safety::owned_directory(directory_info) ||
             directory_info.st_dev != directory_device_ || directory_info.st_ino != directory_inode_)
             return false;
 
         struct stat info{};
 
         return ::fstatat(directory_fd_.get(), name_.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
-               S_ISREG(info.st_mode) && info.st_dev == device_ && info.st_ino == inode_ &&
-               info.st_uid == getuid() && info.st_nlink == 1 && !(info.st_mode & 0022);
+               safety::owned_shared_file(info) && info.st_dev == device_ &&
+               info.st_ino == inode_;
     }
 
     std::string directory_;

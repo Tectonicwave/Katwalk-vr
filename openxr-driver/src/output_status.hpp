@@ -96,17 +96,13 @@ class OutputStatusWriter {
     static constexpr auto report_interval = std::chrono::milliseconds(250);
 
     bool open() {
-        kat::safety::UniqueFd dir(
-            ::open(directory_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         struct stat st{};
-        if (!dir || ::fstat(dir.get(), &st) || st.st_uid != getuid() || (st.st_mode & 0022))
+        auto dir = kat::safety::open_owned_directory(directory_, st);
+        if (!dir)
             return false;
 
-        kat::safety::UniqueFd fd(::openat(dir.get(), name_.c_str(),
-                                          O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                                          0600));
-        if (!fd || ::fstat(fd.get(), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
-            st.st_nlink != 1 || (st.st_mode & 0022))
+        auto fd = kat::safety::open_owned_shared_at(dir.get(), name_.c_str(), st);
+        if (!fd)
             return false;
 
         if (::ftruncate(fd.get(), sizeof(OutputStatus)))

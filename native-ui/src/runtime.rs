@@ -46,6 +46,8 @@ const POSE_FRAME_BYTES: usize = 168;
 const POSE_SEQUENCE_BYTES: std::ops::Range<usize> = 0..4;
 const POSE_VALID_BYTES: std::ops::Range<usize> = 4..8;
 const POSE_HMD_YAW_BYTES: std::ops::Range<usize> = 160..164;
+const POSE_OPENXR_PATH: &str = "/tmp/katwalk/poses";
+const POSE_OPENVR_PATH: &str = "/tmp/katwalk/poses_openvr";
 const POSE_STALE_AFTER: Duration = Duration::from_secs(2);
 const RECENTER_NOTIFICATION_MAX_AGE: Duration = Duration::from_secs(2);
 
@@ -307,6 +309,22 @@ impl LiveState {
         self.moving = false;
         self.sprinting = false;
         self.stick = [0.0, 0.0];
+    }
+
+    fn clear_sensor_display(&mut self, status: &str, fitness: fitness_observer::FitnessTelemetry) {
+        self.connected = false;
+        self.status = status.into();
+        self.left_ready = false;
+        self.right_ready = false;
+        self.foot_l = [0, 0];
+        self.foot_r = [0, 0];
+        self.grounded_l = false;
+        self.grounded_r = false;
+        self.fitness = fitness;
+        self.sensor_rate_hz = [0; 3];
+        self.motion_rate_hz = 0;
+        self.output_rate_hz = 0;
+        self.clear_motion_display();
     }
 
     pub fn body_relative(&self) -> Option<f64> {
@@ -954,17 +972,20 @@ impl SensorSession {
         }
     }
 
-    fn reset_channel_assignment(&mut self, file: &mut File, services: &RuntimeServices) {
-        // Discard samples from the previous channel assignment.
+    fn reset_motion_epoch(&mut self, file: &mut File, now: Instant, services: &RuntimeServices) {
+        self.fitness_observer.finish(services.fitness);
         self.sensor_rates = SensorRates::default();
         self.motion_rate = RateMeter::default();
         self.body_quat = None;
-        self.walking_haptics.suspend(file, Instant::now());
         self.left_shoe = ShoeReading::default();
         self.right_shoe = ShoeReading::default();
-        self.fitness_observer.finish(services.fitness);
+        self.walking_haptics.suspend(file, now);
         self.model.reset_motion();
         services.output.neutral();
+    }
+
+    fn reset_channel_assignment(&mut self, file: &mut File, services: &RuntimeServices) {
+        self.reset_motion_epoch(file, Instant::now(), services);
 
         if let Ok(mut c) = services.calibration.lock() {
             c.invalidate("Sensor channel assignment changed during calibration. Retry once all sensors are ready.");
@@ -1051,32 +1072,15 @@ impl SensorSession {
         }
 
         if !valid_quaternion(quat) {
-            self.walking_haptics.suspend(file, sample_now);
-            self.model.reset_motion();
-            services.output.neutral();
-            // An explicitly invalid direction ends the fusion epoch even
-            // when the next valid quaternion arrives before the timeout.
-            // Do not carry either shoe's pre-fault contact into recovery.
             self.stall = true;
-            self.left_shoe = ShoeReading::default();
-            self.right_shoe = ShoeReading::default();
-            self.fitness_observer.finish(services.fitness);
+            self.reset_motion_epoch(file, sample_now, services);
 
             if let Ok(mut live) = services.state.write() {
-                live.connected = false;
-                live.status = "Invalid direction sensor orientation".into();
+                live.clear_sensor_display(
+                    "Invalid direction sensor orientation",
+                    self.fitness_observer.telemetry(),
+                );
                 sync_haptics(&mut live, &self.walking_haptics);
-                live.left_ready = false;
-                live.right_ready = false;
-                live.foot_l = [0, 0];
-                live.foot_r = [0, 0];
-                live.grounded_l = false;
-                live.grounded_r = false;
-                live.fitness = self.fitness_observer.telemetry();
-                live.sensor_rate_hz = self.sensor_rates.snapshot(sample_now);
-                live.motion_rate_hz = 0;
-                live.output_rate_hz = 0;
-                live.clear_motion_display();
                 services.publisher.submit(&live, true);
             }
 
@@ -1101,7 +1105,11 @@ impl SensorSession {
         };
         self.model.update_at(&motion_sample, &params);
         self.motion_rate.observe(sample_now);
-        let hmd = self.hmd_reader.poll(sample_now);
+        let hmd = self.hmd_reader.poll_paths(
+            Path::new(POSE_OPENXR_PATH),
+            Path::new(POSE_OPENVR_PATH),
+            sample_now,
+        );
         // Starting calibration can race with motion processing after the
         // capture observation. Serialize the final output decision with
         // begin/cancel/finish, and keep a report muted if either check saw
@@ -1306,39 +1314,16 @@ impl SensorSession {
             && !self.stall
         {
             self.stall = true;
-            self.fitness_observer.finish(services.fitness);
+            self.reset_motion_epoch(file, now, services);
             for tracker in &mut self.battery_trackers {
                 tracker.disconnect();
             }
 
-            self.sensor_rates = SensorRates::default();
-            self.motion_rate = RateMeter::default();
-            self.body_quat = None;
-            // Resetting the rate meters can widen their freshness windows.
-            // No shoe reading from the old epoch may become fresh again.
-            self.left_shoe = ShoeReading::default();
-            self.right_shoe = ShoeReading::default();
-            self.walking_haptics.suspend(file, now);
-            self.model.reset_motion();
-            services.output.neutral();
-
             if let Ok(mut live) = services.state.write() {
-                live.connected = false;
-                live.left_ready = false;
-                live.right_ready = false;
-                live.sensor_rate_hz = [0; 3];
-                live.motion_rate_hz = 0;
-                live.output_rate_hz = 0;
-                live.grounded_l = false;
-                live.grounded_r = false;
-                live.foot_l = [0, 0];
-                live.foot_r = [0, 0];
-                live.fitness = self.fitness_observer.telemetry();
-                live.status = "Waiting for sensor signal".into();
-                live.moving = false;
-                live.sprinting = false;
-                live.speed = 0.0;
-                live.stick = [0.0, 0.0];
+                live.clear_sensor_display(
+                    "Waiting for sensor signal",
+                    self.fitness_observer.telemetry(),
+                );
                 services.publisher.submit(&live, true);
             }
         }
@@ -1449,30 +1434,30 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn trusted_shared_parent(path: &Path) -> bool {
+fn trusted_directory(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(metadata) = fs::symlink_metadata(parent) else {
-        return false;
-    };
-    if !metadata.is_dir() {
-        return false;
-    }
+    metadata.is_dir()
+        && ((metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0)
+            || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0))
+}
 
-    (metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0)
-        || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0)
+fn trusted_shared_parent(path: &Path) -> bool {
+    path.parent()
+        .and_then(|parent| fs::symlink_metadata(parent).ok())
+        .is_some_and(|metadata| trusted_directory(&metadata))
+}
+
+fn owned_regular_file(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.is_file() && metadata.nlink() == 1 && metadata.uid() == effective_uid()
 }
 
 fn trusted_shared_file(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    metadata.is_file()
-        && metadata.nlink() == 1
-        && metadata.uid() == effective_uid()
-        && metadata.mode() & 0o022 == 0
+    owned_regular_file(metadata) && metadata.mode() & 0o022 == 0
 }
 
 fn create_shared_dir(path: &Path) -> std::io::Result<()> {
@@ -1494,22 +1479,17 @@ fn create_shared_dir(path: &Path) -> std::io::Result<()> {
             "runtime directory must not be a symlink or non-directory",
         ));
     }
-    if metadata.uid() == effective_uid() {
-        if metadata.mode() & 0o022 != 0 {
-            let mode = metadata.mode() & 0o777 & !0o022;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-        }
-
-        return Ok(());
-    }
-    if metadata.uid() == 0 && metadata.mode() & 0o1000 != 0 {
-        return Ok(());
+    if metadata.uid() == effective_uid() && metadata.mode() & 0o022 != 0 {
+        let mode = metadata.mode() & 0o777 & !0o022;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    } else if !trusted_directory(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "runtime directory must be owned by this user",
+        ));
     }
 
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "runtime directory must be owned by this user",
-    ))
+    Ok(())
 }
 
 fn publish_state(path: &Path, live: &LiveState) -> std::io::Result<()> {
@@ -2315,14 +2295,6 @@ struct VrPoseReaders {
 }
 
 impl VrPoseReaders {
-    fn poll(&mut self, now: Instant) -> Option<f32> {
-        self.poll_paths(
-            Path::new("/tmp/katwalk/poses"),
-            Path::new("/tmp/katwalk/poses_openvr"),
-            now,
-        )
-    }
-
     fn poll_paths(&mut self, openxr: &Path, openvr: &Path, now: Instant) -> Option<f32> {
         self.openxr
             .poll_path(openxr, now)
