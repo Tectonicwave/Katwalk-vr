@@ -124,7 +124,7 @@ fn perf_report() {
         games: &[],
         calibration: &calibration,
         output: &output,
-        publisher: &publisher,
+        publisher: Some(&publisher),
         fitness: None,
     };
     let optical_reading = crate::sensors::OpticalReading {

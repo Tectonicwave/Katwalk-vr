@@ -316,7 +316,7 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
         games: &[],
         calibration: &calibration,
         output: &output,
-        publisher: &publisher,
+        publisher: Some(&publisher),
         fitness: None,
     };
 
@@ -387,7 +387,12 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
 
     state.write().unwrap().game_appid = Some("test-game".into());
     state.write().unwrap().params.speed_multiplier = 1.25;
-    session.disconnect(&mut file, "fixture read error", &services);
+    session.disconnect(
+        &mut file,
+        "fixture read error",
+        last_body + Duration::from_millis(10),
+        &services,
+    );
     assert_eq!(session.batteries, [None; 3]);
     assert_eq!(session.direction_firmware, None);
     assert_eq!(session.model.recenter_seq, 1);
@@ -477,7 +482,7 @@ fn invalid_quaternion_ends_shoe_epoch_before_direction_recovery() {
         games: &[],
         calibration: &calibration,
         output: &output,
-        publisher: &publisher,
+        publisher: Some(&publisher),
         fitness: None,
     };
     let mut session = SensorSession::new();
@@ -636,7 +641,7 @@ fn direction_timeout_does_not_readmit_pre_stall_shoes_to_calibration() {
         games: &[],
         calibration: &calibration,
         output: &output,
-        publisher: &publisher,
+        publisher: Some(&publisher),
         fitness: None,
     };
 
@@ -1212,7 +1217,7 @@ impl SessionFixture {
             games: &[],
             calibration: &self.calibration,
             output: &self.output,
-            publisher: self.publisher.as_ref().unwrap(),
+            publisher: self.publisher.as_ref(),
             fitness: None,
         }
     }
@@ -1513,22 +1518,24 @@ mod invariant_properties {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             }
             let mut session = SensorSession::new();
+            session.replay_xr_recenter = file_present;
             let flag = AtomicBool::new(ui);
-            let applied = session.apply_recenter(physical, muted, hmd, &flag, &path);
-            let expected = !muted && (physical || ui || (file_present && hmd.is_some()));
+            let runtime_recenter = session.runtime_recenter_request(muted, hmd, &path);
+            let expected_runtime = file_present && !muted && hmd.is_some();
+            prop_assert_eq!(runtime_recenter, expected_runtime);
+            prop_assert_eq!(
+                session.replay_xr_recenter,
+                file_present && !expected_runtime
+            );
+            let applied =
+                session.apply_recenter(physical, muted, hmd, &flag, runtime_recenter);
+            let expected = !muted && (physical || ui || expected_runtime);
             prop_assert_eq!(applied, expected);
             prop_assert_eq!(session.model.recenter_seq, u32::from(expected));
             if muted {
                 prop_assert_eq!(flag.load(Ordering::Acquire), ui);
             } else {
                 prop_assert!(!flag.load(Ordering::Acquire));
-            }
-            let consumes_file = !muted && hmd.is_some();
-            if file_present {
-                prop_assert_eq!(path.exists(), !consumes_file);
-                if path.exists() {
-                    fs::remove_file(&path).unwrap();
-                }
             }
         }
 

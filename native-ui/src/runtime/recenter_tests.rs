@@ -141,13 +141,16 @@ fn xr_recenter_is_preserved_while_muted_or_without_hmd() {
     fs::write(&path, []).unwrap();
     let mut session = SensorSession::new();
     let ui = AtomicBool::new(false);
+    session.replay_xr_recenter = true;
 
-    assert!(!session.apply_recenter(false, true, Some(15.0), &ui, &path));
-    assert!(path.exists());
-    assert!(!session.apply_recenter(false, false, None, &ui, &path));
-    assert!(path.exists());
-    assert!(session.apply_recenter(false, false, Some(15.0), &ui, &path));
-    assert!(!path.exists());
+    assert!(!session.runtime_recenter_request(true, Some(15.0), &path));
+    assert!(session.replay_xr_recenter);
+    assert!(!session.runtime_recenter_request(false, None, &path));
+    assert!(session.replay_xr_recenter);
+    let runtime_recenter = session.runtime_recenter_request(false, Some(15.0), &path);
+    assert!(runtime_recenter);
+    assert!(!session.replay_xr_recenter);
+    assert!(session.apply_recenter(false, false, Some(15.0), &ui, runtime_recenter));
     assert_eq!(session.model.recenter_seq, 1);
 
     fs::remove_dir_all(dir).unwrap();

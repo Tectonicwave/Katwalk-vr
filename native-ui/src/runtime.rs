@@ -1,8 +1,9 @@
 pub(crate) mod fitness_observer;
 mod output;
+pub(crate) mod replay;
 #[cfg(test)]
 use output::OutputMailbox;
-use output::{MotionTarget, StickOutput};
+use output::{MotionOutput, MotionTarget, StickOutput};
 pub(crate) mod movement;
 use movement::Model;
 
@@ -439,7 +440,7 @@ fn run(
         games: &games,
         calibration: &calibration,
         output: &output,
-        publisher: &publisher,
+        publisher: Some(&publisher),
         fitness: Some(&fitness),
     };
 
@@ -492,7 +493,7 @@ fn run(
             Ok(ControlFlow::Break(())) => continue,
             Ok(ControlFlow::Continue(())) => {}
             Err(reason) => {
-                sensors.disconnect(file, &reason, &services);
+                sensors.disconnect(file, &reason, Instant::now(), &services);
                 reader = None;
                 connection.seat = None;
                 sensors.stall = true;
@@ -507,7 +508,7 @@ fn run(
         }
     }
 
-    sensors.shutdown(reader.as_mut(), &services);
+    sensors.shutdown(reader.as_mut(), Instant::now(), thread::sleep, &services);
 }
 
 struct RuntimeServices<'a> {
@@ -516,9 +517,17 @@ struct RuntimeServices<'a> {
     store: &'a RwLock<Store>,
     games: &'a [Game],
     calibration: &'a Mutex<Capture>,
-    output: &'a StickOutput,
-    publisher: &'a StatePublisher,
+    output: &'a dyn MotionOutput,
+    publisher: Option<&'a StatePublisher>,
     fitness: Option<&'a crate::fitness_journal::FitnessSink>,
+}
+
+impl RuntimeServices<'_> {
+    fn publish(&self, live: &LiveState, urgent: bool) {
+        if let Some(publisher) = self.publisher {
+            publisher.submit(live, urgent);
+        }
+    }
 }
 
 struct ReceiverConnection {
@@ -551,6 +560,8 @@ struct SensorSession {
     body_quat: Option<[f64; 4]>,
     last_display: Option<Instant>,
     calibration_muted: bool,
+    replay_hmd: Option<Option<f32>>,
+    replay_xr_recenter: bool,
 }
 
 impl ReceiverConnection {
@@ -570,7 +581,7 @@ impl ReceiverConnection {
                     live.status = format!(
                         "Cannot check for older KatWalk processes · refusing receiver access: {error}"
                     );
-                    services.publisher.submit(&live, true);
+                    services.publish(&live, true);
                 }
 
                 wait_or_stop(stop, Duration::from_millis(250));
@@ -585,7 +596,7 @@ impl ReceiverConnection {
                 live.status =
                     "An older KatWalk daemon is running · stop it before opening the native app"
                         .into();
-                services.publisher.submit(&live, true);
+                services.publish(&live, true);
             }
 
             wait_or_stop(stop, Duration::from_millis(250));
@@ -600,7 +611,7 @@ impl ReceiverConnection {
                 if let Ok(mut live) = services.state.write() {
                     live.connected = false;
                     live.status = format!("Device configuration error · {error}");
-                    services.publisher.submit(&live, true);
+                    services.publish(&live, true);
                 }
 
                 return ControlFlow::Continue(());
@@ -611,14 +622,14 @@ impl ReceiverConnection {
             let Some(pid) = u16::from_str_radix(&device.pid, 16).ok() else {
                 return ControlFlow::Break(());
             };
-            let Some(decoder) = Decoder::for_receiver(pid) else {
+            if Decoder::for_receiver(pid).is_none() {
                 if let Ok(mut live) = services.state.write() {
                     live.connected = false;
                     live.status = unsupported_receiver_status(pid);
-                    services.publisher.submit(&live, true);
+                    services.publish(&live, true);
                 }
                 return ControlFlow::Break(());
-            };
+            }
             match open_verified_hid(&device) {
                 Ok(mut file) => {
                     let init_error = send_init_commands(&mut file, || {
@@ -635,7 +646,7 @@ impl ReceiverConnection {
                             live.connected = false;
                             live.clear_motion_display();
                             live.status = format!("Receiver INIT write failed · retrying: {error}");
-                            services.publisher.submit(&live, true);
+                            services.publish(&live, true);
                         }
 
                         self.last_scan = Instant::now();
@@ -666,43 +677,28 @@ impl ReceiverConnection {
                     if let Ok(mut live) = services.state.write() {
                         live.connected = false;
                         live.status = format!("Identifying sensors · {}", device.name);
-                        services.publisher.submit(&live, true);
+                        services.publish(&live, true);
                     }
                     if device.serial.is_empty()
                         || sensors.battery_receiver.as_deref() != Some(&device.serial)
                     {
                         sensors.battery_trackers = std::array::from_fn(|_| Default::default());
                     }
-                    sensors.battery_receiver = Some(device.serial.clone());
-                    let optical_quality_supported = device.pid == "2F37";
-                    sensors.optical_quality_supported = optical_quality_supported;
-                    sensors
-                        .fitness_observer
-                        .set_optical_quality_supported(optical_quality_supported);
-                    sensors
-                        .fitness_observer
-                        .set_supported(matches!(device.pid.as_str(), "2F37" | "3F37" | "3F12"));
-                    sensors.fitness_observer.set_identity(pid, &device.serial);
-                    sensors.fitness_charges = [None; 2];
-                    sensors.walking_haptics =
-                        WalkingHaptics::new(&device.pid, &mut file, Instant::now());
-                    sensors.last_body = Instant::now();
-                    sensors.decoder = Some(decoder);
+                    sensors.attach_receiver(pid, &device.serial, &mut file, Instant::now());
                     self.last_poll = Instant::now();
-                    sensors.stall = false;
                     *reader = Some(file);
                 }
                 Err(error) => {
                     if let Ok(mut live) = services.state.write() {
                         live.status = format!("{} · cannot open hidraw: {error}", device.name);
-                        services.publisher.submit(&live, true);
+                        services.publish(&live, true);
                     }
                 }
             }
         } else if let Ok(mut live) = services.state.write() {
             live.connected = false;
             live.status = "No KATVR receiver found · check USB and device permissions".into();
-            services.publisher.submit(&live, true);
+            services.publish(&live, true);
         }
         ControlFlow::Continue(())
     }
@@ -773,7 +769,25 @@ impl SensorSession {
             body_quat: None,
             last_display: None,
             calibration_muted: false,
+            replay_hmd: None,
+            replay_xr_recenter: false,
         }
+    }
+
+    fn attach_receiver<W: Write>(&mut self, pid: u16, serial: &str, writer: &mut W, now: Instant) {
+        self.battery_receiver = Some(serial.to_owned());
+        let optical_quality_supported = pid == 0x2f37;
+        self.optical_quality_supported = optical_quality_supported;
+        self.fitness_observer
+            .set_optical_quality_supported(optical_quality_supported);
+        self.fitness_observer
+            .set_supported(matches!(pid, 0x2f37 | 0x3f37 | 0x3f12));
+        self.fitness_observer.set_identity(pid, serial);
+        self.fitness_charges = [None; 2];
+        self.walking_haptics = WalkingHaptics::new(&format!("{pid:04X}"), writer, now);
+        self.last_body = now;
+        self.decoder = Decoder::for_receiver(pid);
+        self.stall = false;
     }
 
     fn game_name(&self, games: &[Game]) -> Option<String> {
@@ -794,14 +808,14 @@ impl SensorSession {
                     .read()
                     .map(|s| s.effective(self.active_game.as_deref()))
                     .unwrap_or_default();
-                services.publisher.submit(&live, true);
+                services.publish(&live, true);
             }
         }
     }
 
-    fn process_frame(
+    fn process_frame<W: Write>(
         &mut self,
-        file: &mut File,
+        file: &mut W,
         frame: Frame,
         sample_now: Instant,
         services: &RuntimeServices,
@@ -877,7 +891,7 @@ impl SensorSession {
                     self.direction_firmware = Some(firmware);
                 }
                 if changed {
-                    self.reset_channel_assignment(file, services);
+                    self.reset_channel_assignment(file, sample_now, services);
                 }
                 if let Some(index) = match role {
                     Role::Left => Some(0),
@@ -911,7 +925,7 @@ impl SensorSession {
                         live.clear_motion_display();
                     }
 
-                    services.publisher.submit(&live, changed);
+                    services.publish(&live, changed);
                 }
 
                 None
@@ -978,7 +992,12 @@ impl SensorSession {
         }
     }
 
-    fn reset_motion_epoch(&mut self, file: &mut File, now: Instant, services: &RuntimeServices) {
+    fn reset_motion_epoch<W: Write>(
+        &mut self,
+        file: &mut W,
+        now: Instant,
+        services: &RuntimeServices,
+    ) {
         self.fitness_observer.finish(services.fitness);
         self.sensor_rates = SensorRates::default();
         self.motion_rate = RateMeter::default();
@@ -990,8 +1009,13 @@ impl SensorSession {
         services.output.neutral();
     }
 
-    fn reset_channel_assignment(&mut self, file: &mut File, services: &RuntimeServices) {
-        self.reset_motion_epoch(file, Instant::now(), services);
+    fn reset_channel_assignment<W: Write>(
+        &mut self,
+        file: &mut W,
+        now: Instant,
+        services: &RuntimeServices,
+    ) {
+        self.reset_motion_epoch(file, now, services);
 
         if let Ok(mut c) = services.calibration.lock() {
             c.invalidate("Sensor channel assignment changed during calibration. Retry once all sensors are ready.");
@@ -1052,9 +1076,22 @@ impl SensorSession {
         muted
     }
 
-    fn process_motion(
+    fn runtime_recenter_request(&mut self, muted: bool, hmd: Option<f32>, path: &Path) -> bool {
+        if self.replay_xr_recenter {
+            let consumed = !muted && hmd.is_some();
+            if consumed {
+                self.replay_xr_recenter = false;
+            }
+
+            return consumed;
+        }
+
+        !muted && hmd.is_some() && take_xr_recenter(path)
+    }
+
+    fn process_motion<W: Write>(
         &mut self,
-        file: &mut File,
+        file: &mut W,
         sample_now: Instant,
         quat: [f64; 4],
         physical_recenter: bool,
@@ -1087,7 +1124,7 @@ impl SensorSession {
                     self.fitness_observer.telemetry(),
                 );
                 sync_haptics(&mut live, &self.walking_haptics);
-                services.publisher.submit(&live, true);
+                services.publish(&live, true);
             }
 
             return ControlFlow::Break(());
@@ -1111,11 +1148,13 @@ impl SensorSession {
         };
         self.model.update_at(&motion_sample, &params);
         self.motion_rate.observe(sample_now);
-        let hmd = self.hmd_reader.poll_paths(
-            Path::new(POSE_OPENXR_PATH),
-            Path::new(POSE_OPENVR_PATH),
-            sample_now,
-        );
+        let hmd = self.replay_hmd.unwrap_or_else(|| {
+            self.hmd_reader.poll_paths(
+                Path::new(POSE_OPENXR_PATH),
+                Path::new(POSE_OPENVR_PATH),
+                sample_now,
+            )
+        });
         // Starting calibration can race with motion processing after the
         // capture observation. Serialize the final output decision with
         // begin/cancel/finish, and keep a report muted if either check saw
@@ -1130,12 +1169,14 @@ impl SensorSession {
             params.deadzone,
             muted,
         );
+        let runtime_recenter =
+            self.runtime_recenter_request(muted, hmd, Path::new("/tmp/katwalk/recenter"));
         let recentered = self.apply_recenter(
             physical_recenter,
             muted,
             hmd,
             services.recenter,
-            Path::new("/tmp/katwalk/recenter"),
+            runtime_recenter,
         );
 
         let movement_muted = muted || (!left_ready && !right_ready);
@@ -1229,7 +1270,7 @@ impl SensorSession {
 
         *shared = live;
         self.last_display = Some(sample_now);
-        services.publisher.submit(&shared, urgent);
+        services.publish(&shared, urgent);
         ControlFlow::Continue(())
     }
 
@@ -1239,9 +1280,8 @@ impl SensorSession {
         muted: bool,
         hmd: Option<f32>,
         recenter: &AtomicBool,
-        runtime_path: &Path,
+        runtime_recenter: bool,
     ) -> bool {
-        let runtime_recenter = !muted && hmd.is_some() && take_xr_recenter(runtime_path);
         let ui_recenter = !muted && recenter.swap(false, Ordering::AcqRel);
         let recentered = !muted && (physical_recenter || ui_recenter || runtime_recenter);
 
@@ -1263,8 +1303,14 @@ impl SensorSession {
         recentered
     }
 
-    fn disconnect(&mut self, file: &mut File, reason: &str, services: &RuntimeServices) {
-        self.walking_haptics.disconnect(file, Instant::now());
+    fn disconnect<W: Write>(
+        &mut self,
+        file: &mut W,
+        reason: &str,
+        now: Instant,
+        services: &RuntimeServices,
+    ) {
+        self.walking_haptics.disconnect(file, now);
         self.fitness_observer.finish(services.fitness);
         services.output.neutral();
 
@@ -1303,13 +1349,13 @@ impl SensorSession {
                 cal_hmd_offset: self.model.cal_hmd,
                 ..LiveState::default()
             };
-            services.publisher.submit(&live, true);
+            services.publish(&live, true);
         }
     }
 
-    fn expire_direction_if_due(
+    fn expire_direction_if_due<W: Write>(
         &mut self,
-        file: &mut File,
+        file: &mut W,
         now: Instant,
         services: &RuntimeServices,
     ) {
@@ -1330,23 +1376,39 @@ impl SensorSession {
                     "Waiting for sensor signal",
                     self.fitness_observer.telemetry(),
                 );
-                services.publisher.submit(&live, true);
+                services.publish(&live, true);
             }
         }
     }
 
-    fn finish_iteration(&mut self, file: &mut File, services: &RuntimeServices) {
-        self.expire_direction_if_due(file, Instant::now(), services);
-        self.walking_haptics.tick(file, Instant::now());
+    fn finish_iteration<W: Write>(&mut self, file: &mut W, services: &RuntimeServices) {
+        let now = Instant::now();
+        self.finish_iteration_at(file, now, services);
+    }
+
+    fn finish_iteration_at<W: Write>(
+        &mut self,
+        file: &mut W,
+        now: Instant,
+        services: &RuntimeServices,
+    ) {
+        self.expire_direction_if_due(file, now, services);
+        self.walking_haptics.tick(file, now);
 
         if let Ok(mut live) = services.state.write()
             && sync_haptics(&mut live, &self.walking_haptics)
         {
-            services.publisher.submit(&live, true);
+            services.publish(&live, true);
         }
     }
 
-    fn shutdown(&mut self, reader: Option<&mut File>, services: &RuntimeServices) {
+    fn shutdown<W: Write>(
+        &mut self,
+        reader: Option<&mut W>,
+        now: Instant,
+        mut wait: impl FnMut(Duration),
+        services: &RuntimeServices,
+    ) {
         self.fitness_observer.finish(services.fitness);
         services.output.neutral();
 
@@ -1362,21 +1424,20 @@ impl SensorSession {
             live.grounded_r = false;
             live.fitness = self.fitness_observer.telemetry();
             live.status = "Stopping receiver".into();
-            services.publisher.submit(&live, true);
+            services.publish(&live, true);
         }
         if let Some(file) = reader {
-            self.walking_haptics.shutdown(file, Instant::now());
-            let (sleep_result, stop_result) = send_shutdown_commands(file, || {
-                thread::sleep(Duration::from_millis(100));
-            });
-            thread::sleep(Duration::from_secs(5));
+            self.walking_haptics.shutdown(file, now);
+            let (sleep_result, stop_result) =
+                send_shutdown_commands(file, || wait(Duration::from_millis(100)));
+            wait(Duration::from_secs(5));
 
             if let Ok(mut live) = services.state.write() {
                 live.connected = false;
                 live.output_rate_hz = 0;
                 live.status = shutdown_status(&sleep_result, &stop_result);
                 sync_haptics(&mut live, &self.walking_haptics);
-                services.publisher.submit(&live, true);
+                services.publish(&live, true);
             }
         } else if let Ok(mut live) = services.state.write() {
             live.connected = false;
@@ -1392,7 +1453,7 @@ impl SensorSession {
                 )),
             );
             sync_haptics(&mut live, &self.walking_haptics);
-            services.publisher.submit(&live, true);
+            services.publish(&live, true);
         }
     }
 }
