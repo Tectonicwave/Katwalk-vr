@@ -1321,6 +1321,58 @@ fn invalid_position_report_cannot_ground_fitness_shoe() {
 }
 
 #[test]
+fn idle_shoe_marker_is_not_admitted_to_fitness() {
+    let mut fixture = SessionFixture::new("fitness-idle");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    session.fitness_observer.set_supported(true);
+    session.fitness_observer.set_identity(0x2f37, "serial");
+    session.fitness_observer.set_optical_quality_supported(true);
+    session.optical_quality_supported = true;
+    let start = Instant::now();
+    let optical = Some(crate::sensors::OpticalReading {
+        displacement: (12, -8),
+        metadata: 0x204e,
+        quality: 60,
+    });
+    for step in 0..8 {
+        session
+            .process_frame(
+                &mut file,
+                Frame::Foot {
+                    role: Role::Left,
+                    pos: Some((12, -8)),
+                    idle: true,
+                    optical,
+                },
+                start + Duration::from_millis(step * 11),
+                &services,
+            )
+            .is_continue();
+    }
+    let telemetry = session.fitness_observer.telemetry();
+    assert!(!telemetry.fitness_grounded[0]);
+    assert_eq!(telemetry.fitness_candidate_transitions[0], 0);
+    for step in 8..16 {
+        session
+            .process_frame(
+                &mut file,
+                Frame::Foot {
+                    role: Role::Left,
+                    pos: Some((12, -8)),
+                    idle: false,
+                    optical,
+                },
+                start + Duration::from_millis(step * 11),
+                &services,
+            )
+            .is_continue();
+    }
+    assert!(session.fitness_observer.telemetry().fitness_grounded[0]);
+}
+
+#[test]
 fn invalid_direction_report_resets_direction_rate_and_freshness() {
     let mut fixture = SessionFixture::new("direction-rate");
     let mut file = fixture.file.take().unwrap();

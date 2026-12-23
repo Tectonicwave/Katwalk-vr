@@ -38,16 +38,22 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 pub fn create_shared_dir(path: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(path)
-    {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(path)
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            fs::symlink_metadata(path)?
+        }
         Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(path)?;
+    };
     if !metadata.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

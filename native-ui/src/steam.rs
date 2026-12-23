@@ -122,6 +122,9 @@ fn is_steam_runtime(name: &str) -> bool {
 }
 
 pub fn detect_running(games: &[Game]) -> Option<String> {
+    if games.is_empty() {
+        return None;
+    }
     let proc = Path::new("/proc");
     let entries = fs::read_dir(proc).ok()?;
 

@@ -404,3 +404,47 @@ fn state_publisher_reuses_live_snapshot_buffers() {
     assert_eq!(allocations, 0, "reused snapshot allocation: {allocations}");
     assert_eq!(dest.status, source.status);
 }
+
+#[test]
+fn calibrated_movement_steady_state_has_zero_allocations() {
+    use crate::runtime::movement::Model;
+    let params = Params {
+        pace_model: 1.0,
+        speed_scale: 0.6,
+        pace_cadence_weight: 1.0,
+        pace_cadence_floor: 1.0,
+        pace_cadence_gate: 0.8,
+        sprint_reference_scale: 0.8,
+        sprint_classifier_enabled: 1.0,
+        sprint_speed_mid: 2.5,
+        sprint_speed_weight: 1.0,
+        sprint_cadence_mid: 2.0,
+        sprint_cadence_weight: 1.0,
+        sprint_classifier_floor: 0.5,
+        ..Params::default()
+    };
+    let start = Instant::now();
+    let sample = |ms: u64| Sample {
+        time: start + Duration::from_millis(ms),
+        q: [1.0, 0.0, 0.0, 0.0],
+        left: Some((0, 1800)),
+        right: Some((0, 1500)),
+        gl: (ms / 250).is_multiple_of(2),
+        gr: !(ms / 250).is_multiple_of(2),
+        fresh_left: true,
+        fresh_right: true,
+    };
+    let mut model = Model::default();
+    for ms in (0..4000).step_by(11) {
+        model.update_at(&sample(ms), &params);
+    }
+    let (_, allocations) = crate::alloc_probe::count(|| {
+        for ms in (4000..4400).step_by(11) {
+            model.update_at(&sample(ms), &params);
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "calibrated steady-state movement allocated: {allocations}"
+    );
+}

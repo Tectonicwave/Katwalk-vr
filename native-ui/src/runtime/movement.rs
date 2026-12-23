@@ -397,14 +397,48 @@ pub struct Model {
     // Shadow has no classifier or boost; update_core cannot construct a shadow.
     sprint_reference: Option<Box<Model>>,
     sprint_classifier_state: ClassifierState,
-    calibrated_params: Option<Params>,
+    movement_cache: Option<MovementCache>,
+}
+
+struct MovementCache {
+    params: Params,
+    classifier: Option<Classifier>,
+    reference_params: Option<Params>,
+}
+
+impl MovementCache {
+    fn build(params: &Params) -> Self {
+        let classifier = Classifier::from_params(params);
+        let reference_params =
+            (classifier.is_some() || params.sprint_reference_scale > 0.0).then(|| {
+                let mut reference = params.clone();
+                if params.sprint_reference_scale > 0.0 {
+                    reference.speed_scale = params.sprint_reference_scale;
+                }
+                reference.pace_cadence_weight = 0.0;
+                reference.sprint_classifier_enabled = 0.0;
+                reference.sprint_reference_scale = 0.0;
+                reference
+            });
+        Self {
+            params: params.clone(),
+            classifier,
+            reference_params,
+        }
+    }
 }
 
 impl Model {
     pub(super) fn reset_motion(&mut self) {
         let (cal_heading, cal_hmd, recenter_seq) =
             (self.cal_heading, self.cal_hmd, self.recenter_seq);
+        let mut gait_peaks = std::mem::take(&mut self.gait_peaks);
+        let mut heading_window = std::mem::take(&mut self.heading_window);
+        gait_peaks.clear();
+        heading_window.clear();
         *self = Self::default();
+        self.gait_peaks = gait_peaks;
+        self.heading_window = heading_window;
         self.cal_heading = cal_heading;
         self.cal_hmd = cal_hmd;
         self.recenter_seq = recenter_seq;
@@ -485,50 +519,52 @@ impl Model {
         params: &Params,
         response: DirectionResponse,
     ) {
-        let valid = params.valid_calibration_model();
-        let gait = PaceModel::from_param(params.pace_model) == PaceModel::Gait;
-        let enabled = gait
-            && params.walk_speed_type < 0.5
-            && params.cruise_enabled < 0.5
-            && (params.sprint_classifier_enabled != 0.0 || params.pace_cadence_weight != 0.0);
-        if !valid {
+        let params_match = self
+            .movement_cache
+            .as_ref()
+            .is_some_and(|cache| cache.params.movement_equivalent(params));
+        if !params_match && !params.valid_calibration_model() {
             // A direct in-memory malformed configuration must not generate
             // movement or sprint; persisted settings are rejected at load/save.
             self.reset_motion();
             return;
         }
-        let params_match = enabled && self.calibrated_params.as_ref() == Some(params);
-        if !params_match && (enabled || self.calibrated_params.is_some()) {
-            self.reset_motion();
-        }
-        self.update_core(sample, params, response);
+        let gait = PaceModel::from_param(params.pace_model) == PaceModel::Gait;
+        let enabled = gait
+            && params.walk_speed_type < 0.5
+            && params.cruise_enabled < 0.5
+            && (params.sprint_classifier_enabled != 0.0 || params.pace_cadence_weight != 0.0);
         if !enabled {
+            if self.movement_cache.is_some() {
+                self.reset_motion();
+            }
+            self.update_core(sample, params, response);
             return;
         }
-        // update_core may reset on time gaps. Restore the parameter identity
-        // only after that call so the next observation does not reset again.
-        if !params_match || self.calibrated_params.is_none() {
-            self.calibrated_params = Some(params.clone());
+        if !params_match {
+            self.reset_motion();
+            self.movement_cache = Some(MovementCache::build(params));
         }
-        let classifier = Classifier::from_params(params);
-        let needs_reference = classifier.is_some() || params.sprint_reference_scale > 0.0;
-        if needs_reference {
-            let mut reference_params = params.clone();
-            if params.sprint_reference_scale > 0.0 {
-                reference_params.speed_scale = params.sprint_reference_scale;
-            }
-            reference_params.pace_cadence_weight = 0.0;
-            reference_params.sprint_classifier_enabled = 0.0;
-            reference_params.sprint_reference_scale = 0.0;
+        self.update_core(sample, params, response);
+        // update_core may reset on time gaps or mode changes. Rebuild the derived cache
+        // only after that call so steady-state frames reuse it without cloning parameters.
+        if self.movement_cache.is_none() {
+            self.movement_cache = Some(MovementCache::build(params));
+        }
+        let cache = self
+            .movement_cache
+            .as_ref()
+            .expect("movement cache present");
+        if let Some(reference_params) = &cache.reference_params {
             let reference = self
                 .sprint_reference
                 .get_or_insert_with(|| Box::new(Model::default()));
-            reference.update_core(sample, &reference_params, response);
+            reference.update_core(sample, reference_params, response);
             if self.sprint_inhibited {
                 reference.clear_sprint();
                 reference.clear_stride_evidence();
             }
-            if let Some(classifier) = classifier {
+            if let Some(classifier) = cache.classifier {
                 let point = reference.classifier_features(
                     sample.fresh_left && sample.fresh_right && !self.sprint_inhibited,
                     sample.time,

@@ -391,3 +391,61 @@ fn calibrated_cadence_rejects_too_fast_opposite_contact_without_consuming_next_s
         assert!((model.cadence_hz() - 2.5).abs() < 1e-10);
     }
 }
+#[test]
+fn unrelated_params_do_not_reset_gait_state_but_motion_params_do() {
+    let base = Params {
+        pace_model: 1.0,
+        speed_scale: 0.6,
+        pace_cadence_weight: 1.0,
+        pace_cadence_floor: 1.0,
+        pace_cadence_gate: 0.8,
+        sprint_reference_scale: 0.8,
+        sprint_classifier_enabled: 1.0,
+        sprint_speed_mid: 2.5,
+        sprint_speed_weight: 1.0,
+        sprint_cadence_mid: 2.0,
+        sprint_cadence_weight: 1.0,
+        sprint_classifier_floor: 0.5,
+        ..Params::default()
+    };
+    let start = Instant::now();
+    let sample = |ms: u64, moving: bool| Sample {
+        time: start + Duration::from_millis(ms),
+        q: [1.0, 0.0, 0.0, 0.0],
+        left: Some((0, if moving { 1800 } else { 0 })),
+        right: Some((0, if moving { 1500 } else { 0 })),
+        gl: (ms / 250).is_multiple_of(2),
+        gr: !(ms / 250).is_multiple_of(2),
+        fresh_left: true,
+        fresh_right: true,
+    };
+    let mut model = Model::default();
+    for ms in (0..2500).step_by(11) {
+        model.update_at(&sample(ms, true), &base);
+    }
+    let before = model.out_speed;
+    assert!(before > 0.2, "warmup must produce movement: {before}");
+    let changed = Params {
+        walking_vibration: 4.0,
+        output_refresh_hz: 500.0,
+        high_rate_output: 1.0,
+        heading_mode: 1.0,
+        player_height: 1.9,
+        ..base.clone()
+    };
+    assert!(base.movement_equivalent(&changed));
+    model.update_at(&sample(2508, true), &changed);
+    assert!(
+        model.out_speed > before * 0.5,
+        "unrelated parameters reset movement: {before} -> {}",
+        model.out_speed
+    );
+    let relevant = Params {
+        deadzone: 120.0,
+        ..changed
+    };
+    assert!(!base.movement_equivalent(&relevant));
+    model.update_at(&sample(2517, false), &relevant);
+    assert_eq!(model.out_speed, 0.0);
+    assert!(!model.moving);
+}
