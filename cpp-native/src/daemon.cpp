@@ -3,6 +3,7 @@
 #include "tools.hpp"
 #include "katwalk_shm.h"
 #include "wire_bytes.hpp"
+#include "vibration_protocol.hpp"
 
 #include <algorithm>
 #include <array>
@@ -44,12 +45,6 @@ using namespace kat;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-constexpr std::array<std::uint8_t, 6> kInitA{0x1f, 0x55, 0xaa, 0, 0, 0x31};
-constexpr std::array<std::uint8_t, 6> kInitB{0x1f, 0x55, 0xaa, 0, 0, 0x05};
-constexpr std::array<std::uint8_t, 6> kInitC{0x1f, 0x55, 0xaa, 0, 0, 0x21};
-constexpr std::array<std::uint8_t, 6> kPoll{0x1f, 0x55, 0xaa, 0, 0, 0x30};
-constexpr std::array<std::uint8_t, 6> kStop{0x1f, 0x55, 0xaa, 0, 0, 0x31};
-constexpr std::array<std::uint8_t, 6> kSleep{0x1f, 0x55, 0xaa, 0, 0, 0xa0};
 constexpr auto kSensorFreshness = 250ms;
 constexpr auto kStatePublishPeriod = 16ms;
 constexpr auto kInitCommandInterval = 50ms;
@@ -129,10 +124,10 @@ void send_report(int fd, const CommandReport& report, const char* operation) {
     }
 }
 
-template <std::size_t N>
-void checked_write_command(int fd, const std::array<std::uint8_t, N>& command,
+void checked_write_command(int fd, const vibration_protocol::Bytes& command,
                            const char* operation) {
-    static_assert(N <= command_payload_bytes);
+    if (command.size() > command_payload_bytes)
+        throw std::runtime_error("command exceeds report payload");
     CommandReport report{};
     std::copy(command.begin(), command.end(), report.begin() + 1);
 
@@ -467,12 +462,10 @@ class Receiver {
 
     void initialize_receiver(const HidDevice& receiver, UniqueFd& receiver_fd) {
         constexpr int recovery_attempts = 3;
-        const std::array<std::array<std::uint8_t, 6>, 4> init{kInitA, kInitB, kInitC, kInitA};
-
         for (int attempt = 1; attempt <= recovery_attempts; ++attempt) {
             receiver_fd = open_verified(receiver);
 
-            for (const auto& command : init) {
+            for (const auto& command : vibration_protocol::init_commands()) {
                 checked_write_command(receiver_fd.get(), command, "initialize KATVR receiver");
                 if (!wait_unless_stopped(kInitCommandInterval))
                     return;
@@ -492,10 +485,10 @@ class Receiver {
             if (attempt < recovery_attempts) {
                 std::cout << "[init] " << verdict << " (attempt " << attempt << '/'
                           << recovery_attempts << ") - sleeping + re-waking\n";
-                checked_write_command(receiver_fd.get(), kSleep,
+                checked_write_command(receiver_fd.get(), vibration_protocol::sleep_command(),
                                       "sleep KATVR receiver during recovery");
                 (void)wait_unless_stopped(kSleepToStopInterval);
-                checked_write_command(receiver_fd.get(), kStop,
+                checked_write_command(receiver_fd.get(), vibration_protocol::stop_stream_command(),
                                       "stop KATVR receiver during recovery");
                 (void)wait_unless_stopped(kReceiverQuietTime);
                 receiver_fd.reset();
@@ -531,7 +524,7 @@ class Receiver {
             check_recenter_request(now, last_recenter_check, inputs_ready);
 
             if (now - last_poll >= kReceiverPollInterval) {
-                checked_write_command(receiver_fd.get(), kPoll, "poll KATVR receiver");
+                checked_write_command(receiver_fd.get(), vibration_protocol::poll_command(), "poll KATVR receiver");
                 last_poll = now;
             }
 
@@ -721,10 +714,10 @@ class Receiver {
 
         if (receiver_fd) {
             shutdown_step(
-                [&] { checked_write_command(receiver_fd.get(), kSleep, "sleep KATVR receiver"); });
+                [&] { checked_write_command(receiver_fd.get(), vibration_protocol::sleep_command(), "sleep KATVR receiver"); });
             std::this_thread::sleep_for(kSleepToStopInterval);
             shutdown_step(
-                [&] { checked_write_command(receiver_fd.get(), kStop, "stop KATVR receiver"); });
+                [&] { checked_write_command(receiver_fd.get(), vibration_protocol::stop_stream_command(), "stop KATVR receiver"); });
             std::this_thread::sleep_for(kReceiverQuietTime);
         }
 
@@ -1060,7 +1053,7 @@ class Receiver {
             const auto now = Clock::now();
 
             if (now - last_poll >= 300ms) {
-                checked_write_command(fd, kPoll, "poll receiver during sensor assessment");
+                checked_write_command(fd, vibration_protocol::poll_command(), "poll receiver during sensor assessment");
                 last_poll = now;
             }
             pollfd descriptor{fd, POLLIN, 0};
