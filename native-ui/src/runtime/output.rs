@@ -787,6 +787,27 @@ mod property_tests {
         }
 
         #[test]
+        fn opening_existing_output_zeroes_arbitrary_stale_bytes(
+            stale in prop::array::uniform16(any::<u8>()),
+        ) {
+            let dir = std::env::temp_dir().join(format!(
+                "katwalk-output-stale-prop-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("input");
+            fs::write(&path, stale).unwrap();
+            let file = StickOutput::open_output_file(&path).unwrap();
+            let mut bytes = [0xffu8; INPUT_FRAME_BYTES];
+            assert_eq!(file.read_at(&mut bytes, 0).unwrap(), INPUT_FRAME_BYTES);
+            prop_assert_eq!(bytes, [0u8; INPUT_FRAME_BYTES]);
+            drop(file);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
         fn refresh_deadline_is_strictly_future_and_within_one_period(
             period_ms in 1u64..10,
             offset_ms in 0u64..50,
