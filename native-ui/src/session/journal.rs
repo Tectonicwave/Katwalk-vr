@@ -7,8 +7,6 @@ use super::outbox::Outbox;
 use crate::activity::{self, Activity};
 use crate::runtime::fitness_observer::VerifiedHidFrame;
 use std::collections::VecDeque;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -106,8 +104,15 @@ fn record_frame(activity: &mut Activity, frame: &VerifiedHidFrame) -> Result<(),
         count,
         active_ms,
     };
-    if !same_hour(start_ms, end_ms - 1) {
-        let boundary = (start_ms / 1000 + 1) * 1000;
+    let last_ms = end_ms
+        .checked_sub(1)
+        .ok_or("Unrepresentable fitness time boundary")?;
+    if !same_hour(start_ms, last_ms) {
+        let boundary = start_ms
+            .checked_div(1000)
+            .and_then(|second| second.checked_add(1))
+            .and_then(|second| second.checked_mul(1000))
+            .ok_or("Unrepresentable fitness time boundary")?;
         if boundary >= end_ms || (active_ms != 0 && active_ms != end_ms - start_ms) {
             return Err("Unrepresentable fitness time boundary".into());
         }
@@ -133,27 +138,10 @@ fn record_frame(activity: &mut Activity, frame: &VerifiedHidFrame) -> Result<(),
 
 fn persist_completed(directory: &Path, record: &CompletedSession) -> Result<(), String> {
     let directory = directory.join("completed_observations");
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let stem = format!("{}-{}", record.start_ms, record.end_ms);
-    let path = directory.join(format!("{stem}.json"));
-    let temp = directory.join(format!(".{stem}.{}.tmp", std::process::id()));
+    crate::secure_fs::create_shared_dir(&directory).map_err(|e| e.to_string())?;
+    let path = directory.join(format!("{}-{}.json", record.start_ms, record.end_ms));
     let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    let result = (|| -> std::io::Result<()> {
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        // Atomic no-clobber publication on the same filesystem.
-        std::fs::hard_link(&temp, &path)?;
-        std::fs::File::open(&directory)?.sync_all()
-    })();
-    std::fs::remove_file(&temp).map_err(|e| e.to_string())?;
-    result.map_err(|e| e.to_string())
+    crate::secure_fs::atomic_create(&path, &bytes, 0o600).map_err(|e| e.to_string())
 }
 
 fn finish_session(
@@ -426,6 +414,14 @@ impl Drop for FitnessJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fitness_boundary_overflow_is_rejected_without_panicking() {
+        let dir =
+            std::env::temp_dir().join(format!("katwalk-journal-overflow-{}", std::process::id()));
+        let mut activity = Activity::load(dir.clone());
+        assert!(record_frame(&mut activity, &VerifiedHidFrame::fixture(0, 0, 1, 0)).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[test]
     fn idle_journal_and_empty_recovery_leave_storage_absent() {
         let dir =

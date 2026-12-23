@@ -379,7 +379,7 @@ impl CalibrationUi {
                     return;
                 };
 
-                let transaction = match Store::transaction() {
+                let mut transaction = match Store::transaction() {
                     Ok(transaction) => transaction,
                     Err(e) => {
                         self.error =
@@ -447,7 +447,7 @@ impl CalibrationUi {
             return;
         };
 
-        let transaction = match Store::transaction() {
+        let mut transaction = match Store::transaction() {
             Ok(transaction) => transaction,
             Err(e) => {
                 self.error = Some(format!("Cannot lock settings: {e}. Settings unchanged."));

@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::secure_fs::{atomic_replace, lock_exclusive, open_lock_file};
 
 pub const MIN_OUTPUT_REFRESH_HZ: u16 = 250;
 pub const MAX_OUTPUT_REFRESH_HZ: u16 = 1000;
@@ -43,25 +44,8 @@ impl SettingsTransaction {
         fs::create_dir_all(parent)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-
-        loop {
-            // SAFETY: flock operates on the descriptor owned by lock and passes no pointers.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-
-            let error = io::Error::last_os_error();
-
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
+        let lock = open_lock_file(Path::new(&lock_path), true)?;
+        lock_exclusive(&lock)?;
 
         let root = read_settings(&path)?;
         // Refuse malformed settings before permitting any write.
@@ -78,7 +62,7 @@ impl SettingsTransaction {
         Store::from_root(&self.root)
     }
 
-    pub fn save(&self, store: &Store) -> io::Result<()> {
+    pub fn save(&mut self, store: &Store) -> io::Result<()> {
         let mut root = self.root.clone();
         let mut profiles = serde_json::Map::new();
 
@@ -120,26 +104,9 @@ impl SettingsTransaction {
         root.as_object_mut().unwrap().remove("params");
         Store::from_root(&root)?;
         let encoded = serde_json::to_vec_pretty(&root)?;
-        let temp = self
-            .path
-            .with_extension(format!("json.tmp.{}", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        let result = (|| {
-            file.write_all(&encoded)?;
-            file.sync_all()?;
-            drop(file);
-
-            fs::rename(&temp, &self.path)
-        })();
-
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-
-        result
+        atomic_replace(&self.path, &encoded, 0o600, true)?;
+        self.root = root;
+        Ok(())
     }
 }
 
@@ -805,6 +772,26 @@ mod transaction_tests {
     }
 
     #[test]
+    fn saved_transaction_loads_its_new_root() {
+        let dir =
+            std::env::temp_dir().join(format!("katwalk-settings-reload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut transaction = SettingsTransaction::acquire(path.clone()).unwrap();
+        let mut store = transaction.load().unwrap();
+        store.set_value(None, "deadzone", 77.0);
+        transaction.save(&store).unwrap();
+        assert_eq!(transaction.load().unwrap(), store);
+        drop(transaction);
+        assert_eq!(
+            SettingsTransaction::acquire(path).unwrap().load().unwrap(),
+            store
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn concurrent_transactions_preserve_external_edits_and_unknown_fields() {
         let dir = std::env::temp_dir().join(format!(
             "katwalk-settings-transaction-{}",
@@ -828,7 +815,7 @@ mod transaction_tests {
                     start.wait();
 
                     for _ in 0..8 {
-                        let transaction = SettingsTransaction::acquire(path.clone()).unwrap();
+                        let mut transaction = SettingsTransaction::acquire(path.clone()).unwrap();
                         let mut latest = transaction.load().unwrap();
                         latest.set_value(Some(id), key, value);
                         transaction.save(&latest).unwrap();

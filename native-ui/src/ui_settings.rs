@@ -134,7 +134,7 @@ impl KatwalkApp {
                 .store
                 .write()
                 .map_err(|_| "Settings lock unavailable".to_string())?;
-            let transaction = Store::transaction().map_err(|e| e.to_string())?;
+            let mut transaction = Store::transaction().map_err(|e| e.to_string())?;
             let mut next = transaction.load().map_err(|e| e.to_string())?;
 
             if next.effective(appid) != base {

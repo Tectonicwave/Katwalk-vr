@@ -9,6 +9,9 @@ use movement::Model;
 
 use crate::calibration::{Capture, Sample};
 use crate::haptics::{self, WalkingHaptics};
+use crate::secure_fs::{
+    create_shared_dir, owned_regular_file, trusted_shared_file, trusted_shared_parent,
+};
 use crate::sensors::{Decoder, Frame, HID_PAYLOAD_BYTES, HID_REPORT_BYTES, Role, valid_quaternion};
 use crate::steam::{self, Game};
 use crate::store::{Params, Store};
@@ -1206,69 +1209,6 @@ pub(super) fn drain_receiver_reports<R: Read>(
         }
     }
     Ok(ControlFlow::Continue(()))
-}
-
-pub(super) fn effective_uid() -> u32 {
-    // SAFETY: geteuid takes no arguments and does not dereference memory.
-    unsafe { libc::geteuid() }
-}
-
-pub(super) fn trusted_directory(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    metadata.is_dir()
-        && ((metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0)
-            || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0))
-}
-
-pub(super) fn trusted_shared_parent(path: &Path) -> bool {
-    path.parent()
-        .and_then(|parent| fs::symlink_metadata(parent).ok())
-        .is_some_and(|metadata| trusted_directory(&metadata))
-}
-
-pub(super) fn owned_regular_file(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    metadata.is_file() && metadata.nlink() == 1 && metadata.uid() == effective_uid()
-}
-
-pub(super) fn trusted_shared_file(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    owned_regular_file(metadata) && metadata.mode() & 0o022 == 0
-}
-
-pub(super) fn create_shared_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    match fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(path)
-    {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime directory must not be a symlink or non-directory",
-        ));
-    }
-    if metadata.uid() == effective_uid() && metadata.mode() & 0o022 != 0 {
-        let mode = metadata.mode() & 0o777 & !0o022;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    } else if !trusted_directory(&metadata) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime directory must be owned by this user",
-        ));
-    }
-
-    Ok(())
 }
 
 struct BoundedJsonWriter<'a> {
