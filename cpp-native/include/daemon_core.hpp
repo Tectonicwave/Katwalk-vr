@@ -5,8 +5,11 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <fstream>
+#include <linux/input.h>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,6 +29,12 @@ struct SensorFrame {
     std::optional<std::array<double, 4>> quat;
     std::optional<std::pair<std::int16_t, std::int16_t>> foot;
     bool idle{false};
+    // Optical-flow fields from the shoe position report: metadata occupies bytes
+    // 9-10 (little-endian i16) and quality is the trailing byte 26. They are only
+    // meaningful when the full 27-byte position payload arrived.
+    bool optical_present{false};
+    std::uint8_t optical_quality{0};
+    std::int16_t optical_metadata{0};
     bool recenter{false};
     bool changed{false};
     std::optional<bool> contact;
@@ -38,9 +47,25 @@ struct SensorFrame {
 std::span<const std::uint8_t> align_frame(std::span<const std::uint8_t> bytes);
 bool valid_quaternion(const std::array<double, 4>& quaternion);
 
+// Optical admission rules validated in the Rust runtime (C2_MIN_OPTICAL_QUALITY /
+// optical_contact_idle). Byte 26 carries the optical quality of the full position
+// report; the metadata word 0x4e20 is the alternate idle representation. Missing
+// quality rejects contact only on receiver families with optical quality support.
+// Raw displacement and transport freshness stay independent of this gate.
+inline constexpr std::uint8_t kMinOpticalQuality = 25;
+inline constexpr std::int16_t kOpticalIdleWord = 0x4e20;
+
+inline bool optical_contact_idle(const SensorFrame& frame, bool quality_supported) {
+    return frame.idle || (quality_supported &&
+                          (!frame.optical_present || frame.optical_quality < kMinOpticalQuality ||
+                           frame.optical_metadata == kOpticalIdleWord));
+}
+
 class SensorDecoder {
   public:
-    SensorFrame parse(std::span<const std::uint8_t> bytes);
+    // retain_raw fills SensorFrame::raw; only the motion recorder needs it, so the
+    // hot path can parse without per-packet heap traffic.
+    SensorFrame parse(std::span<const std::uint8_t> bytes, bool retain_raw = false);
     void reset();
 
   private:
@@ -75,6 +100,20 @@ struct LocomotionParams {
     double min_cadence{1.4};
     // 0: legacy locomotion model; 1: time-based gait; 2: responsive measured pace.
     double pace_model{0.0};
+    // Bilateral direction fusion validated in the Rust runtime. Below 0.5 the
+    // single-foot direction behaviour is preserved; at or above it the gait model
+    // uses per-foot direction filtering, calibrated yaw correction and a shared
+    // bilateral acceptance gate.
+    double paired_steering{0.0};
+    double left_gait_yaw{0.0};
+    double right_gait_yaw{0.0};
+    double left_gait_yaw_fast{0.0};
+    double right_gait_yaw_fast{0.0};
+    double gait_yaw_fade_start{0.0};
+    double gait_yaw_fade_end{0.0};
+    double turn_slowdown{0.0};
+    double speed_headroom{1.0};
+    double heading_mode{0.0};
 
     static LocomotionParams from_json(const Json& values);
 };
@@ -90,6 +129,15 @@ struct LocomotionState {
     std::array<int, 2> foot_left{0, 0};
     std::array<int, 2> foot_right{0, 0};
 };
+
+// Convert the locomotion model's body-relative direction into the game's
+// input frame, using the same recenter and variable-gait headroom rules as Rust.
+std::pair<double, double> stick_for_game(const LocomotionState& state,
+                                        const LocomotionParams& params,
+                                        std::optional<double> hmd_yaw,
+                                        double calibrated_heading,
+                                        std::optional<double> calibrated_hmd,
+                                        std::uint32_t recenter_sequence);
 
 class LocomotionModel {
   public:
@@ -121,11 +169,29 @@ class LocomotionModel {
     }
 
   private:
+    struct FootDirection {
+        std::chrono::steady_clock::time_point at{};
+        double x{0.0};
+        double y{0.0};
+        double weight{0.0};
+    };
+
     void update_cadence(bool ground_left, bool ground_right,
                         std::chrono::steady_clock::time_point now, double sample_intervals);
-    void update_sprint(bool gait, bool moving, double output_speed,
+    void expire_gait_motion() noexcept;
+    void update_sprint(bool gait, bool moving, bool inhibited, double output_speed,
                        std::chrono::steady_clock::time_point now);
     bool update_cruise(std::chrono::steady_clock::time_point now, bool moving);
+    double update_turn_rate(std::chrono::steady_clock::time_point now,
+                            double previous_heading, bool gait);
+    void update_foot_direction(std::optional<FootDirection>& slot, std::int16_t foot_x,
+                               std::int16_t foot_y,
+                               std::chrono::steady_clock::time_point now, double elapsed_seconds);
+    std::optional<double>
+    paired_direction(const std::array<std::optional<FootDirection>, 2>& feet,
+                     std::chrono::steady_clock::time_point now, double measured_direction,
+                     double previous_direction, const std::array<std::array<double, 2>, 2>& biases,
+                     double forward_weight) const;
     static std::pair<double, double>
     active_foot(const std::optional<std::pair<std::int16_t, std::int16_t>>& left,
                 const std::optional<std::pair<std::int16_t, std::int16_t>>& right, bool ground_left,
@@ -142,6 +208,7 @@ class LocomotionModel {
     std::optional<std::chrono::steady_clock::time_point> last_update_;
     std::optional<std::chrono::steady_clock::time_point> last_motion_;
     std::optional<std::chrono::steady_clock::time_point> sprint_since_;
+    std::optional<std::chrono::steady_clock::time_point> sprint_below_since_;
     double cadence_{0.0};
     std::uint64_t steps_{0};
     std::optional<std::chrono::steady_clock::time_point> last_step_;
@@ -150,6 +217,12 @@ class LocomotionModel {
     bool previous_ground_right_{false};
     bool cruise_on_{false};
     std::optional<std::chrono::steady_clock::time_point> cruise_since_;
+    std::array<std::optional<FootDirection>, 2> foot_directions_{};
+    std::optional<std::chrono::steady_clock::time_point> last_active_left_;
+    std::optional<std::chrono::steady_clock::time_point> last_active_right_;
+    std::optional<std::chrono::steady_clock::time_point> last_coarse_motion_;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, double>> gait_peaks_;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, double>> heading_window_;
 };
 
 class HmdYaw {
@@ -194,6 +267,24 @@ class StickWriter {
     std::uint32_t sequence_{0};
 };
 
+// uinput accepts a contiguous array of complete input_event records. Unlike
+// HID commands or shared-memory frames, aligned partial progress is resumable.
+template <class Writer>
+void write_uinput_events(int fd, std::span<const input_event> events, Writer&& writer) {
+    while (!events.empty()) {
+        const auto result = writer(fd, events.data(), events.size_bytes());
+        if (result < 0) {
+            if (errno == EINTR)
+                continue;
+            throw std::system_error(errno, std::generic_category(), "write uinput events");
+        }
+        const auto written = static_cast<std::size_t>(result);
+        if (written == 0 || written > events.size_bytes() || written % sizeof(input_event) != 0)
+            throw std::system_error(EIO, std::generic_category(), "invalid partial uinput write");
+        events = events.subspan(written / sizeof(input_event));
+    }
+}
+
 class VirtualGamepad {
   public:
     explicit VirtualGamepad(const std::string& name = "katwalk-linux Gamepad");
@@ -207,9 +298,16 @@ class VirtualGamepad {
     void close();
 
   private:
-    void emit(std::uint16_t type, std::uint16_t code, std::int32_t value);
+    // Events are queued and written as a contiguous batch (EV_SYN flushes).
+    // Partial writes resume at the next event boundary; anything unaligned or
+    // zero-progress fails closed.
+    void queue(std::uint16_t type, std::uint16_t code, std::int32_t value);
+    void flush();
+
     safety::UniqueFd fd_;
     bool created_{false};
+    std::array<input_event, 16> batch_{};
+    std::size_t batch_size_{0};
 };
 
 class MotionRecorder {
@@ -221,6 +319,10 @@ class MotionRecorder {
 
     std::string start(const std::string& label, const fs::path& directory = {});
     void stop();
+    bool recording() const noexcept {
+        return !label_.empty() && file_.is_open();
+    }
+
     void write(std::chrono::steady_clock::time_point now, const SensorFrame& frame);
     Json status() const;
 

@@ -1169,6 +1169,99 @@ fn compare_weak_gait() {
 }
 
 #[test]
+fn shoe_steering_selection_is_independent_of_previous_stage_holdout() {
+    let mut run = synthetic(false, true);
+    for r in &mut run.samples {
+        for foot in [&mut r.sample.left, &mut r.sample.right] {
+            if let Some((x, y)) = foot {
+                *x = *y / 8;
+                *y *= 3;
+            }
+        }
+    }
+    let base = Params {
+        pace_model: 1.0,
+        paired_steering: 1.0,
+        heading_mode: 1.0,
+        deadzone: 20.0,
+        ..Params::default()
+    };
+    validate_capture(&run).unwrap();
+    let original = select_shoe_steering(&run.samples, &base).unwrap();
+    for r in &mut run.samples {
+        if r.stage == BRISK && r.second >= STAGES[BRISK].seconds as f64 / 2.0 {
+            r.sample.left = Some((0, 3000));
+            r.sample.right = Some((0, 3000));
+        }
+    }
+    validate_capture(&run).unwrap();
+    let changed = select_shoe_steering(&run.samples, &base).unwrap();
+    assert_eq!(
+        original, changed,
+        "held-out brisk gait changed training selection"
+    );
+}
+
+#[test]
+fn shoe_steering_preserves_better_existing_correction() {
+    let mut run = synthetic(false, true);
+    for r in &mut run.samples {
+        let angle = if r.second < STAGES[r.stage].seconds as f64 / 2.0 {
+            5.0f64
+        } else {
+            10.0f64
+        }
+        .to_radians();
+        for foot in [&mut r.sample.left, &mut r.sample.right] {
+            if let Some((x, y)) = foot {
+                let magnitude = f64::from(*y) * 3.0;
+                *x = (magnitude * angle.sin()).round() as i16;
+                *y = (magnitude * angle.cos()).round() as i16;
+            }
+        }
+    }
+    let base = Params {
+        pace_model: 1.0,
+        paired_steering: 1.0,
+        heading_mode: 1.0,
+        deadzone: 20.0,
+        ..Params::default()
+    };
+    let existing = Params {
+        left_gait_yaw: -10.0,
+        left_gait_yaw_fast: -10.0,
+        right_gait_yaw: -10.0,
+        right_gait_yaw_fast: -10.0,
+        gait_yaw_fade_start: 4.5,
+        gait_yaw_fade_end: 5.5,
+        ..base.clone()
+    };
+    let fit = fit_shoe_steering(&run, &base).expect("new fit improves uncorrected steering");
+    let candidate = evaluate_shoe_steering(
+        &run.samples,
+        &base,
+        [[fit[0], fit[1]], [fit[2], fit[3]]],
+        [fit[4], fit[5]],
+    );
+    let current = evaluate_shoe_steering(&run.samples, &base, [[-10.0; 2]; 2], [4.5, 5.5]);
+    assert!(candidate[1][WALK].angle_rmse > current[1][WALK].angle_rmse + 0.5);
+    let error = fit_shoe_steering(&run, &existing).unwrap_err();
+    assert!(error.contains("existing correction"), "{error}");
+    // A genuinely weaker valid correction may still be replaced. Its values
+    // cannot change which candidate was selected on the training half.
+    let weaker = Params {
+        left_gait_yaw: fit[0] * 0.25,
+        left_gait_yaw_fast: fit[1] * 0.25,
+        right_gait_yaw: fit[2] * 0.25,
+        right_gait_yaw_fast: fit[3] * 0.25,
+        gait_yaw_fade_start: fit[4],
+        gait_yaw_fade_end: fit[5],
+        ..base
+    };
+    assert_eq!(fit_shoe_steering(&run, &weaker).unwrap(), fit);
+}
+
+#[test]
 fn personal_shoe_steering_calibration_varied_gaits() {
     // Synthetic body-size groups with overlapping gait and shoe-angle
     // distributions. Fit each simulated person independently, including
@@ -1921,6 +2014,28 @@ fn delayed_stop_is_not_misclassified_but_no_stop_fails() {
 }
 
 #[test]
+fn final_stop_requires_observed_stillness_not_unrecorded_stage_tail() {
+    let mut run = synthetic(false, true);
+    let p = Params::default();
+
+    for r in &mut run.samples {
+        if r.stage == STOP && r.second <= 4.3 {
+            r.sample.left = Some((0, 450));
+            r.sample.right = Some((0, 450));
+        }
+    }
+    // Full capture observes more than 1.5 seconds of stillness.
+    assert!(validate_capture(&run).is_ok());
+    assert!(stop_response(&run.samples, &p, 5.0).is_ok());
+
+    // The last 0.5 s is missing, within the general capture edge tolerance.
+    // It cannot be counted as measured stillness after the last motion.
+    run.samples.retain(|r| r.stage != STOP || r.second <= 5.5);
+    assert!(validate_capture(&run).is_ok());
+    assert!(stop_response(&run.samples, &p, 5.0).is_err());
+}
+
+#[test]
 fn recording_round_trip_preserves_values_and_fit() {
     let mut run = synthetic(false, true);
     let mut rejected = run.samples[0];
@@ -1969,6 +2084,45 @@ fn capture_mutes_and_rejects_invalid() {
         fit(capture.run.as_ref().unwrap(), &Params::default()).unwrap_err(),
         "channel changed"
     );
+}
+
+#[test]
+fn capture_rejects_inconsistent_prompt_labels_and_sample_clock() {
+    let base = Params::default();
+    let run = synthetic(false, true);
+    assert!(validate_capture(&run).is_ok());
+    assert!(run.snapshot(&base).into_run().is_ok());
+
+    let index = run
+        .samples
+        .iter()
+        .position(|r| r.stage == WALK && r.second == 2.0)
+        .unwrap();
+
+    // Change only the label, moving a training observation to the held half.
+    let mut mislabeled = synthetic(false, true);
+    mislabeled.samples[index].second = 7.0;
+    assert!(mislabeled.snapshot(&base).into_run().is_err());
+    assert!(validate_capture(&mislabeled).is_err());
+
+    // A different prompted stage at the same local time is also invalid.
+    let mut wrong_stage = synthetic(false, true);
+    wrong_stage.samples[index].stage = BRISK;
+    assert!(wrong_stage.snapshot(&base).into_run().is_err());
+    assert!(validate_capture(&wrong_stage).is_err());
+
+    // Repeated or backward timestamps must not inflate sample coverage or
+    // create a zero/negative elapsed interval for model replay.
+    let mut duplicate = synthetic(false, true);
+    let previous = duplicate.samples[index - 1];
+    duplicate.samples[index] = previous;
+    assert!(duplicate.snapshot(&base).into_run().is_err());
+    assert!(validate_capture(&duplicate).is_err());
+
+    let mut backwards = synthetic(false, true);
+    backwards.samples.swap(index - 1, index);
+    assert!(backwards.snapshot(&base).into_run().is_err());
+    assert!(validate_capture(&backwards).is_err());
 }
 
 #[test]

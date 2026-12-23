@@ -203,6 +203,7 @@ fn poll_errors_and_hangups_force_disconnect() {
 
     assert!(!receiver_poll_readable(0, 0, None).unwrap());
     assert!(receiver_poll_readable(1, libc::POLLIN, None).unwrap());
+    assert!(!receiver_poll_readable(-1, 0, Some(ErrorKind::Interrupted.into())).unwrap());
 }
 
 #[test]
@@ -214,6 +215,141 @@ fn receiver_read_error_and_eof_force_disconnect() {
     );
     assert_eq!(
         receiver_read_count(Err(std::io::Error::new(ErrorKind::BrokenPipe, "injected")))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
+}
+
+struct ScriptedReader {
+    outcomes: VecDeque<Result<Vec<u8>, ErrorKind>>,
+    calls: usize,
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        let report = self
+            .outcomes
+            .pop_front()
+            .unwrap_or(Err(ErrorKind::WouldBlock))?;
+        bytes[..report.len()].copy_from_slice(&report);
+        Ok(report.len())
+    }
+}
+
+#[test]
+fn receiver_drain_processes_in_order_without_read_ahead_or_false_disconnect() {
+    let mut reader = ScriptedReader {
+        outcomes: [
+            Ok(vec![1, 2]),
+            Err(ErrorKind::Interrupted),
+            Ok(vec![3]),
+            Err(ErrorKind::WouldBlock),
+            Ok(vec![4]),
+        ]
+        .into(),
+        calls: 0,
+    };
+    let stop = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut consume = |reader: &mut ScriptedReader, bytes: &[u8]| {
+        seen.push((reader.calls, bytes.to_vec()));
+        ControlFlow::Continue(())
+    };
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, &mut consume)
+            .unwrap()
+            .is_continue()
+    );
+    assert_eq!(reader.calls, 4);
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, &mut consume)
+            .unwrap()
+            .is_continue()
+    );
+    assert_eq!(seen, vec![(1, vec![1, 2]), (3, vec![3]), (5, vec![4])]);
+}
+
+#[test]
+fn receiver_drain_bounds_attempts_and_preserves_next_report() {
+    let mut reader = ScriptedReader {
+        outcomes: (0..=RECEIVER_DRAIN_ATTEMPTS)
+            .map(|i| Ok(vec![i as u8]))
+            .collect(),
+        calls: 0,
+    };
+    let stop = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let mut consume = |_: &mut ScriptedReader, bytes: &[u8]| {
+        seen.push(bytes[0]);
+        ControlFlow::Continue(())
+    };
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, &mut consume)
+            .unwrap()
+            .is_continue()
+    );
+    assert_eq!(reader.calls, RECEIVER_DRAIN_ATTEMPTS);
+    assert_eq!(reader.outcomes.len(), 1);
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, &mut consume)
+            .unwrap()
+            .is_continue()
+    );
+    assert_eq!(
+        seen,
+        (0..=RECEIVER_DRAIN_ATTEMPTS as u8).collect::<Vec<_>>()
+    );
+
+    reader.outcomes = (0..=RECEIVER_DRAIN_ATTEMPTS)
+        .map(|_| Err(ErrorKind::Interrupted))
+        .collect();
+    let start_calls = reader.calls;
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, |_, _| unreachable!())
+            .unwrap()
+            .is_continue()
+    );
+    assert_eq!(reader.calls - start_calls, RECEIVER_DRAIN_ATTEMPTS);
+}
+
+#[test]
+fn receiver_drain_stops_on_invalid_frame_stop_signal_and_real_io_error() {
+    let mut reader = ScriptedReader {
+        outcomes: [Ok(vec![1]), Ok(vec![2]), Ok(vec![3]), Ok(vec![])].into(),
+        calls: 0,
+    };
+    let stop = AtomicBool::new(false);
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, |_, _| ControlFlow::Break(()))
+            .unwrap()
+            .is_break()
+    );
+    assert_eq!(reader.calls, 1);
+    assert!(
+        drain_receiver_reports(&mut reader, &stop, |_, bytes| {
+            assert_eq!(bytes, &[2]);
+            stop.store(true, Ordering::Release);
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .is_continue()
+    );
+    assert_eq!(reader.calls, 2);
+    stop.store(false, Ordering::Release);
+    assert_eq!(
+        drain_receiver_reports(&mut reader, &stop, |_, bytes| {
+            assert_eq!(bytes, &[3]);
+            ControlFlow::Continue(())
+        })
+        .unwrap_err()
+        .kind(),
+        ErrorKind::UnexpectedEof
+    );
+    reader.outcomes.push_back(Err(ErrorKind::BrokenPipe));
+    assert_eq!(
+        drain_receiver_reports(&mut reader, &stop, |_, _| unreachable!())
             .unwrap_err()
             .kind(),
         ErrorKind::BrokenPipe

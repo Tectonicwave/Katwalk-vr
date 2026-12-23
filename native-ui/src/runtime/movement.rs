@@ -62,6 +62,11 @@ const TURN_RATE_MIN_SECONDS: f64 = 0.5;
 const REVERSAL_ANGLE_DEGREES: f64 = 90.0;
 const SPRINT_ENGAGE_TIME: Duration = Duration::from_millis(200);
 pub(crate) const SPRINT_RELEASE_RATIO: f64 = 0.95;
+// A short release grace handles marginal stride troughs, not genuine slowing.
+// Entry and the calibrated classifier's independently fitted timing are unchanged.
+const SPRINT_RELEASE_GRACE: Duration = Duration::from_millis(70);
+const SPRINT_HARD_RELEASE_RATIO: f64 = 0.90;
+const WEAK_UNCORROBORATED_TURN_TAU: f64 = 0.09;
 
 const PAIR_WINDOW: Duration = Duration::from_millis(700);
 const PAIR_DIRECTION_LIMIT: f64 = 45.0;
@@ -276,6 +281,7 @@ impl CadenceState {
         left_grounded: bool,
         right_grounded: bool,
         legacy_steps: f64,
+        reject_short_interval: bool,
     ) {
         let landed_foot = if left_grounded && !self.prev_l {
             Some(true)
@@ -293,6 +299,10 @@ impl CadenceState {
                 let step_interval = now.saturating_duration_since(last).as_secs_f64();
                 if step_interval > 0.15 {
                     self.hz += 0.5 * (4.0f64.min(1.0 / step_interval) - self.hz);
+                } else if reject_short_interval {
+                    // A rejected contact edge must not consume the next valid
+                    // alternating step or advance the cadence evidence clock.
+                    return;
                 }
             }
             self.last_step = Some(now);
@@ -341,6 +351,8 @@ pub(crate) struct Model {
     gait_mode: bool,
     responsive_mode: bool,
     sprint_since: Option<Instant>,
+    sprint_below_since: Option<Instant>,
+    sprint_inhibited: bool,
     pub(super) cadence: f64,
     contact_score: Option<f64>,
     stride_start: [Option<Instant>; 2],
@@ -375,6 +387,14 @@ impl Model {
         self.recenter_seq = recenter_seq;
     }
 
+    fn clear_stride_evidence(&mut self) {
+        self.stride_start = [None; 2];
+        self.stride_complete = [None; 2];
+        self.stride_integral = [0.0; 2];
+        self.stride_prev = [0.0; 2];
+        self.stride_score = None;
+    }
+
     pub(crate) fn stride_score(&self) -> Option<f64> {
         self.stride_score
     }
@@ -395,7 +415,7 @@ impl Model {
                 self.stride_score(),
             ],
             moving: self.moving,
-            fresh,
+            fresh: fresh && !self.sprint_inhibited,
         }
     }
     pub(crate) fn recenter(&mut self, hmd: Option<f64>) {
@@ -480,21 +500,22 @@ impl Model {
                 .sprint_reference
                 .get_or_insert_with(|| Box::new(Model::default()));
             reference.update_core(sample, &reference_params, response);
-            if !sample.fresh_left || !sample.fresh_right {
-                reference.sprinting = false;
-                reference.sprint_since = None;
+            if self.sprint_inhibited {
+                reference.clear_sprint();
+                reference.clear_stride_evidence();
             }
             if let Some(classifier) = classifier {
-                let point = reference
-                    .classifier_features(sample.fresh_left && sample.fresh_right, sample.time);
+                let point = reference.classifier_features(
+                    sample.fresh_left && sample.fresh_right && !self.sprint_inhibited,
+                    sample.time,
+                );
                 self.sprinting = self.sprint_classifier_state.update(&point, &classifier);
             } else {
                 self.sprinting = reference.sprinting;
             }
         }
-        if !sample.fresh_left || !sample.fresh_right || !self.moving {
-            self.sprinting = false;
-            self.sprint_since = None;
+        if self.sprint_inhibited {
+            self.clear_sprint();
             self.sprint_classifier_state = ClassifierState::default();
         }
     }
@@ -541,6 +562,20 @@ impl Model {
         self.last_update = Some(now);
         let gain_at = |gain: f64| 1.0 - (1.0 - gain.clamp(0.0, 1.0)).powf(legacy_steps);
 
+        // End the old gait before classifying this report. A returning nonzero
+        // shoe sample must not renew an already expired episode.
+        if gait_mode
+            && self
+                .last_motion
+                .is_some_and(|at| now.saturating_duration_since(at) >= GAIT_MOTION_EXPIRY)
+        {
+            self.expire_gait_motion();
+            self.calibration_cadence.end_episode();
+            self.clear_stride_evidence();
+            self.clear_sprint();
+            self.sprint_classifier_state = ClassifierState::default();
+        }
+
         let sensor_heading = quaternion_heading(quaternion);
 
         let previous_heading = self.heading;
@@ -548,11 +583,11 @@ impl Model {
         let turn_rate = self.update_turn_rate(now, previous_heading, gait_mode, params);
 
         self.legacy_cadence
-            .update(now, left_grounded, right_grounded, legacy_steps);
+            .update(now, left_grounded, right_grounded, legacy_steps, false);
         self.cadence = self.legacy_cadence.hz;
         if sample.fresh_left && sample.fresh_right {
             self.calibration_cadence
-                .update(now, left_grounded, right_grounded, legacy_steps);
+                .update(now, left_grounded, right_grounded, legacy_steps, true);
         } else {
             self.calibration_cadence = CadenceState::default();
         }
@@ -666,6 +701,7 @@ impl Model {
 
         let mut gait_direction = None;
         let mut direction_corroborated = false;
+        let mut direction_strong = false;
         let mut single_foot = false;
 
         if gait_mode {
@@ -843,6 +879,7 @@ impl Model {
                 let strong_enough =
                     magnitude * f64::from(params.base_scale) >= 0.5 * self.energy.max(0.0).sqrt();
 
+                direction_strong = strong_enough;
                 if single_foot
                     || precision
                     || direction_change.abs() < REVERSAL_ANGLE_DEGREES
@@ -977,7 +1014,18 @@ impl Model {
                     } else {
                         1.0
                     };
-                    let time_constant = base_time_constant * paired_response;
+                    // A weak single-shoe pulse must not receive the fast turn gain
+                    // during established gait. Retain deliberate strong/corroborated
+                    // turns and all immediate precision/reversal paths.
+                    let time_constant = if params.paired_steering >= 0.5
+                        && response.corroborated_only
+                        && !direction_corroborated
+                        && !direction_strong
+                    {
+                        response_tau(params.accel_up).max(WEAK_UNCORROBORATED_TURN_TAU)
+                    } else {
+                        base_time_constant * paired_response
+                    };
                     self.move_offset +=
                         (-(-elapsed_seconds / time_constant).exp_m1()) * direction_change;
                 }
@@ -1039,11 +1087,15 @@ impl Model {
                 self.stride_prev[i] = 0.;
             }
         }
-        if !self.moving || !sample.fresh_left || !sample.fresh_right {
-            self.stride_start = [None; 2];
-            self.stride_complete = [None; 2];
-            self.stride_integral = [0.; 2];
-            self.stride_prev = [0.; 2];
+        if !self.moving
+            || !sample.fresh_left
+            || !sample.fresh_right
+            || (gait_mode
+                && gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES))
+        {
+            // A completed stride belongs to its direction episode. Neither
+            // live nor calibration scoring may reuse it across a reversal.
+            self.clear_stride_evidence();
         }
         let mut sum = 0.;
         let mut count = 0;
@@ -1054,6 +1106,14 @@ impl Model {
             }
         }
         self.stride_score = (count == 2).then(|| sum / 2.);
+        // A stale shoe or accepted sharp reversal cannot inherit an engaged sprint.
+        // Keep this eligibility in the model so training features and the calibrated
+        // live shadow also reject the same observation.
+        self.sprint_inhibited = gait_mode
+            && (!sample.fresh_left
+                || !sample.fresh_right
+                || !self.moving
+                || gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES));
         self.update_sprint(now, gait_mode, params);
     }
 
@@ -1151,6 +1211,23 @@ impl Model {
         self.cruise_since = None;
     }
 
+    fn expire_gait_motion(&mut self) {
+        #[cfg(test)]
+        {
+            self.weak_last_support = None;
+            self.weak_alternations = 0;
+        }
+        self.energy = 0.0;
+        self.gait_peaks.clear();
+        self.last_motion = None;
+        // Do not classify the next step using the previous gait episode.
+        self.last_coarse_motion = None;
+        self.last_active_l = None;
+        self.last_active_r = None;
+        self.amp = 0.0;
+        self.speed = 0.0;
+    }
+
     fn update_gait_amplitude(
         &mut self,
         sample: &Sample,
@@ -1173,21 +1250,7 @@ impl Model {
             || (!sample.fresh_left && !sample.fresh_right);
 
         if expired {
-            #[cfg(test)]
-            {
-                self.weak_last_support = None;
-                self.weak_alternations = 0;
-            }
-            self.energy = 0.0;
-            self.gait_peaks.clear();
-            self.last_motion = None;
-            // A completed stop ends the gait episode. Do not classify the next small
-            // step using the previous episode's coarse or bilateral activity.
-            self.last_coarse_motion = None;
-            self.last_active_l = None;
-            self.last_active_r = None;
-            self.amp = 0.0;
-            self.speed = 0.0;
+            self.expire_gait_motion();
         } else if precision_step {
             // Bypass gait-energy smoothing for precision steps.
             self.amp = input;
@@ -1296,14 +1359,15 @@ impl Model {
             if self.moving && cosine < 0.0 {
                 self.cruise_on = false;
                 self.cruise_since = None;
-            } else if self.moving && self.cruise_since.is_none() {
-                self.cruise_since = Some(now);
-            }
-            if self
-                .cruise_since
-                .is_some_and(|at| now.duration_since(at).as_secs_f32() >= params.cruise_engage_s)
-            {
-                self.cruise_on = true;
+            } else if self.moving {
+                let since = *self.cruise_since.get_or_insert(now);
+                if now.saturating_duration_since(since).as_secs_f32() >= params.cruise_engage_s {
+                    self.cruise_on = true;
+                }
+            } else if !self.cruise_on {
+                // Only uninterrupted movement qualifies for initial cruise engagement.
+                // An engaged cruise still holds until an explicit backward step.
+                self.cruise_since = None;
             }
         } else {
             self.cruise_on = false;
@@ -1317,19 +1381,28 @@ impl Model {
         }
     }
 
+    fn clear_sprint(&mut self) {
+        self.sprinting = false;
+        self.sprint_since = None;
+        self.sprint_below_since = None;
+    }
+
     fn update_sprint(&mut self, now: Instant, gait_mode: bool, params: &Params) {
         let sprint_threshold = params.sprint_threshold as f64;
 
         if gait_mode {
-            // Require a sustained sprint threshold crossing; release on stopping or below the
-            // hysteresis boundary.
-            if !self.moving {
-                self.sprinting = false;
-                self.sprint_since = None;
+            if !self.moving || self.sprint_inhibited {
+                self.clear_sprint();
             } else if self.sprinting {
-                if self.out_speed < sprint_threshold * SPRINT_RELEASE_RATIO {
-                    self.sprinting = false;
-                    self.sprint_since = None;
+                if self.out_speed < sprint_threshold * SPRINT_HARD_RELEASE_RATIO {
+                    self.clear_sprint();
+                } else if self.out_speed < sprint_threshold * SPRINT_RELEASE_RATIO {
+                    let below = *self.sprint_below_since.get_or_insert(now);
+                    if now.saturating_duration_since(below) >= SPRINT_RELEASE_GRACE {
+                        self.clear_sprint();
+                    }
+                } else {
+                    self.sprint_below_since = None;
                 }
             } else if self.out_speed >= sprint_threshold {
                 let since = *self.sprint_since.get_or_insert(now);

@@ -35,6 +35,8 @@ static constexpr std::uint8_t shoe_position_mode = 0x01;
 static constexpr std::uint8_t recenter_button_mask = 0x80;
 static constexpr std::size_t shoe_idle_offset = 9;
 static constexpr std::array<std::uint8_t, 2> shoe_idle_marker{0x4e, 0x20};
+static constexpr std::size_t shoe_optical_quality_offset = 26;
+static constexpr std::size_t shoe_optical_present_size = 27;
 static constexpr double quaternion_scale = 16384.0;
 static constexpr double minimum_quaternion_norm_squared = 0.81;
 static constexpr double maximum_quaternion_norm_squared = 1.21;
@@ -73,10 +75,12 @@ void SensorDecoder::reset() {
     direction_button_.reset();
 }
 
-SensorFrame SensorDecoder::parse(std::span<const std::uint8_t> input) {
+SensorFrame SensorDecoder::parse(std::span<const std::uint8_t> input, bool retain_raw) {
     SensorFrame frame;
     const auto bytes = align_frame(input);
-    frame.raw.assign(bytes.begin(), bytes.end());
+
+    if (retain_raw)
+        frame.raw.assign(bytes.begin(), bytes.end());
 
     if (bytes.size() <= payload_offset ||
         !std::equal(kFrameHeader.begin(), kFrameHeader.end(), bytes.begin()))
@@ -209,6 +213,15 @@ SensorFrame SensorDecoder::parse(std::span<const std::uint8_t> input) {
 
         frame.idle = std::equal(shoe_idle_marker.begin(), shoe_idle_marker.end(),
                                 bytes.begin() + shoe_idle_offset);
+
+        // Optical quality is the trailing byte of the full position report; the
+        // metadata word shares the idle marker slot (bytes 9-10, little-endian).
+        if (bytes.size() >= shoe_optical_present_size) {
+            frame.optical_present = true;
+            frame.optical_quality = bytes[shoe_optical_quality_offset];
+            frame.optical_metadata =
+                static_cast<std::int16_t>(read_u16_le(bytes.data() + shoe_idle_offset));
+        }
 
         return frame;
     }

@@ -151,6 +151,21 @@ pub fn phase_at(elapsed: Duration, preparation: u64) -> (Phase, f64) {
     (Phase::Done, 0.0)
 }
 
+fn valid_prompt_label(elapsed: Duration, preparation: u64, stage: usize, second: f64) -> bool {
+    let (phase, remaining) = phase_at(elapsed, preparation);
+    if let Phase::Measure(expected) = phase {
+        // Permit sub-microsecond serialization/rounding differences, not a
+        // different prompted phase or a relabeled training/held-out sample.
+        stage == expected
+            && second.is_finite()
+            && second >= 0.0
+            && second < STAGES[expected].seconds as f64
+            && (second - (STAGES[expected].seconds as f64 - remaining)).abs() <= 1e-6
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Recorded {
     pub stage: usize,
@@ -298,19 +313,21 @@ impl SavedRun {
 
         let start = Instant::now();
         let mut samples = Vec::with_capacity(self.samples.len());
-        let mut previous = 0;
+        let mut previous = None;
 
         for r in self.samples {
-            if r.stage >= STAGES.len()
-                || !r.second.is_finite()
-                || r.second < 0.0
-                || r.second >= STAGES[r.stage].seconds as f64
-                || r.elapsed_ns < previous
+            if previous.is_some_and(|t| r.elapsed_ns <= t)
                 || r.elapsed_ns > (self.preparation + duration()) * 1_000_000_000
+                || !valid_prompt_label(
+                    Duration::from_nanos(r.elapsed_ns),
+                    self.preparation,
+                    r.stage,
+                    r.second,
+                )
             {
                 return Err("Invalid sample timestamp or stage in capture".into());
             }
-            previous = r.elapsed_ns;
+            previous = Some(r.elapsed_ns);
             let sample = Sample {
                 time: start + Duration::from_nanos(r.elapsed_ns),
                 q: r.q,
@@ -571,6 +588,23 @@ fn validate_capture(run: &Run) -> Result<f64, String> {
     }
 
     let data = &run.samples;
+    if data.iter().any(|r| {
+        !r.sample.valid()
+            || r.sample
+                .time
+                .checked_duration_since(run.start)
+                .is_none_or(|elapsed| {
+                    !valid_prompt_label(elapsed, run.preparation, r.stage, r.second)
+                })
+    }) || data
+        .windows(2)
+        .any(|w| w[1].sample.time <= w[0].sample.time)
+    {
+        return Err(
+            "Invalid sensor sample, timestamp or prompted stage in capture. No settings changed."
+                .into(),
+        );
+    }
     let mut model = Model::default();
     let mut headings = Vec::new();
 
@@ -882,6 +916,9 @@ fn describe(r: &Replay, held: bool) -> String {
 }
 
 fn stop_response(data: &[Recorded], p: &Params, noise: f64) -> Result<f64, String> {
+    let mut stops = data.iter().filter(|r| r.stage == STOP);
+    let first_stop = stops.next().ok_or("No measured final stop")?.second;
+    let last_stop = stops.next_back().map_or(first_stop, |r| r.second);
     let last_motion = data
         .iter()
         .filter(|r| r.stage == STOP && r.gait_sample().magnitude() > noise)
@@ -889,7 +926,7 @@ fn stop_response(data: &[Recorded], p: &Params, noise: f64) -> Result<f64, Strin
         .next_back()
         .unwrap_or(0.0);
 
-    if STAGES[STOP].seconds as f64 - last_motion < MIN_FINAL_STILLNESS_SECONDS {
+    if last_stop - last_motion.max(first_stop) < MIN_FINAL_STILLNESS_SECONDS {
         return Err("Final stop contains less than 1.5 seconds of measured stillness".into());
     }
 
@@ -1260,6 +1297,15 @@ impl SteeringMetrics {
             .iter()
             .all(|value| value.is_finite())
     }
+
+    fn regresses(self, reference: Self) -> bool {
+        !self.is_finite()
+            || !reference.is_finite()
+            || (self.speed - reference.speed).abs() > 0.002
+            || self.lateral > reference.lateral + 0.002
+            || self.angle_p90 > reference.angle_p90 + 0.5
+            || self.angle_rmse > reference.angle_rmse + 0.5
+    }
 }
 
 pub fn fit_shoe_steering(run: &Run, profile: &Params) -> Result<[f32; 6], String> {
@@ -1290,66 +1336,14 @@ pub fn fit_shoe_steering(run: &Run, profile: &Params) -> Result<[f32; 6], String
         base.set(key, 0.0);
     }
 
-    let biases = fit_forward_shoe_biases(&run.samples)?;
+    let (biases, fade) = select_shoe_steering(&run.samples, &base)?;
     let baseline_metrics = evaluate_shoe_steering(&run.samples, &base, [[0.0; 2]; 2], [0.0; 2]);
-    let mut model = Model::default();
-    let mut pace: [Vec<f64>; 7] = std::array::from_fn(|_| Vec::new());
-
-    for r in &run.samples {
-        model.update_at(&r.sample_for(&base), &base);
-
-        if r.second >= 1.0 && r.second < 5.0 {
-            pace[r.stage].push(model.unscaled_gait_pace(&base));
-        }
-    }
-
-    let slow = median(&pace[BRISK]);
-    let fast = median(&pace[RUN]);
-    eprintln!("SHOE TRAIN PACE speedwalk={slow} run={fast}");
-
-    if !slow.is_finite() || !fast.is_finite() || slow <= 0.0 || fast <= slow {
-        return Err("Walking and running paces are not separated in the capture.".into());
-    }
-
-    // Select the fade only on training data; a distinct forward-run
-    // stage represents a different gait, not evidence to extrapolate.
-    let mut ranked_candidates = Vec::new();
-
-    for fade_start_factor in [0.6, 0.8, 1.0] {
-        for fade_end_factor in [0.2, 0.5, 0.8, 1.0] {
-            let fade = [
-                (slow * fade_start_factor) as f32,
-                (slow + (fast - slow) * fade_end_factor) as f32,
-            ];
-            let candidate_metrics = evaluate_shoe_steering(&run.samples, &base, biases, fade);
-
-            if candidate_metrics[0][RUN].angle_p90 <= baseline_metrics[0][RUN].angle_p90 + 0.3
-                && candidate_metrics[0][RUN].lateral <= baseline_metrics[0][RUN].lateral + 0.001
-            {
-                let loss = FORWARD_GAIT_STAGES
-                    .iter()
-                    .map(|&i| candidate_metrics[0][i].angle_rmse)
-                    .sum::<f64>();
-                ranked_candidates.push((loss, fade, candidate_metrics));
-            }
-        }
-    }
-
-    ranked_candidates.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let (_, fade, candidate_metrics) = ranked_candidates
-        .first()
-        .ok_or("No shoe correction passed training stability checks.")?;
+    let candidate_metrics = evaluate_shoe_steering(&run.samples, &base, biases, fade);
 
     // No selection on the held-out half. Reject if walking/turning or
     // running is worse beyond the declared measurement tolerance.
     for i in MOVEMENT_STAGES {
-        if !candidate_metrics[1][i].is_finite()
-            || !baseline_metrics[1][i].is_finite()
-            || (candidate_metrics[1][i].speed - baseline_metrics[1][i].speed).abs() > 0.002
-            || candidate_metrics[1][i].lateral > baseline_metrics[1][i].lateral + 0.002
-            || candidate_metrics[1][i].angle_p90 > baseline_metrics[1][i].angle_p90 + 0.5
-            || candidate_metrics[1][i].angle_rmse > baseline_metrics[1][i].angle_rmse + 0.5
-        {
+        if candidate_metrics[1][i].regresses(baseline_metrics[1][i]) {
             return Err(format!(
                 "Held-out {} steering stability regressed. Settings unchanged.",
                 STAGES[i].name
@@ -1368,6 +1362,45 @@ pub fn fit_shoe_steering(run: &Run, profile: &Params) -> Result<[f32; 6], String
 
     if !new_loss.is_finite() || new_loss >= old_loss {
         return Err("Saved capture does not support a better shoe correction.".into());
+    }
+
+    // A correction that beats zero bias is not necessarily better than the
+    // user's existing correction. Use that profile only as an acceptance
+    // reference, never to rank or retune candidates against held-out data.
+    let current_biases = [
+        [profile.left_gait_yaw, profile.left_gait_yaw_fast],
+        [profile.right_gait_yaw, profile.right_gait_yaw_fast],
+    ];
+    let current_fade = [profile.gait_yaw_fade_start, profile.gait_yaw_fade_end];
+    if current_fade.iter().all(|v| v.is_finite())
+        && current_fade[0] > 0.0
+        && current_fade[1] > current_fade[0]
+        && current_biases.iter().flatten().any(|&v| v != 0.0)
+        && current_biases
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() <= 30.0)
+    {
+        let current_metrics =
+            evaluate_shoe_steering(&run.samples, &base, current_biases, current_fade);
+        for i in MOVEMENT_STAGES {
+            if candidate_metrics[1][i].regresses(current_metrics[1][i]) {
+                return Err(format!(
+                    "Held-out {} steering regressed against the existing correction. Settings unchanged.",
+                    STAGES[i].name
+                ));
+            }
+        }
+        let current_loss = [FINE, WALK, BRISK]
+            .iter()
+            .map(|&i| current_metrics[1][i].angle_rmse)
+            .sum::<f64>();
+        if new_loss >= current_loss {
+            return Err(
+                "Saved capture does not improve the existing shoe correction. Settings unchanged."
+                    .into(),
+            );
+        }
     }
 
     eprintln!("SHOE TRAINED {biases:?} fade={fade:?}");
@@ -1395,6 +1428,67 @@ pub fn fit_shoe_steering(run: &Run, profile: &Params) -> Result<[f32; 6], String
         fade[0],
         fade[1],
     ])
+}
+
+fn select_shoe_steering(
+    samples: &[Recorded],
+    base: &Params,
+) -> Result<([[f32; 2]; 2], [f32; 2]), String> {
+    // Reconstruct the nominal training trace before any stateful replay.
+    // Otherwise a prior stage's held-out half influences the next stage.
+    let training = combined::training_traces(samples);
+    let samples = &training[0];
+    let biases = fit_forward_shoe_biases(samples)?;
+    let baseline_metrics = evaluate_shoe_steering(samples, base, [[0.0; 2]; 2], [0.0; 2]);
+    let mut model = Model::default();
+    let mut pace: [Vec<f64>; 7] = std::array::from_fn(|_| Vec::new());
+
+    for r in samples {
+        model.update_at(&r.sample_for(base), base);
+
+        if r.second >= 1.0 && r.second < 5.0 {
+            pace[r.stage].push(model.unscaled_gait_pace(base));
+        }
+    }
+
+    let slow = median(&pace[BRISK]);
+    let fast = median(&pace[RUN]);
+    eprintln!("SHOE TRAIN PACE speedwalk={slow} run={fast}");
+
+    if !slow.is_finite() || !fast.is_finite() || slow <= 0.0 || fast <= slow {
+        return Err("Walking and running paces are not separated in the capture.".into());
+    }
+
+    // Select the fade only on training data; a distinct forward-run
+    // stage represents a different gait, not evidence to extrapolate.
+    let mut ranked_candidates = Vec::new();
+
+    for fade_start_factor in [0.6, 0.8, 1.0] {
+        for fade_end_factor in [0.2, 0.5, 0.8, 1.0] {
+            let fade = [
+                (slow * fade_start_factor) as f32,
+                (slow + (fast - slow) * fade_end_factor) as f32,
+            ];
+            let candidate_metrics = evaluate_shoe_steering(samples, base, biases, fade);
+
+            if candidate_metrics[0][RUN].angle_p90 <= baseline_metrics[0][RUN].angle_p90 + 0.3
+                && candidate_metrics[0][RUN].lateral <= baseline_metrics[0][RUN].lateral + 0.001
+            {
+                let loss = FORWARD_GAIT_STAGES
+                    .iter()
+                    .map(|&i| candidate_metrics[0][i].angle_rmse)
+                    .sum::<f64>();
+                ranked_candidates.push((loss, fade));
+            }
+        }
+    }
+
+    ranked_candidates.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let (_, fade) = ranked_candidates
+        .first()
+        .ok_or("No shoe correction passed training stability checks.")?;
+
+    Ok((biases, *fade))
 }
 
 fn evaluate_shoe_steering(

@@ -6,6 +6,10 @@ A Linux desktop controller for KAT Walk treadmills, with SteamVR and OpenXR inte
 
 On the release page, download the x86-64 AppImage under Assets. Make it executable and open it. Device permissions and separate VR driver setup are described below.
 
+## Unofficial project
+
+This is an independently maintained community application for compatibility with documented and observed KAT Walk hardware behaviour. It is not affiliated with, endorsed by, sponsored by, or an official product of KAT VR. KAT, KAT Walk and KAT VR are trademarks of their respective owners and are used only to identify compatible hardware.
+
 ## Screenshots
 
 ![Home dashboard showing sensor readiness and daily activity](docs/images/dashboard.png)
@@ -36,6 +40,11 @@ Rust 1.95 or newer, a C++20 compiler, GNU Make, Bash 5.1 or newer, Cairo and the
 ## Build and run
 
 Download the source from [Releases](https://github.com/Tectonicwave/Katwalk-vr/releases) or clone it into a permanent directory before registering the drivers.
+
+```sh
+git clone https://github.com/Tectonicwave/Katwalk-vr.git
+cd Katwalk-vr
+```
 
 ### Fedora
 
@@ -80,6 +89,8 @@ make -C openxr-driver
 make -C openvr-driver
 ```
 
+The desktop controller, native C++ tools and OpenVR driver can be built without Vulkan headers by omitting `make -C openxr-driver`. The `./install-vr` convenience installer still requires the OpenXR layer; for OpenVR-only registration, use `./openvr-driver/install.sh` from the host after building that driver.
+
 Set up device permissions below before launching. Close SteamVR and VR games before running:
 
 ```sh
@@ -115,7 +126,16 @@ sudo modprobe uinput
 sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
 ```
 
-Reconnect the receiver if permissions do not update. Check `lsusb` for vendor ID `c4f4`, wake the sensors and inspect the Devices page for fresh reports. Close other treadmill controllers. Run as your normal desktop user, not root. The rules grant local-session access through logind; on systems without logind, arrange a narrowly scoped device ACL. Do not make all HID devices world-writable.
+Reconnect the receiver if permissions do not update. Close other treadmill controllers. Run as your normal desktop user, not root. The rules grant local-session access through logind; on systems without logind, arrange a narrowly scoped device ACL. Do not make all HID devices world-writable.
+
+If movement is unavailable, distinguish these conditions in the Devices page:
+
+- **Receiver absent:** check the USB connection and `lsusb` for vendor ID `c4f4`.
+- **Receiver visible but access denied:** check the host udev rules and permissions on the matching hidraw device.
+- **Receiver open but sensors unidentified:** wake the direction sensor and both shoes, and allow their identification reports to arrive.
+- **Sensors identified but no fresh motion reports:** check individual sensor freshness, wake the affected sensor and resolve any disconnection before moving. An identified sensor alone does not establish valid motion.
+
+See the [hardware notes](docs/HARDWARE.md#runtime-states) for more diagnostic states.
 
 Close the app normally or with Ctrl+C from the launcher so the receiver can shut down safely.
 
@@ -158,7 +178,3 @@ is not cleared for distribution under the new terms.
 
 This is a source-available project, not an OSI-approved open-source
 distribution under the noncommercial terms.
-
-## Unofficial project
-
-This is an independently maintained community application. It is not affiliated with, endorsed by, sponsored by, or an official product of KAT VR. KAT, KAT Walk and KAT VR are trademarks of their respective owners and are used only to identify compatible hardware.

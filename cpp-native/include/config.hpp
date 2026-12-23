@@ -42,7 +42,11 @@ inline Json default_params() {
             {"cruise_enabled", 0.0},   {"cruise_speed", 3.5},    {"cruise_engage_s", 1.0},
             {"sprint_threshold", 3.8}, {"speed_scale", 1.0},     {"base_scale", 1.0 / 350.0},
             {"accel_up", 0.15},        {"accel_down", 0.30},     {"cadence_gain", 1.5},
-            {"min_cadence", 1.4},      {"pace_model", 0.0},      {"walking_vibration", 0.0}};
+            {"min_cadence", 1.4},      {"pace_model", 0.0},      {"walking_vibration", 0.0},
+            {"paired_steering", 0.0},  {"left_gait_yaw", 0.0},   {"right_gait_yaw", 0.0},
+            {"left_gait_yaw_fast", 0.0}, {"right_gait_yaw_fast", 0.0},
+            {"gait_yaw_fade_start", 0.0}, {"gait_yaw_fade_end", 0.0},
+            {"turn_slowdown", 0.0}, {"speed_headroom", 1.0}, {"heading_mode", 0.0}};
 }
 
 inline Json load_profile_store(const fs::path& path = config_dir() / "config.json") {

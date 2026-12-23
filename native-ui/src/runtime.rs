@@ -39,6 +39,10 @@ const CONTACT_CONFIRM_REPORTS: u8 = 2;
 const C2_MIN_OPTICAL_QUALITY: u8 = 25;
 const RECEIVER_POLL_PERIOD: Duration = Duration::from_secs(1);
 const SEAT_KEEPALIVE_PERIOD: Duration = Duration::from_millis(300);
+// Bound both report work and interrupted read attempts before returning to
+// the outer loop (stop, game selection and receiver maintenance).
+const RECEIVER_DRAIN_ATTEMPTS: usize = 16;
+const UI_SNAPSHOT_PERIOD: Duration = Duration::from_millis(8);
 
 // KatPoses shared-memory layout, matching the native ABI.
 const POSE_FRAME_BYTES: usize = 168;
@@ -429,20 +433,34 @@ fn run(
 
         let now = Instant::now();
         sensors.walking_haptics.tick(file, now);
-        let report = match sensors.decoder.as_mut() {
-            Some(decoder) => connection.read_report(file, now, decoder),
-            None => Err("Receiver decoder unavailable".into()),
+        let mut processed_report = false;
+        let report = if sensors.decoder.is_some() {
+            connection.wait_for_report(file, now).and_then(|readable| {
+                if !readable {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                drain_receiver_reports(file, &stop, |file, bytes| {
+                    processed_report = true;
+                    // Decode and consume each report before reading the next one.
+                    // In particular, channel assignment can change during a burst.
+                    if let Some(frame) = sensors.decoder.as_mut().and_then(|d| d.parse(bytes))
+                        && sensors
+                            .process_frame(file, frame, Instant::now(), &services)
+                            .is_break()
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    sensors.finish_iteration(file, &services);
+                    ControlFlow::Continue(())
+                })
+                .map_err(|error| format!("receiver read failed: {error}"))
+            })
+        } else {
+            Err("Receiver decoder unavailable".into())
         };
         match report {
-            Ok(Some(frame)) => {
-                if sensors
-                    .process_frame(file, frame, Instant::now(), &services)
-                    .is_break()
-                {
-                    continue;
-                }
-            }
-            Ok(None) => {}
+            Ok(ControlFlow::Break(())) => continue,
+            Ok(ControlFlow::Continue(())) => {}
             Err(reason) => {
                 sensors.disconnect(file, &reason, &services);
                 reader = None;
@@ -454,7 +472,9 @@ fn run(
             }
         }
 
-        sensors.finish_iteration(file, &services);
+        if !processed_report {
+            sensors.finish_iteration(file, &services);
+        }
     }
 
     sensors.shutdown(reader.as_mut(), &services);
@@ -502,6 +522,8 @@ struct SensorSession {
     sensor_rates: SensorRates,
     motion_rate: RateMeter,
     body_quat: Option<[f64; 4]>,
+    last_display: Option<Instant>,
+    calibration_muted: bool,
 }
 
 impl ReceiverConnection {
@@ -635,12 +657,7 @@ impl ReceiverConnection {
         ControlFlow::Continue(())
     }
 
-    fn read_report(
-        &mut self,
-        file: &mut File,
-        now: Instant,
-        decoder: &mut Decoder,
-    ) -> Result<Option<Frame>, String> {
+    fn wait_for_report(&mut self, file: &mut File, now: Instant) -> Result<bool, String> {
         let poll_command = if now.duration_since(self.last_poll) >= RECEIVER_POLL_PERIOD {
             send_command(file, &POLL)
                 .map(|()| self.last_poll = now)
@@ -675,18 +692,8 @@ impl ReceiverConnection {
         };
         let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
         let poll_error = (ready < 0).then(std::io::Error::last_os_error);
-        let readable = receiver_poll_readable(ready, pollfd.revents, poll_error)
-            .map_err(|error| format!("receiver poll failed: {error}"))?;
-
-        if !readable {
-            return Ok(None);
-        }
-
-        let mut buf = [0u8; 64];
-        let n = receiver_read_count(file.read(&mut buf))
-            .map_err(|error| format!("receiver read failed: {error}"))?;
-
-        Ok(decoder.parse(&buf[..n]))
+        receiver_poll_readable(ready, pollfd.revents, poll_error)
+            .map_err(|error| format!("receiver poll failed: {error}"))
     }
 }
 
@@ -713,6 +720,8 @@ impl SensorSession {
             sensor_rates: SensorRates::default(),
             motion_rate: RateMeter::default(),
             body_quat: None,
+            last_display: None,
+            calibration_muted: false,
         }
     }
 
@@ -746,6 +755,12 @@ impl SensorSession {
         sample_now: Instant,
         services: &RuntimeServices,
     ) -> ControlFlow<()> {
+        // A report can arrive after the adaptive direction deadline but
+        // before the poll loop notices it. End the old epoch before accepting
+        // this report, especially before a body packet renews last_body.
+        if self.body_quat.is_some() {
+            self.expire_direction_if_due(file, sample_now, services);
+        }
         let motion = match frame {
             Frame::Foot {
                 role,
@@ -933,8 +948,12 @@ impl SensorSession {
                     <= self.sensor_rates.freshness_window(channel, sample_now)
             })
         };
-        let left_ready = fresh(self.left_shoe.last_report, Role::Left.index());
-        let right_ready = fresh(self.right_shoe.last_report, Role::Right.index());
+        // An expired reading retains its report timestamp for reacquisition
+        // accounting, but it cannot become ready without a new position.
+        let left_ready = self.left_shoe.position.is_some()
+            && fresh(self.left_shoe.last_report, Role::Left.index());
+        let right_ready = self.right_shoe.position.is_some()
+            && fresh(self.right_shoe.last_report, Role::Right.index());
 
         if !left_ready {
             self.left_shoe.expire_measurement();
@@ -953,6 +972,25 @@ impl SensorSession {
             fresh_left: left_ready,
             fresh_right: right_ready,
         }
+    }
+
+    fn observe_calibration(
+        &mut self,
+        sample: Sample,
+        gait_contact: [bool; 2],
+        calibration: &Mutex<Capture>,
+    ) -> bool {
+        let muted = calibration
+            .lock()
+            .map(|mut c| c.observe(sample, gait_contact))
+            .unwrap_or(true);
+        if self.calibration_muted && !muted {
+            // The display model runs during capture, but its speed, cruise,
+            // stride and sprint state must never carry into gameplay.
+            self.model.reset_motion();
+        }
+        self.calibration_muted = muted;
+        muted
     }
 
     fn process_motion(
@@ -975,23 +1013,34 @@ impl SensorSession {
             left_ready && self.left_shoe.contact_reports >= CONTACT_CONFIRM_REPORTS,
             right_ready && self.right_shoe.contact_reports >= CONTACT_CONFIRM_REPORTS,
         ];
-        let muted = services
-            .calibration
-            .lock()
-            .map(|mut c| c.observe(sample, gait_contact))
-            .unwrap_or(true);
+        let muted = self.observe_calibration(sample, gait_contact, services.calibration);
+        if muted {
+            services.output.neutral();
+        }
 
         if !valid_quaternion(quat) {
             self.walking_haptics.suspend(file, sample_now);
             self.model.reset_motion();
             services.output.neutral();
+            // An explicitly invalid direction ends the fusion epoch even
+            // when the next valid quaternion arrives before the timeout.
+            // Do not carry either shoe's pre-fault contact into recovery.
+            self.stall = true;
+            self.left_shoe = ShoeReading::default();
+            self.right_shoe = ShoeReading::default();
+            self.fitness_observer.finish(services.fitness);
 
             if let Ok(mut live) = services.state.write() {
                 live.connected = false;
                 live.status = "Invalid direction sensor orientation".into();
                 sync_haptics(&mut live, &self.walking_haptics);
-                live.left_ready = left_ready;
-                live.right_ready = right_ready;
+                live.left_ready = false;
+                live.right_ready = false;
+                live.foot_l = [0, 0];
+                live.foot_r = [0, 0];
+                live.grounded_l = false;
+                live.grounded_r = false;
+                live.fitness = self.fitness_observer.telemetry();
                 live.sensor_rate_hz = self.sensor_rates.snapshot(sample_now);
                 live.motion_rate_hz = 0;
                 live.output_rate_hz = 0;
@@ -1020,6 +1069,14 @@ impl SensorSession {
         };
         self.model.update_at(&motion_sample, &params);
         self.motion_rate.observe(sample_now);
+        let hmd = self.hmd_reader.poll(sample_now);
+        // Starting calibration can race with motion processing after the
+        // capture observation. Serialize the final output decision with
+        // begin/cancel/finish, and keep a report muted if either check saw
+        // an active capture.
+        let capture = services.calibration.lock();
+        let muted = muted || capture.as_ref().map_or(true, |c| c.run.is_some());
+        self.calibration_muted |= muted;
         self.walking_haptics.observe(
             file,
             &sample,
@@ -1027,7 +1084,6 @@ impl SensorSession {
             params.deadzone,
             muted,
         );
-        let hmd = self.hmd_reader.poll(sample_now);
         let recentered = self.apply_recenter(physical_recenter, muted, hmd, services.recenter);
 
         let movement_muted = muted || (!left_ready && !right_ready);
@@ -1057,6 +1113,28 @@ impl SensorSession {
                 sprint: self.model.sprinting,
                 refresh_hz: params.refresh_hz(),
             });
+        }
+        drop(capture);
+
+        // The shared LiveState is a display snapshot, not an input to the
+        // movement model, calibration, output mailbox or fitness journal.
+        // Keep safety/UI transitions immediate, including the updater's motion
+        // gate. Build the expensive snapshot only at display cadence otherwise.
+        let Ok(mut shared) = services.state.write() else {
+            return ControlFlow::Continue(());
+        };
+        let flags = MotionDisplayFlags {
+            ready: [left_ready, right_ready],
+            moving: self.model.moving,
+            sprinting: self.model.sprinting,
+            neutral: stick_x as f32 == 0.0 && stick_y as f32 == 0.0,
+            hmd_available: hmd.is_some(),
+        };
+        let haptics_changed = sync_haptics(&mut shared, &self.walking_haptics);
+        let urgent =
+            recentered || haptics_changed || flags.changed(&shared) || shared.params != params;
+        if !display_due(self.last_display, sample_now, urgent) {
+            return ControlFlow::Continue(());
         }
 
         let live = LiveState {
@@ -1091,17 +1169,15 @@ impl SensorSession {
             cal_hmd_offset: self.model.cal_hmd,
             haptics_supported: self.walking_haptics.supported(),
             haptics_level: self.walking_haptics.active_level(),
-            haptics_error: self.walking_haptics.fault(),
+            haptics_error: shared.haptics_error.clone(),
             game_appid: self.active_game.clone(),
             game_name: self.game_name(services.games),
             params,
         };
 
-        if let Ok(mut shared) = services.state.write() {
-            *shared = live.clone();
-        }
-
-        services.publisher.submit(&live, recentered);
+        *shared = live;
+        self.last_display = Some(sample_now);
+        services.publisher.submit(&shared, urgent);
         ControlFlow::Continue(())
     }
 
@@ -1170,17 +1246,25 @@ impl SensorSession {
                 game_appid,
                 game_name,
                 fitness: self.fitness_observer.telemetry(),
+                recenter_seq: self.model.recenter_seq,
+                cal_offset: self.model.cal_heading,
+                cal_hmd_offset: self.model.cal_hmd,
                 ..LiveState::default()
             };
             services.publisher.submit(&live, true);
         }
     }
 
-    fn finish_iteration(&mut self, file: &mut File, services: &RuntimeServices) {
-        if self.last_body.elapsed()
+    fn expire_direction_if_due(
+        &mut self,
+        file: &mut File,
+        now: Instant,
+        services: &RuntimeServices,
+    ) {
+        if now.saturating_duration_since(self.last_body)
             > self
                 .sensor_rates
-                .freshness_window(Role::Direction.index(), Instant::now())
+                .freshness_window(Role::Direction.index(), now)
             && !self.stall
         {
             self.stall = true;
@@ -1192,9 +1276,11 @@ impl SensorSession {
             self.sensor_rates = SensorRates::default();
             self.motion_rate = RateMeter::default();
             self.body_quat = None;
-            self.left_shoe.contact_reports = 0;
-            self.right_shoe.contact_reports = 0;
-            self.walking_haptics.suspend(file, Instant::now());
+            // Resetting the rate meters can widen their freshness windows.
+            // No shoe reading from the old epoch may become fresh again.
+            self.left_shoe = ShoeReading::default();
+            self.right_shoe = ShoeReading::default();
+            self.walking_haptics.suspend(file, now);
             self.model.reset_motion();
             services.output.neutral();
 
@@ -1218,7 +1304,10 @@ impl SensorSession {
                 services.publisher.submit(&live, true);
             }
         }
+    }
 
+    fn finish_iteration(&mut self, file: &mut File, services: &RuntimeServices) {
+        self.expire_direction_if_due(file, Instant::now(), services);
         self.walking_haptics.tick(file, Instant::now());
 
         if let Ok(mut live) = services.state.write()
@@ -2016,6 +2105,12 @@ fn receiver_poll_readable(
     poll_error: Option<std::io::Error>,
 ) -> std::io::Result<bool> {
     if ready < 0 {
+        if poll_error
+            .as_ref()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+        {
+            return Ok(false);
+        }
         return Err(
             poll_error.unwrap_or_else(|| std::io::Error::other("poll failed without an OS error"))
         );
@@ -2038,6 +2133,57 @@ fn receiver_read_count(result: std::io::Result<usize>) -> std::io::Result<usize>
         )),
         other => other,
     }
+}
+
+/// Read the nonblocking HID descriptor until drained or the work budget is
+/// exhausted. Each successful read is a single report; never concatenate reads.
+fn drain_receiver_reports<R: Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    mut consume: impl FnMut(&mut R, &[u8]) -> ControlFlow<()>,
+) -> std::io::Result<ControlFlow<()>> {
+    use std::io::ErrorKind;
+
+    let mut buf = [0u8; 64];
+    for _ in 0..RECEIVER_DRAIN_ATTEMPTS {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match receiver_read_count(reader.read(&mut buf)) {
+            Ok(n) => {
+                if consume(reader, &buf[..n]).is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+struct MotionDisplayFlags {
+    ready: [bool; 2],
+    moving: bool,
+    sprinting: bool,
+    neutral: bool,
+    hmd_available: bool,
+}
+
+impl MotionDisplayFlags {
+    fn changed(&self, live: &LiveState) -> bool {
+        !live.connected
+            || self.ready != [live.left_ready, live.right_ready]
+            || self.moving != live.moving
+            || self.sprinting != live.sprinting
+            || self.neutral != (live.stick == [0.0, 0.0])
+            || self.hmd_available != live.hmd_yaw.is_some()
+    }
+}
+
+fn display_due(last: Option<Instant>, now: Instant, urgent: bool) -> bool {
+    urgent || last.is_none_or(|last| now.saturating_duration_since(last) >= UI_SNAPSHOT_PERIOD)
 }
 
 /// Consume the OpenXR recenter notification.
