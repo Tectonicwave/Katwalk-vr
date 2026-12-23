@@ -189,6 +189,76 @@ void test_profile_write_targets(const fs::path& path) {
     assert(load_profile_params("broken", path).at("deadzone") == 76.0);
 }
 
+void test_parser_fuzz() {
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    auto next = [&]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state >> 33;
+    };
+    auto random_text = [&](std::size_t limit) {
+        std::string text;
+        const auto length = next() % (limit + 1);
+        for (std::size_t i = 0; i < length; ++i)
+            text.push_back(static_cast<char>(next() & 0xff));
+        return text;
+    };
+    for (int i = 0; i < 2000; ++i) {
+        const auto text = random_text(96);
+        try {
+            const auto parsed = Json::parse(text);
+            (void)parsed.is_object();
+        } catch (const std::exception&) {
+        }
+    }
+    for (int i = 0; i < 2000; ++i) {
+        Json value;
+        switch (next() % 10) {
+        case 0: value = nullptr; break;
+        case 1: value = (next() % 2) == 0; break;
+        case 2: value = static_cast<std::int64_t>(next()); break;
+        case 3: value = std::nan(""); break;
+        case 4: value = random_text(24); break;
+        case 5: value = "+1.25"; break;
+        case 6: value = "--1"; break;
+        case 7: value = Json::array({1, "x"}); break;
+        case 8: value = Json::object({{"x", 1}}); break;
+        default: value = static_cast<double>(next()) / 3.0; break;
+        }
+        bool accepted = false;
+        double parsed = 0.0;
+        try {
+            parsed = profile_number(value, "fuzz");
+            accepted = true;
+        } catch (const std::exception&) {
+        }
+        if (accepted) {
+            assert(std::isfinite(parsed));
+            assert(std::abs(parsed) <= std::numeric_limits<float>::max());
+        }
+    }
+    for (int i = 0; i < 1000; ++i) {
+        Json overrides = Json::object();
+        if (next() % 2 == 0)
+            overrides["fuzz"] = Json::object({{"deadzone", random_text(8)}});
+        Json store = {
+            {"profiles", {{"default", {{"deadzone", random_text(8)}}}}},
+            {"active", "default"},
+            {"game_overrides", overrides},
+        };
+        try {
+            const auto params = effective_profile(store, "fuzz");
+            const Json defaults = default_params();
+            for (auto it = defaults.begin(); it != defaults.end(); ++it) {
+                const auto& key = it.key();
+                assert(params.contains(key));
+                assert(params.at(key).is_number());
+                assert(std::isfinite(params.at(key).get<double>()));
+            }
+        } catch (const std::exception&) {
+        }
+    }
+}
+
 void test_malformed_profile_preserved(const fs::path& path) {
     {
         std::ofstream out(path);
@@ -224,6 +294,7 @@ int main() {
     test_profile_adjustment_limits(path);
     test_profile_management(path);
     test_device_resolution();
+    test_parser_fuzz();
     test_profile_write_targets(temp.path / "write-targets.json");
     test_malformed_profile_preserved(temp.path / "broken.json");
 

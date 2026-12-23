@@ -53,7 +53,7 @@ inline Json load_profile_store(const fs::path& path = config_dir() / "config.jso
     auto store = read_json(path);
 
     if (!store.contains("profiles")) {
-        Json params = store.value("params", Json::object());
+        Json params = store.contains("params") ? store.at("params") : Json::object();
 
         if (!params.is_object())
             throw std::runtime_error("Invalid legacy params");
@@ -75,7 +75,10 @@ inline Json load_profile_store(const fs::path& path = config_dir() / "config.jso
         if (!entry.is_object())
             throw std::runtime_error("Invalid profile value");
 
-    const auto active = store.value("active", std::string("default"));
+    const auto active_entry = store.find("active");
+    const auto active = active_entry != store.end() && active_entry->is_string()
+                            ? active_entry->get<std::string>()
+                            : std::string("default");
 
     if (!profiles.contains(active))
         store["active"] = profiles.begin().key();
