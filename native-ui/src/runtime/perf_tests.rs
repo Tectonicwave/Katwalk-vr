@@ -210,16 +210,17 @@ fn perf_report() {
     let raw_file = fs::File::open(&raw_path).unwrap();
     let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&raw_file);
     let mut buffer = [0u8; POSE_FRAME_BYTES];
-    // SAFETY: pread writes at most buffer.len() bytes into the initialized stack buffer.
     bench("raw_pread_168_x2", 200_000, || {
+        // SAFETY: pread writes at most buffer.len() bytes into the initialized stack buffer.
         let first = unsafe { libc::pread(raw_fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        // SAFETY: pread writes at most buffer.len() bytes into the initialized stack buffer.
         let second = unsafe { libc::pread(raw_fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
         black_box((first, second, buffer[0]));
     });
     let missing = std::ffi::CString::new(raw_dir.join("missing").to_str().unwrap()).unwrap();
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: lstat writes into the provided uninitialized stat buffer.
     bench("raw_lstat_missing", 200_000, || {
+        // SAFETY: lstat writes into the provided uninitialized stat buffer.
         let result = unsafe { libc::lstat(missing.as_ptr(), stat.as_mut_ptr()) };
         black_box(result);
     });
@@ -229,7 +230,7 @@ fn perf_report() {
     });
     bench("raw_open_pread_close", 50_000, || {
         let file = fs::File::open(&raw_path).unwrap();
-        let _ = file.read_exact_at(&mut buffer, 0).unwrap();
+        file.read_exact_at(&mut buffer, 0).unwrap();
         black_box(file);
     });
     let payload = serde_json::to_vec(&live).unwrap();
