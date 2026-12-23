@@ -2271,26 +2271,36 @@ impl VrPoseReaders {
     }
 }
 
-fn read_pose_frame(path: &Path) -> std::io::Result<Option<[u8; POSE_FRAME_BYTES]>> {
+const POSE_IDENTITY_PERIOD: Duration = Duration::from_millis(250);
+const POSE_REOPEN_PERIOD: Duration = Duration::from_millis(250);
+
+struct PoseSource {
+    file: File,
+    device: u64,
+    inode: u64,
+    next_identity_check: Instant,
+}
+
+fn open_pose_source(path: &Path, now: Instant) -> std::io::Result<PoseSource> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    let metadata = file.metadata()?;
 
-    if !file.metadata()?.is_file() {
+    if !metadata.is_file() || metadata.len() < POSE_FRAME_BYTES as u64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "Pose source is not a regular file",
+            "Pose source is not a complete regular file",
         ));
     }
 
-    let mut first = [0; POSE_FRAME_BYTES];
-    let mut second = [0; POSE_FRAME_BYTES];
-    file.read_exact_at(&mut first, 0)?;
-    file.read_exact_at(&mut second, 0)?;
-
-    // A changing record is retried on the next sensor report.
-    Ok((first == second).then_some(first))
+    Ok(PoseSource {
+        file,
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        next_identity_check: now + POSE_IDENTITY_PERIOD,
+    })
 }
 
 /// Accept only changing, complete pose records; an unchanged sequence becomes stale.
@@ -2298,16 +2308,64 @@ fn read_pose_frame(path: &Path) -> std::io::Result<Option<[u8; POSE_FRAME_BYTES]
 struct HmdYaw {
     last_seq: Option<u32>,
     last_change: Option<Instant>,
+    source: Option<PoseSource>,
+    next_open: Option<Instant>,
 }
 
 impl HmdYaw {
     fn poll_path(&mut self, path: &Path, now: Instant) -> Option<f32> {
-        match read_pose_frame(path) {
-            Ok(Some(bytes)) => self.observe(&bytes, now),
-            Ok(None) => None,
-            Err(_) => {
+        if !self.ensure_source(path, now) {
+            return None;
+        }
+        let source = self.source.as_ref()?;
+        let mut first = [0; POSE_FRAME_BYTES];
+        let mut second = [0; POSE_FRAME_BYTES];
+        let read = source.file.read_exact_at(&mut first, 0).is_ok()
+            && source.file.read_exact_at(&mut second, 0).is_ok();
+        if !read || first != second {
+            if !read {
                 *self = Self::default();
-                None
+                self.next_open = Some(now + POSE_REOPEN_PERIOD);
+            }
+
+            return None;
+        }
+
+        self.observe(&first, now)
+    }
+
+    fn ensure_source(&mut self, path: &Path, now: Instant) -> bool {
+        if let Some(source) = &mut self.source
+            && now >= source.next_identity_check
+        {
+            source.next_identity_check = now + POSE_IDENTITY_PERIOD;
+            let same = fs::symlink_metadata(path).ok().is_some_and(|metadata| {
+                metadata.is_file()
+                    && metadata.dev() == source.device
+                    && metadata.ino() == source.inode
+            });
+            if !same {
+                self.source = None;
+            }
+        }
+        if self.source.is_some() {
+            return true;
+        }
+        if self.next_open.is_some_and(|at| now < at) {
+            return false;
+        }
+        match open_pose_source(path, now) {
+            Ok(source) => {
+                self.source = Some(source);
+
+                true
+            }
+            Err(_) => {
+                self.next_open = Some(now + POSE_REOPEN_PERIOD);
+                self.last_seq = None;
+                self.last_change = None;
+
+                false
             }
         }
     }
@@ -2349,6 +2407,8 @@ impl HmdYaw {
 
 #[cfg(test)]
 mod legacy_process_visibility_tests;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod receiver_io_safety_tests;
 #[cfg(test)]
