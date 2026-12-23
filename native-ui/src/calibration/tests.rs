@@ -1,4 +1,5 @@
 use super::*;
+use proptest::prelude::*;
 
 /// Run against an explicitly supplied physical calibration recording.
 /// This does not invent missing individual shoe events or open a receiver.
@@ -2238,6 +2239,38 @@ fn learned_writeback_is_atomic_and_preserves_manual_preferences() {
     assert_eq!(next.effective(Some("game-a")), cleared);
     assert_eq!(cleared.pace_cadence_weight, 0.0);
     assert_eq!(cleared.sprint_classifier_enabled, 0.0);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn saved_capture_parser_validates_or_rejects_arbitrary_bytes(
+        bytes in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let checked = |raw: &[u8]| {
+            if let Ok(saved) = serde_json::from_slice::<SavedRun>(raw)
+                && let Ok((run, base)) = saved.into_run()
+            {
+                prop_assert!(base.valid_calibration_model());
+                prop_assert!(run.samples.windows(2).all(|w| w[1].sample.time > w[0].sample.time));
+                prop_assert!(run.samples.iter().all(|r| r.sample.valid()));
+                prop_assert!(run.rejected_samples.is_empty());
+            }
+            Ok(())
+        };
+        checked(&bytes)?;
+        let valid = synthetic(false, true);
+        let mut snapshot =
+            serde_json::to_vec(&valid.snapshot(&Params::default())).map_err(|e| {
+                TestCaseError::fail(e.to_string())
+            })?;
+        if !snapshot.is_empty() {
+            let index = bytes.first().copied().unwrap_or(0) as usize % snapshot.len();
+            snapshot[index] = bytes.get(1).copied().unwrap_or(0);
+            checked(&snapshot)?;
+        }
+    }
 }
 
 #[test]

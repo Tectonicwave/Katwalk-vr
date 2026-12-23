@@ -834,6 +834,26 @@ pub fn simulate_cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn parse_hex_roundtrips_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            let text = bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            prop_assert_eq!(parse_hex(&text).unwrap(), bytes);
+        }
+
+        #[test]
+        fn replay_input_parser_never_panics(text in ".{0,512}") {
+            let _ = serde_json::from_str::<InputLine>(&text);
+        }
+    }
 
     fn golden(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
