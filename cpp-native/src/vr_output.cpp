@@ -66,15 +66,25 @@ bool HmdYaw::start() {
     return attach();
 }
 
-std::optional<double> HmdYaw::poll(Clock::time_point now) {
+bool RecenterTracker::observe(std::uint32_t sequence) {
+    const bool trigger = last_ && sequence > *last_;
+    last_ = sequence;
+    return trigger;
+}
+
+void RecenterTracker::reset() {
+    last_.reset();
+}
+
+PoseReadout HmdYaw::poll(Clock::time_point now) {
     if (!fd_) {
         if (now < next_try_)
-            return std::nullopt;
+            return {};
 
         next_try_ = now + kHmdRetry;
 
         if (!attach())
-            return std::nullopt;
+            return {};
     }
 
     if (now >= next_identity_check_) {
@@ -88,7 +98,7 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
             opened.st_ino != path.st_ino) {
             drop();
 
-            return std::nullopt;
+            return {};
         }
     }
 
@@ -100,12 +110,12 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
         safety::pread_exact(fd_.get(), std::as_writable_bytes(std::span(second)), 0);
     } catch (const std::system_error&) {
         drop();
-        return std::nullopt;
+        return {};
     }
 
     // Require matching snapshots before accepting a new pose sequence.
     if (first != second)
-        return std::nullopt;
+        return {};
 
     const auto* bytes = first.data();
     const auto sequence = read_u32_le(bytes + offsetof(KatPoses, seq));
@@ -116,28 +126,19 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
     if (!sequence) {
         last_sequence_.reset();
         yaw_.reset();
-        last_recenter_seq_.reset();
-        recenter_pending_ = false;
+        recenter_.reset();
 
-        return std::nullopt;
+        return {};
     }
 
-    if (!last_recenter_seq_)
-        last_recenter_seq_ = recenter_seq;
-    else if (recenter_seq > *last_recenter_seq_) {
-        last_recenter_seq_ = recenter_seq;
-        recenter_pending_ = true;
-    } else if (recenter_seq < *last_recenter_seq_) {
-        last_recenter_seq_ = recenter_seq;
-        recenter_pending_ = false;
-    }
+    const bool recenter = recenter_.observe(recenter_seq);
 
     if (!last_sequence_) {
         // An existing file does not prove a live producer.
         last_sequence_ = sequence;
         last_change_ = now;
 
-        return std::nullopt;
+        return PoseReadout{std::nullopt, recenter};
     }
 
     if (sequence != *last_sequence_) {
@@ -158,7 +159,7 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
         drop();
     }
 
-    return yaw_;
+    return PoseReadout{yaw_, recenter};
 }
 
 void HmdYaw::drop() {
@@ -169,12 +170,28 @@ void HmdYaw::drop() {
     next_identity_check_ = {};
 }
 
-bool HmdYaw::take_recenter() {
-    return std::exchange(recenter_pending_, false);
-}
-
 void HmdYaw::stop() {
     drop();
+}
+
+HmdReaders::HmdReaders() : openvr_("/tmp/katwalk/poses_openvr") {}
+
+bool HmdReaders::start() {
+    const bool primary_ready = openxr_.start();
+    const bool fallback_ready = openvr_.start();
+    return primary_ready || fallback_ready;
+}
+
+PoseReadout HmdReaders::poll(Clock::time_point now) {
+    const auto primary = openxr_.poll(now);
+    const auto fallback = openvr_.poll(now);
+    return PoseReadout{primary.yaw ? primary.yaw : fallback.yaw,
+                       primary.recenter || fallback.recenter};
+}
+
+void HmdReaders::stop() {
+    openxr_.stop();
+    openvr_.stop();
 }
 
 std::array<std::uint8_t, 16> encode_stick_frame(double x, double y, bool sprint, bool jump,
