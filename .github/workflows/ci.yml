@@ -31,6 +31,9 @@ jobs:
       - name: Check backend workaround markers
         run: python3 scripts/check-no-workaround-markers.py
 
+      - name: Check backend dependency boundary
+        run: python3 scripts/check-backend-deps.py
+
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
