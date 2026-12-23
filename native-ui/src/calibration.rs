@@ -422,8 +422,12 @@ pub struct Capture {
 
 impl Capture {
     pub fn begin(&mut self, preparation: u64) {
+        self.begin_at(preparation, Instant::now());
+    }
+
+    pub fn begin_at(&mut self, preparation: u64, start: Instant) {
         self.run = Some(Run {
-            start: Instant::now(),
+            start,
             preparation,
             samples: Vec::new(),
             rejected_samples: Vec::new(),
