@@ -93,16 +93,37 @@ stateDiagram-v2
 
 ## Walking haptics
 
-`WalkingHaptics` in `native-ui/src/haptics.rs` owns vibration pulses and the motor-off obligation. `Haptics.tla` models the stop and fault invariants.
+`WalkingHaptics` in `native-ui/src/haptics.rs` owns vibration pulses and the motor-off obligation. Its `Motor` enum represents the motor state: `Off`, `Active { level, until }` and `Stopping { level, retry_at }`. A separate `fault` field latches write errors. `Haptics.tla` models the stop and fault invariants.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Inactive
-    Inactive --> Active: alternate real foot contact [activation write succeeds]
-    Active --> Stopping: self-stop, intensity change, disconnect, or shutdown
-    Inactive --> Stopping: activation write fails
-    Stopping --> Inactive: motor-off write succeeds
-    Stopping --> Faulted: motor-off write fails [fault latched]
-    Faulted --> Inactive: retry reaches motor-off write
-    Inactive --> [*]: unsupported receiver or close
+    [*] --> Off
+    Off --> Active: alternate real foot contact [activation write succeeds]
+    Active --> Stopping: self-stop, intensity change, disconnect, or shutdown [motor-off write fails]
+    Active --> Off: pulse expires or motor-off write succeeds
+    Off --> Stopping: activation write fails and motor-off write fails
+    Stopping --> Off: retry or disconnect motor-off write succeeds
+    Stopping --> Stopping: retry motor-off write fails [fault latched]
+    Off --> [*]: unsupported receiver or close
 ```
+
+## Session outbox
+
+`Outbox` in `native-ui/src/session/outbox.rs` stores typed states `Pending`, `InFlight`, `Accepted`, `Uncertain` and `Reconciled`. `Outbox.tla` models one in-flight or uncertain entry, durable claims and reconciliation.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> InFlight: durable claim [no unresolved entry]
+    InFlight --> Accepted: transport receipt
+    InFlight --> Uncertain: ambiguous result or recovery after reopen
+    Uncertain --> Reconciled: explicit reconciliation
+    Accepted --> Pending: reset after receipt
+    Reconciled --> Pending: reset after receipt
+```
+
+## Session journal and fitness observer
+
+The bounded journal in `native-ui/src/session/journal.rs` latches a fault when the queue of 4096 entries is full, drains or discards queued events, and stops only after the queue is empty. `Journal.tla` checks the bound, fault latch and stop drain.
+
+The fitness observer in `native-ui/src/runtime/fitness_observer.rs` keeps a hysteresis score (`grounded` when the score is below zero), arms landing only while ungrounded and stationary, sums active time only for continuous ready and moving gaps, and faults on backwards epochs. `FitnessObserver.tla` checks these transitions.
