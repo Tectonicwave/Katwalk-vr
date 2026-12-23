@@ -131,6 +131,36 @@ fn pose_reader_follows_replaced_pose_file() {
 }
 
 #[test]
+fn xr_recenter_check_is_throttled_to_period() {
+    let dir = std::env::temp_dir().join(format!(
+        "katwalk-recenter-throttle-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("recenter");
+    let start = Instant::now();
+    let mut session = SensorSession::new();
+    fs::write(&path, []).unwrap();
+    assert!(session.runtime_recenter_request(false, Some(10.0), &path, start));
+    fs::write(&path, []).unwrap();
+    assert!(!session.runtime_recenter_request(
+        false,
+        Some(10.0),
+        &path,
+        start + RECENTER_CHECK_PERIOD - Duration::from_millis(1)
+    ));
+    assert!(path.exists());
+    assert!(session.runtime_recenter_request(
+        false,
+        Some(10.0),
+        &path,
+        start + RECENTER_CHECK_PERIOD
+    ));
+    assert!(!path.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn xr_recenter_is_preserved_while_muted_or_without_hmd() {
     let dir = std::env::temp_dir().join(format!(
         "katwalk-recenter-preserve-test-{}",
@@ -141,11 +171,12 @@ fn xr_recenter_is_preserved_while_muted_or_without_hmd() {
     fs::write(&path, []).unwrap();
     let mut session = SensorSession::new();
     let ui = AtomicBool::new(false);
-    assert!(!session.runtime_recenter_request(true, Some(15.0), &path));
+    let now = Instant::now();
+    assert!(!session.runtime_recenter_request(true, Some(15.0), &path, now));
     assert!(path.exists());
-    assert!(!session.runtime_recenter_request(false, None, &path));
+    assert!(!session.runtime_recenter_request(false, None, &path, now));
     assert!(path.exists());
-    let runtime_recenter = session.runtime_recenter_request(false, Some(15.0), &path);
+    let runtime_recenter = session.runtime_recenter_request(false, Some(15.0), &path, now);
     assert!(runtime_recenter);
     assert!(!path.exists());
     assert!(session.apply_recenter(false, false, Some(15.0), &ui, runtime_recenter));
@@ -154,11 +185,11 @@ fn xr_recenter_is_preserved_while_muted_or_without_hmd() {
     session.replay_mode = true;
     session.replay_xr_recenter = true;
     fs::write(&path, []).unwrap();
-    assert!(!session.runtime_recenter_request(true, Some(15.0), &path));
+    assert!(!session.runtime_recenter_request(true, Some(15.0), &path, now));
     assert!(session.replay_xr_recenter);
-    assert!(!session.runtime_recenter_request(false, None, &path));
+    assert!(!session.runtime_recenter_request(false, None, &path, now));
     assert!(session.replay_xr_recenter);
-    assert!(session.runtime_recenter_request(false, Some(15.0), &path));
+    assert!(session.runtime_recenter_request(false, Some(15.0), &path, now));
     assert!(!session.replay_xr_recenter);
     assert!(path.exists());
 
