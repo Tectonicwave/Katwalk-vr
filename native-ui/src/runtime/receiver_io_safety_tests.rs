@@ -473,3 +473,29 @@ fn unsupported_receiver_pid_is_rejected_before_open() {
         ErrorKind::PermissionDenied
     );
 }
+
+#[test]
+fn resolver_reports_unreadable_or_invalid_device_configuration() {
+    let devices = receiver_devices();
+    let dir = std::env::temp_dir().join(format!("katwalk-resolve-config-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("device.json");
+
+    assert_eq!(
+        resolve_at(&devices, "receiver", &config)
+            .unwrap()
+            .unwrap()
+            .serial,
+        "receiver-a"
+    );
+
+    fs::write(&config, b"{ not json").unwrap();
+    assert!(resolve_at(&devices, "receiver", &config).is_err());
+    assert!(resolve_at(&devices, "seat", &config).is_err());
+
+    let unreadable = dir.join("unreadable");
+    fs::create_dir(&unreadable).unwrap();
+    assert!(resolve_at(&devices, "receiver", &unreadable).is_err());
+
+    fs::remove_dir_all(dir).unwrap();
+}
