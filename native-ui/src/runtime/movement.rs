@@ -497,9 +497,8 @@ impl Model {
             self.reset_motion();
             return;
         }
-        if (enabled || self.calibrated_params.is_some())
-            && self.calibrated_params.as_ref() != enabled.then_some(params)
-        {
+        let params_match = enabled && self.calibrated_params.as_ref() == Some(params);
+        if !params_match && (enabled || self.calibrated_params.is_some()) {
             self.reset_motion();
         }
         self.update_core(sample, params, response);
@@ -508,7 +507,9 @@ impl Model {
         }
         // update_core may reset on time gaps. Restore the parameter identity
         // only after that call so the next observation does not reset again.
-        self.calibrated_params = Some(params.clone());
+        if !params_match || self.calibrated_params.is_none() {
+            self.calibrated_params = Some(params.clone());
+        }
         let classifier = Classifier::from_params(params);
         let needs_reference = classifier.is_some() || params.sprint_reference_scale > 0.0;
         if needs_reference {
