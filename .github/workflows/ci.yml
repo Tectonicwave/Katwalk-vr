@@ -41,6 +41,15 @@ jobs:
       - name: Run Clippy with warnings denied
         run: cargo clippy --locked --release --all-targets --manifest-path native-ui/Cargo.toml -- -D warnings
 
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path native-ui/Cargo.toml -- --check
+
+      - name: Check dependency advisories, licences and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: native-ui/Cargo.toml
+          arguments: --locked
+
       - name: Test Rust release
         run: cargo test --locked --release --manifest-path native-ui/Cargo.toml
 

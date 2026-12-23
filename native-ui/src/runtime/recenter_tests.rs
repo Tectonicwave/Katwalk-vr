@@ -67,6 +67,7 @@ fn pose_reader_rejects_unsafe_and_incomplete_files() {
     assert!(read_pose_frame(&link).is_err());
 
     let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: mkfifo reads the NUL-terminated path supplied above.
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
     assert!(read_pose_frame(&fifo).is_err());
 

@@ -51,6 +51,7 @@ impl SettingsTransaction {
             .open(lock_path)?;
 
         loop {
+            // SAFETY: flock operates on the descriptor owned by lock and passes no pointers.
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
                 break;
             }

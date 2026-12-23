@@ -238,7 +238,11 @@ fn nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
     let fd = fd.as_raw_fd();
     // SAFETY: fd is owned by the live pipe for the duration of these calls.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd stays owned by the caller's live pipe across this call.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -658,10 +662,11 @@ fn local_date_and_zone() -> Result<(Date, String), String> {
         .try_into()
         .map_err(|_| "Cannot determine local date.")?;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // Linux local time, including the current daylight-saving offset.
+    // SAFETY: localtime_r writes into the uninitialized tm buffer only.
     if unsafe { libc::localtime_r(&seconds, tm.as_mut_ptr()) }.is_null() {
         return Err("Cannot determine local timezone.".into());
     }
+    // SAFETY: localtime_r returned non-null, so it initialized the full tm value.
     let tm = unsafe { tm.assume_init() };
     let offset = tm.tm_gmtoff;
     let minutes = offset.unsigned_abs() / 60;

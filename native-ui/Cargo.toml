@@ -3,6 +3,7 @@ name = "katwalk-ui"
 version = "0.3.1"
 edition = "2024"
 rust-version = "1.95"
+publish = false
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
@@ -13,7 +14,21 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+mem_forget = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+
 [profile.release]
 opt-level = 2
 lto = "thin"
 strip = true
+
+[dev-dependencies]
+proptest = "1.12.0"

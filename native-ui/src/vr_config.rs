@@ -251,6 +251,7 @@ struct Original {
 fn checked_meta(file: &File) -> io::Result<fs::Metadata> {
     let meta = file.metadata()?;
     if !meta.is_file()
+        // SAFETY: getuid takes no arguments and does not dereference memory.
         || meta.uid() != unsafe { libc::getuid() }
         || meta.nlink() != 1
         || meta.mode() & 0o022 != 0
@@ -347,6 +348,7 @@ impl Snapshot {
         fs::create_dir_all(parent)?;
         let parent_meta = fs::symlink_metadata(parent)?;
         if !parent_meta.is_dir()
+            // SAFETY: getuid takes no arguments and does not dereference memory.
             || parent_meta.uid() != unsafe { libc::getuid() }
             || parent_meta.mode() & 0o022 != 0
         {
@@ -411,9 +413,12 @@ pub(crate) fn idle_overlay_guard() -> io::Result<Option<File>> {
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != unsafe { libc::getuid() } || metadata.nlink() != 1 {
+    // SAFETY: getuid takes no arguments and does not dereference memory.
+    let uid = unsafe { libc::getuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 {
         return Err(invalid("Cannot verify the HUD writer lock"));
     }
+    // SAFETY: flock operates on the descriptor owned by file and passes no pointers.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {

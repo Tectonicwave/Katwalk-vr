@@ -66,11 +66,9 @@ fn secure_file(path: &Path, create: bool) -> Result<File> {
         .open(path)
         .map_err(error)?;
     let m = f.metadata().map_err(error)?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
-        || m.nlink() != 1
-    {
+    // SAFETY: geteuid takes no arguments and does not dereference memory.
+    let euid = unsafe { libc::geteuid() };
+    if !m.is_file() || m.uid() != euid || m.mode() & 0o077 != 0 || m.nlink() != 1 {
         return Err("Ledger requires private regular files".into());
     }
     Ok(f)
@@ -86,7 +84,9 @@ fn private_directory(path: &Path) -> Result<()> {
         Err(e) => return Err(error(e)),
     }
     let m = fs::symlink_metadata(path).map_err(error)?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    // SAFETY: geteuid takes no arguments and does not dereference memory.
+    let euid = unsafe { libc::geteuid() };
+    if !m.is_dir() || m.uid() != euid || m.mode() & 0o077 != 0 {
         return Err("Ledger directory must be private and not a symlink".into());
     }
     Ok(())
@@ -214,8 +214,7 @@ impl OutboxTransport for LocalOnly {}
 struct LedgerLock(File);
 impl Drop for LedgerLock {
     fn drop(&mut self) {
-        // Explicitly unlock the open-file description before close. Another
-        // thread may be in fork/exec and briefly hold an inherited descriptor.
+        // SAFETY: flock operates on a descriptor owned by self and passes no pointers.
         if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
             eprintln!(
                 "Session ledger unlock failed: {}",
@@ -276,6 +275,7 @@ impl Outbox {
         let directory = parent.join("session_outbox");
         private_directory(&directory)?;
         let lock = secure_file(&directory.join("ledger.lock"), true)?;
+        // SAFETY: flock operates on the descriptor owned by lock and passes no pointers.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!(
                 "Session ledger already in use: {}",

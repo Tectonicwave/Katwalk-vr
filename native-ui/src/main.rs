@@ -929,6 +929,7 @@ fn main() -> eframe::Result {
         .open(lock_path)
         .expect("open single-instance guard");
 
+    // SAFETY: flock operates on the lock file descriptor owned by this scope.
     if unsafe {
         libc::flock(
             std::os::fd::AsRawFd::as_raw_fd(&lock),

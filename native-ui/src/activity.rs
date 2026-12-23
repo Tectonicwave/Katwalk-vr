@@ -72,10 +72,12 @@ fn local_parts(epoch: u64) -> Option<libc::tm> {
     let time: libc::time_t = epoch.try_into().ok()?;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
 
-    // Linux local timezone, including DST; no extra dependency beyond existing libc.
+    // SAFETY: localtime_r writes into the uninitialized tm buffer and reads
+    // only the time pointer supplied above.
     if unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
         None
     } else {
+        // SAFETY: localtime_r returned non-null, so it initialized the full tm value.
         Some(unsafe { tm.assume_init() })
     }
 }
@@ -114,12 +116,14 @@ pub fn shift_day(day: &str, delta: i32) -> Option<String> {
         return None;
     }
 
+    // SAFETY: libc::tm is a plain C struct for which an all-zero value is valid.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = year.checked_sub(1900)?;
     tm.tm_mon = month - 1;
     tm.tm_mday = day.checked_add(delta)?;
     tm.tm_hour = 12;
     tm.tm_isdst = -1;
+    // SAFETY: tm is a fully initialized local libc::tm with valid calendar fields.
     let epoch = unsafe { libc::mktime(&mut tm) };
 
     Some(date(epoch.try_into().ok()?))

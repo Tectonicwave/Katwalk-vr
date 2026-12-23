@@ -52,6 +52,7 @@ fn io_error(action: &str, error: io::Error) -> String {
 }
 
 fn owner_safe(meta: &Metadata) -> bool {
+    // SAFETY: geteuid takes no arguments and does not dereference memory.
     meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
 }
 
