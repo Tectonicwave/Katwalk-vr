@@ -511,6 +511,8 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::collections::VecDeque;
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -832,6 +834,97 @@ mod tests {
         o.poll(&mut m).unwrap();
         assert_eq!(m.calls, 1);
     }
+    #[derive(Clone, Copy, Debug)]
+    enum FaultStep {
+        Accept,
+        Empty,
+        Fail,
+        ReconcileAccept,
+        ReconcileEmpty,
+        ReconcileFail,
+    }
+    struct ScriptedTransport {
+        steps: VecDeque<FaultStep>,
+        receipts: u32,
+    }
+    impl OutboxTransport for ScriptedTransport {
+        fn enabled(&self) -> bool {
+            true
+        }
+        fn deliver(&mut self, _: &str, _: &[u8]) -> Result<Option<String>> {
+            match self.steps.pop_front().unwrap_or(FaultStep::Empty) {
+                FaultStep::Accept => {
+                    self.receipts += 1;
+                    Ok(Some(format!("receipt-{}", self.receipts)))
+                }
+                FaultStep::Fail => Err("scripted transport failure".into()),
+                FaultStep::ReconcileFail => Err("scripted reconcile failure".into()),
+                _ => Ok(None),
+            }
+        }
+        fn reconcile(&mut self, _: &str, _: &[u8]) -> Result<Option<String>> {
+            match self.steps.pop_front().unwrap_or(FaultStep::ReconcileEmpty) {
+                FaultStep::ReconcileAccept => {
+                    self.receipts += 1;
+                    Ok(Some(format!("reconcile-{}", self.receipts)))
+                }
+                FaultStep::Fail | FaultStep::ReconcileFail => {
+                    Err("scripted reconcile failure".into())
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn scripted_transport_faults_preserve_ledger_invariants(
+            steps in prop::collection::vec(
+                prop_oneof![
+                    Just(FaultStep::Accept),
+                    Just(FaultStep::Empty),
+                    Just(FaultStep::Fail),
+                    Just(FaultStep::ReconcileAccept),
+                    Just(FaultStep::ReconcileEmpty),
+                    Just(FaultStep::ReconcileFail),
+                ],
+                0..24,
+            ),
+        ) {
+            let d = Temp::new();
+            let mut o = Outbox::open(&d.0).unwrap();
+            o.queue(entry(1000, 4000)).unwrap();
+            o.queue(entry(4000, 7000)).unwrap();
+            let mut transport = ScriptedTransport {
+                steps: steps.into(),
+                receipts: 0,
+            };
+            for _ in 0..24 {
+                let _ = o.poll(&mut transport);
+                o.snapshot.validate().unwrap();
+                prop_assert_eq!(o.entry_count(), 2);
+                let unresolved = o
+                    .snapshot
+                    .entries
+                    .values()
+                    .filter(|e| matches!(e.state, State::InFlight | State::Uncertain))
+                    .count();
+                prop_assert!(unresolved <= 1);
+                let receipt_consistent = o.snapshot.entries.values().all(|e| {
+                    matches!(e.state, State::Accepted | State::Reconciled) == e.receipt.is_some()
+                });
+                prop_assert!(receipt_consistent);
+                let all_settled = o
+                    .snapshot
+                    .entries
+                    .values()
+                    .all(|e| e.state != State::InFlight);
+                prop_assert!(all_settled);
+            }
+        }
+    }
+
     #[test]
     fn model_transitions_keep_unique_receipts_and_one_unresolved_entry() {
         let d = Temp::new();

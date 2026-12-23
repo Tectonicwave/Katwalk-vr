@@ -855,6 +855,17 @@ mod tests {
         }
     }
 
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn fault_simulation_is_deterministic_for_arbitrary_seeds(seed in any::<u64>()) {
+            let first = simulate_faults(seed, 300).unwrap();
+            let second = simulate_faults(seed, 300).unwrap();
+            prop_assert_eq!(first, second);
+        }
+    }
+
     fn golden(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/runtime/golden")
