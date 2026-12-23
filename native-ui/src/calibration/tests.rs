@@ -1172,11 +1172,12 @@ fn compare_weak_gait() {
 fn shoe_steering_selection_is_independent_of_previous_stage_holdout() {
     let mut run = synthetic(false, true);
     for r in &mut run.samples {
-        for foot in [&mut r.sample.left, &mut r.sample.right] {
-            if let Some((x, y)) = foot {
-                *x = *y / 8;
-                *y *= 3;
-            }
+        for (x, y) in [&mut r.sample.left, &mut r.sample.right]
+            .into_iter()
+            .flatten()
+        {
+            *x = *y / 8;
+            *y *= 3;
         }
     }
     let base = Params {
@@ -1212,12 +1213,13 @@ fn shoe_steering_preserves_better_existing_correction() {
             10.0f64
         }
         .to_radians();
-        for foot in [&mut r.sample.left, &mut r.sample.right] {
-            if let Some((x, y)) = foot {
-                let magnitude = f64::from(*y) * 3.0;
-                *x = (magnitude * angle.sin()).round() as i16;
-                *y = (magnitude * angle.cos()).round() as i16;
-            }
+        for (x, y) in [&mut r.sample.left, &mut r.sample.right]
+            .into_iter()
+            .flatten()
+        {
+            let magnitude = f64::from(*y) * 3.0;
+            *x = (magnitude * angle.sin()).round() as i16;
+            *y = (magnitude * angle.cos()).round() as i16;
         }
     }
     let base = Params {
