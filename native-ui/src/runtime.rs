@@ -486,7 +486,6 @@ fn run(
     sensors.shutdown(reader.as_mut(), &services);
 }
 
-/// Services shared by the sensor reader and its publication paths.
 struct RuntimeServices<'a> {
     state: &'a RwLock<LiveState>,
     recenter: &'a AtomicBool,
@@ -498,7 +497,6 @@ struct RuntimeServices<'a> {
     fitness: Option<&'a crate::fitness_journal::FitnessSink>,
 }
 
-/// Receiver transport timers and the optional seat interface.
 struct ReceiverConnection {
     last_scan: Instant,
     last_poll: Instant,
@@ -506,7 +504,6 @@ struct ReceiverConnection {
     last_seat: Instant,
 }
 
-/// Sensor observations and movement state persist across reports and reconnects.
 struct SensorSession {
     walking_haptics: WalkingHaptics,
     active_game: Option<String>,
@@ -818,7 +815,6 @@ impl SensorSession {
                     &mut self.right_shoe
                 };
 
-                // Rate observation precedes the adaptive freshness check.
                 shoe.observe(
                     pos,
                     optical_contact_idle(idle, optical, self.optical_quality_supported),
