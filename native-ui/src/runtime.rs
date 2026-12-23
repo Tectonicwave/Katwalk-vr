@@ -1137,7 +1137,7 @@ impl SensorSession {
 
         // Responsive contact requires consecutive valid, non-idle reports,
         // independently of the legacy confidence filter.
-        let motion_sample = if params.pace_model >= 0.5 {
+        let motion_sample = if movement::PaceModel::from_param(params.pace_model).is_driven() {
             Sample {
                 gl: gait_contact[0],
                 gr: gait_contact[1],
@@ -2412,8 +2412,18 @@ fn open_pose_source(path: &Path, now: Instant) -> std::io::Result<PoseSource> {
 struct HmdYaw {
     last_seq: Option<u32>,
     last_change: Option<Instant>,
-    source: Option<PoseSource>,
-    next_open: Option<Instant>,
+    connection: PoseConnection,
+}
+
+enum PoseConnection {
+    Closed { retry_at: Option<Instant> },
+    Open(PoseSource),
+}
+
+impl Default for PoseConnection {
+    fn default() -> Self {
+        Self::Closed { retry_at: None }
+    }
 }
 
 impl HmdYaw {
@@ -2421,15 +2431,22 @@ impl HmdYaw {
         if !self.ensure_source(path, now) {
             return None;
         }
-        let source = self.source.as_ref()?;
         let mut first = [0; POSE_FRAME_BYTES];
         let mut second = [0; POSE_FRAME_BYTES];
-        let read = source.file.read_exact_at(&mut first, 0).is_ok()
-            && source.file.read_exact_at(&mut second, 0).is_ok();
+        let read = match &self.connection {
+            PoseConnection::Open(source) => {
+                source.file.read_exact_at(&mut first, 0).is_ok()
+                    && source.file.read_exact_at(&mut second, 0).is_ok()
+            }
+            PoseConnection::Closed { .. } => return None,
+        };
         if !read || first != second {
             if !read {
-                *self = Self::default();
-                self.next_open = Some(now + POSE_REOPEN_PERIOD);
+                self.last_seq = None;
+                self.last_change = None;
+                self.connection = PoseConnection::Closed {
+                    retry_at: Some(now + POSE_REOPEN_PERIOD),
+                };
             }
 
             return None;
@@ -2439,7 +2456,7 @@ impl HmdYaw {
     }
 
     fn ensure_source(&mut self, path: &Path, now: Instant) -> bool {
-        if let Some(source) = &mut self.source
+        if let PoseConnection::Open(source) = &mut self.connection
             && now >= source.next_identity_check
         {
             source.next_identity_check = now + POSE_IDENTITY_PERIOD;
@@ -2449,23 +2466,27 @@ impl HmdYaw {
                     && metadata.ino() == source.inode
             });
             if !same {
-                self.source = None;
+                self.connection = PoseConnection::Closed { retry_at: None };
             }
         }
-        if self.source.is_some() {
+        if matches!(self.connection, PoseConnection::Open(_)) {
             return true;
         }
-        if self.next_open.is_some_and(|at| now < at) {
+        if let PoseConnection::Closed { retry_at } = self.connection
+            && retry_at.is_some_and(|at| now < at)
+        {
             return false;
         }
         match open_pose_source(path, now) {
             Ok(source) => {
-                self.source = Some(source);
+                self.connection = PoseConnection::Open(source);
 
                 true
             }
             Err(_) => {
-                self.next_open = Some(now + POSE_REOPEN_PERIOD);
+                self.connection = PoseConnection::Closed {
+                    retry_at: Some(now + POSE_REOPEN_PERIOD),
+                };
                 self.last_seq = None;
                 self.last_change = None;
 
