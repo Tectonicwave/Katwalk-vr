@@ -274,3 +274,96 @@ fn perf_report() {
         );
     });
 }
+
+#[test]
+fn snapshot_stack_bound_and_zero_allocation_report_path() {
+    let live = LiveState::default();
+    let dir = std::env::temp_dir().join(format!("katwalk-alloc-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.json");
+    publish_state(&path, &live).unwrap();
+    let (result, allocations) = crate::alloc_probe::count(|| publish_state(&path, &live));
+    result.unwrap();
+    let bytes = serde_json::to_vec(&live).unwrap();
+    assert!(
+        bytes.len() < 4096,
+        "default snapshot must fit stack bound: {}",
+        bytes.len()
+    );
+    assert_eq!(
+        allocations, 0,
+        "publish_state allocated on normal path: {allocations}"
+    );
+    // Oversized snapshots must fall back safely rather than truncate or panic.
+    let huge = LiveState {
+        status: "x".repeat(5000),
+        ..LiveState::default()
+    };
+    publish_state(&path, &huge).unwrap();
+    let round: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(round["status"].as_str().unwrap().len(), 5000);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn process_frame_allocations_are_zero() {
+    let dir = std::env::temp_dir().join(format!("katwalk-frame-alloc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.join("fixture"))
+        .unwrap();
+    let state = RwLock::new(LiveState::default());
+    let store = RwLock::new(Store::default());
+    let recenter = AtomicBool::new(false);
+    let calibration = Mutex::new(Capture::default());
+    let output = StickOutput {
+        mailbox: Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new())),
+        rate: Arc::new(AtomicU16::new(0)),
+        worker: None,
+    };
+    let services = RuntimeServices {
+        state: &state,
+        store: &store,
+        recenter: &recenter,
+        games: &[],
+        calibration: &calibration,
+        output: &output,
+        publisher: None,
+        fitness: None,
+        recorder: None,
+    };
+    let mut session = SensorSession::new();
+    let start = Instant::now();
+    let _ = session.process_frame(
+        &mut file,
+        Frame::Foot {
+            role: Role::Left,
+            pos: Some((0, 600)),
+            idle: false,
+            optical: None,
+        },
+        start,
+        &services,
+    );
+    let (_, allocations) = crate::alloc_probe::count(|| {
+        let _ = session.process_frame(
+            &mut file,
+            Frame::Foot {
+                role: Role::Left,
+                pos: Some((0, 600)),
+                idle: false,
+                optical: None,
+            },
+            start + Duration::from_millis(11),
+            &services,
+        );
+    });
+    assert_eq!(allocations, 0, "process_frame allocated: {allocations}");
+    fs::remove_dir_all(&dir).unwrap();
+}
