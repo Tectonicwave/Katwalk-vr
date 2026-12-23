@@ -118,13 +118,16 @@ class WalkInput {
                 return false;
 
             source.retry = now + reopen_after;
+            if (!safety::trusted_shared_parent(source.path))
+                return false;
+
             safety::UniqueFd fd(
                 ::open(source.path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
             if (!fd)
                 return false;
 
             struct stat st{};
-            if (::fstat(fd.get(), &st) < 0 || !S_ISREG(st.st_mode) ||
+            if (::fstat(fd.get(), &st) < 0 || !safety::owned_shared_file(st) ||
                 st.st_size != static_cast<off_t>(sizeof(KatInput))) {
                 return false;
             }
@@ -178,7 +181,9 @@ class WalkInput {
                 struct stat opened{};
                 struct stat current{};
                 if (::fstat(source.fd.get(), &opened) != 0 ||
-                    ::stat(source.path.c_str(), &current) != 0 || opened.st_dev != current.st_dev ||
+                    !safety::trusted_shared_parent(source.path) ||
+                    ::lstat(source.path.c_str(), &current) != 0 ||
+                    !safety::owned_shared_file(current) || opened.st_dev != current.st_dev ||
                     opened.st_ino != current.st_ino) {
                     reset(source);
                 }

@@ -1444,18 +1444,72 @@ fn sync_haptics(live: &mut LiveState, haptics: &WalkingHaptics) -> bool {
     true
 }
 
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and does not dereference memory.
+    unsafe { libc::geteuid() }
+}
+
+fn trusted_shared_parent(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(metadata) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+
+    (metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0)
+        || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0)
+}
+
+fn trusted_shared_file(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.is_file()
+        && metadata.nlink() == 1
+        && metadata.uid() == effective_uid()
+        && metadata.mode() & 0o022 == 0
+}
+
 fn create_shared_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     match fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
         .create(path)
     {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "runtime directory must not be a symlink or non-directory",
+        ));
+    }
+    if metadata.uid() == effective_uid() {
+        if metadata.mode() & 0o022 != 0 {
+            let mode = metadata.mode() & 0o777 & !0o022;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+
+        return Ok(());
+    }
+    if metadata.uid() == 0 && metadata.mode() & 0o1000 != 0 {
+        return Ok(());
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "runtime directory must be owned by this user",
+    ))
 }
 
 fn publish_state(path: &Path, live: &LiveState) -> std::io::Result<()> {
@@ -1469,6 +1523,7 @@ fn publish_state(path: &Path, live: &LiveState) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&temp)?;
     let result = (|| {
         file.write_all(&bytes)?;
@@ -2236,9 +2291,12 @@ fn display_due(last: Option<Instant>, now: Instant, urgent: bool) -> bool {
 
 /// Consume the OpenXR recenter notification.
 fn take_xr_recenter(path: &std::path::Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
+    if !trusted_shared_file(&metadata) {
+        return false;
+    }
 
     let recent = metadata
         .modified()
@@ -2278,16 +2336,22 @@ struct PoseSource {
 }
 
 fn open_pose_source(path: &Path, now: Instant) -> std::io::Result<PoseSource> {
+    if !trusted_shared_parent(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Pose directory is not owned by this user",
+        ));
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
 
-    if !metadata.is_file() || metadata.len() < POSE_FRAME_BYTES as u64 {
+    if !trusted_shared_file(&metadata) || metadata.len() < POSE_FRAME_BYTES as u64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "Pose source is not a complete regular file",
+            "Pose source is not an owned complete regular file",
         ));
     }
 
@@ -2336,7 +2400,7 @@ impl HmdYaw {
         {
             source.next_identity_check = now + POSE_IDENTITY_PERIOD;
             let same = fs::symlink_metadata(path).ok().is_some_and(|metadata| {
-                metadata.is_file()
+                trusted_shared_file(&metadata)
                     && metadata.dev() == source.device
                     && metadata.ino() == source.inode
             });

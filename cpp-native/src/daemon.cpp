@@ -701,14 +701,14 @@ class Receiver {
             std::error_code ec;
             const fs::path flag("/tmp/katwalk/recenter");
 
-            if (fs::exists(flag, ec) && !ec) {
+            struct stat recenter_info{};
+            if (::lstat(flag.c_str(), &recenter_info) == 0 &&
+                safety::owned_shared_file(recenter_info)) {
                 const auto stamp = fs::last_write_time(flag, ec);
                 const auto age = fs::file_time_type::clock::now() - stamp;
                 const bool recent = !ec && age >= fs::file_time_type::duration::zero() &&
                                     age <= kRecenterRequestMaxAge;
 
-                // Keep a fresh request until locomotion is usable; discard only
-                // stale or consumed notifications.
                 if ((!recent || inputs_ready) && fs::remove(flag, ec) && !ec && recent)
                     recenter_pending_ = true;
             }

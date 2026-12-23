@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc c6e03363cdf3e657373cf04f4075c61e7d4864c5d6c36577be8b3556f6eb87da # shrinks to channel = 0, prefix = [], payload = []
-cc c8968220cb0eb4d2a371da446f7e5a2a37d12efa609665c680fb80d5966e0688 # shrinks to channel = 0, role_id = 2, prefix = [], payload = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]

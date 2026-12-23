@@ -34,6 +34,25 @@ inline bool ensure_owned_directory(const std::string& path, mode_t mode = 0755) 
     return true;
 }
 
+inline bool trusted_shared_parent(const std::string& path) noexcept {
+    const auto slash = path.find_last_of('/');
+    const std::string parent = slash == std::string::npos ? std::string(".")
+                                : slash == 0                 ? std::string("/")
+                                                             : path.substr(0, slash);
+    struct stat st{};
+    if (::lstat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return false;
+    if (st.st_uid == ::getuid())
+        return (st.st_mode & 0022) == 0;
+
+    return st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0;
+}
+
+inline bool owned_shared_file(const struct stat& st) noexcept {
+    return S_ISREG(st.st_mode) && st.st_uid == ::getuid() && st.st_nlink == 1 &&
+           (st.st_mode & 0022) == 0;
+}
+
 namespace detail {
 
 struct PosixClose {
