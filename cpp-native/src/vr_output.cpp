@@ -111,6 +111,7 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
     const auto sequence = read_u32_le(bytes + offsetof(KatPoses, seq));
     const auto valid = read_u32_le(bytes + offsetof(KatPoses, hmd_valid));
     const double yaw = static_cast<double>(read_f32_le(bytes + offsetof(KatPoses, hmd_yaw_deg)));
+    const auto recenter_seq = read_u32_le(bytes + offsetof(KatPoses, recenter_seq));
 
     if (!sequence) {
         last_sequence_.reset();
@@ -118,6 +119,14 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
 
         return std::nullopt;
     }
+
+    if (!last_recenter_seq_)
+        last_recenter_seq_ = recenter_seq;
+    else if (recenter_seq > *last_recenter_seq_) {
+        last_recenter_seq_ = recenter_seq;
+        recenter_pending_ = true;
+    } else if (recenter_seq < *last_recenter_seq_)
+        last_recenter_seq_ = recenter_seq;
 
     if (!last_sequence_) {
         // An existing file does not prove a live producer.
@@ -154,6 +163,10 @@ void HmdYaw::drop() {
     last_sequence_.reset();
     next_try_ = Clock::now() + kHmdRetry;
     next_identity_check_ = {};
+}
+
+bool HmdYaw::take_recenter() {
+    return std::exchange(recenter_pending_, false);
 }
 
 void HmdYaw::stop() {

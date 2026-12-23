@@ -1559,26 +1559,19 @@ mod invariant_properties {
             muted in any::<bool>(),
             physical in any::<bool>(),
             ui in any::<bool>(),
-            file_present in any::<bool>(),
+            xr_pending in any::<bool>(),
             hmd in prop::option::of(-180.0f32..180.0),
         ) {
-            use std::os::unix::fs::PermissionsExt;
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "katwalk-recenter-prop-{}-{sequence}",
-                std::process::id()
-            ));
-            if file_present {
-                fs::write(&path, []).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            }
             let mut session = SensorSession::new();
+            session.hmd_reader.openxr.recenter_pending = xr_pending;
             let flag = AtomicBool::new(ui);
-            let runtime_recenter =
-                session.runtime_recenter_request(muted, hmd, &path, Instant::now());
-            let expected_runtime = file_present && !muted && hmd.is_some();
+            let runtime_recenter = session.runtime_recenter_request(muted, hmd);
+            let expected_runtime = xr_pending && !muted && hmd.is_some();
             prop_assert_eq!(runtime_recenter, expected_runtime);
+            prop_assert_eq!(
+                session.hmd_reader.openxr.recenter_pending,
+                xr_pending && !(!muted && hmd.is_some())
+            );
             let applied =
                 session.apply_recenter(physical, muted, hmd, &flag, runtime_recenter);
             let expected = !muted && (physical || ui || expected_runtime);
@@ -1589,10 +1582,6 @@ mod invariant_properties {
             } else {
                 prop_assert!(!flag.load(Ordering::Acquire));
             }
-            if file_present {
-                prop_assert_eq!(path.exists(), !expected_runtime);
-            }
-            let _ = fs::remove_file(&path);
         }
 
         #[test]

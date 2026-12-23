@@ -42,7 +42,6 @@ The canonical binary layouts live in [katwalk_shm.h](../openxr-driver/src/katwal
 | poses | OpenXR → controller | 168-byte KatPoses in /tmp/katwalk |
 | poses_openvr | OpenVR → controller | Separate KatPoses record in /tmp/katwalk |
 | laser | OpenXR → overlay | 24-byte KatLaser event in /tmp/katwalk |
-| recenter | OpenXR → controller | Reference-space change notification file in /tmp/katwalk |
 | output-<backend>-<pid> | Output consumer → desktop | 20-byte record in /tmp/katwalk: pid, sequence, flags, float x, float y |
 
 The Rust producer writes input under $XDG_RUNTIME_DIR/katwalk when available and /tmp/katwalk; VR readers can also search /run/user/<uid>/katwalk. Do not mistake the runtime directory for the persistent configuration directory. The input consumer ([walk_input.hpp](../openxr-driver/src/walk_input.hpp)) requires two matching full reads, finite axes and observed sequence advancement. It expires a nonadvancing source after 100 ms; retrying a failed open uses 250 ms. The gamepad route uses bit 31 of buttons; VR consumers reject that route, and the standalone gamepad accepts only that route.

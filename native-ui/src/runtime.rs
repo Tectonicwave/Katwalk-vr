@@ -38,17 +38,16 @@ const POSE_FRAME_BYTES: usize = 168;
 const POSE_SEQUENCE_BYTES: std::ops::Range<usize> = 0..4;
 const POSE_VALID_BYTES: std::ops::Range<usize> = 4..8;
 const POSE_HMD_YAW_BYTES: std::ops::Range<usize> = 160..164;
+const POSE_RECENTER_SEQ_BYTES: std::ops::Range<usize> = 164..168;
 const POSE_OPENXR_PATH: &str = "/tmp/katwalk/poses";
 const POSE_OPENVR_PATH: &str = "/tmp/katwalk/poses_openvr";
 const POSE_STALE_AFTER: Duration = Duration::from_secs(2);
-const RECENTER_NOTIFICATION_MAX_AGE: Duration = Duration::from_secs(2);
-// Match the native daemon's recenter flag polling cadence.
-const RECENTER_CHECK_PERIOD: Duration = Duration::from_millis(200);
 const _: () = {
     assert!(POSE_FRAME_BYTES == 168);
     assert!(POSE_SEQUENCE_BYTES.start == 0 && POSE_SEQUENCE_BYTES.end == 4);
     assert!(POSE_VALID_BYTES.start == 4 && POSE_VALID_BYTES.end == 8);
     assert!(POSE_HMD_YAW_BYTES.start == 160 && POSE_HMD_YAW_BYTES.end == 164);
+    assert!(POSE_RECENTER_SEQ_BYTES.start == 164 && POSE_RECENTER_SEQ_BYTES.end == 168);
 };
 
 pub fn start(
@@ -1518,23 +1517,6 @@ impl Drop for GameScan {
     }
 }
 
-pub(super) fn take_xr_recenter(path: &std::path::Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !trusted_shared_file(&metadata) {
-        return false;
-    }
-
-    let recent = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age <= RECENTER_NOTIFICATION_MAX_AGE);
-
-    fs::remove_file(path).is_ok() && recent
-}
-
 pub(super) const RECEIVER_POLL_PERIOD: Duration = Duration::from_secs(1);
 pub(super) const SEAT_KEEPALIVE_PERIOD: Duration = Duration::from_millis(300);
 // Bound both report work and interrupted read attempts before returning to
@@ -1808,7 +1790,6 @@ pub(super) struct SensorSession {
     pub(super) replay_xr_recenter: bool,
     pub(super) replay_mode: bool,
     pub(super) recorded_hmd: Option<Option<f32>>,
-    last_recenter_check: Option<Instant>,
 }
 
 impl SensorSession {
@@ -1840,7 +1821,6 @@ impl SensorSession {
             replay_xr_recenter: false,
             replay_mode: false,
             recorded_hmd: None,
-            last_recenter_check: None,
         }
     }
 
@@ -2157,13 +2137,7 @@ impl SensorSession {
         muted
     }
 
-    pub(super) fn runtime_recenter_request(
-        &mut self,
-        muted: bool,
-        hmd: Option<f32>,
-        path: &Path,
-        now: Instant,
-    ) -> bool {
+    pub(super) fn runtime_recenter_request(&mut self, muted: bool, hmd: Option<f32>) -> bool {
         if self.replay_mode || self.replay_xr_recenter {
             let consumed = !muted && hmd.is_some() && self.replay_xr_recenter;
             if consumed {
@@ -2176,14 +2150,7 @@ impl SensorSession {
         if muted || hmd.is_none() {
             return false;
         }
-        if self
-            .last_recenter_check
-            .is_some_and(|last| now.saturating_duration_since(last) < RECENTER_CHECK_PERIOD)
-        {
-            return false;
-        }
-        self.last_recenter_check = Some(now);
-        take_xr_recenter(path)
+        self.hmd_reader.take_recenter()
     }
 }
 
@@ -2276,12 +2243,7 @@ impl SensorSession {
             services.record(sample_now, replay::InputEvent::Hmd { yaw: hmd });
         }
         let ui_pending = services.recenter.load(Ordering::Acquire);
-        let runtime_recenter = self.runtime_recenter_request(
-            muted,
-            hmd,
-            Path::new("/tmp/katwalk/recenter"),
-            sample_now,
-        );
+        let runtime_recenter = self.runtime_recenter_request(muted, hmd);
         let recentered = self.apply_recenter(
             physical_recenter,
             muted,
@@ -2614,6 +2576,10 @@ impl VrPoseReaders {
             .poll_path(openxr, now)
             .or_else(|| self.openvr.poll_path(openvr, now))
     }
+
+    pub(super) fn take_recenter(&mut self) -> bool {
+        self.openxr.take_recenter()
+    }
 }
 
 const POSE_IDENTITY_PERIOD: Duration = Duration::from_millis(250);
@@ -2659,6 +2625,8 @@ fn open_pose_source(path: &Path, now: Instant) -> std::io::Result<PoseSource> {
 pub(super) struct HmdYaw {
     last_seq: Option<u32>,
     last_change: Option<Instant>,
+    last_recenter_seq: Option<u32>,
+    recenter_pending: bool,
     connection: PoseConnection,
 }
 
@@ -2742,6 +2710,10 @@ impl HmdYaw {
         }
     }
 
+    fn take_recenter(&mut self) -> bool {
+        std::mem::take(&mut self.recenter_pending)
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8], now: Instant) -> Option<f32> {
         if bytes.len() < POSE_FRAME_BYTES {
             *self = Self::default();
@@ -2751,12 +2723,19 @@ impl HmdYaw {
 
         let seq = u32::from_le_bytes(bytes[POSE_SEQUENCE_BYTES].try_into().ok()?);
         let valid = u32::from_le_bytes(bytes[POSE_VALID_BYTES].try_into().ok()?);
+        let recenter_seq = u32::from_le_bytes(bytes[POSE_RECENTER_SEQ_BYTES].try_into().ok()?);
 
         if seq == 0 {
             *self = Self::default();
 
             return None;
         }
+        if let Some(previous) = self.last_recenter_seq
+            && recenter_seq > previous
+        {
+            self.recenter_pending = true;
+        }
+        self.last_recenter_seq = Some(recenter_seq);
         if self
             .last_seq
             .replace(seq)

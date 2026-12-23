@@ -682,7 +682,8 @@ static void hmd_pose_freshness() {
     char path[] = "/tmp/katwalk-pose-test-XXXXXX";
     const int fd = ::mkstemp(path);
     assert(fd >= 0);
-    auto pose = [&](std::uint32_t seq, std::uint32_t valid, float yaw) {
+    auto pose = [&](std::uint32_t seq, std::uint32_t valid, float yaw,
+                    std::uint32_t recenter = 0) {
         std::array<std::uint8_t, 168> bytes{};
         auto put = [&](size_t offset, std::uint32_t value) {
             for (unsigned n = 0; n < 4; ++n)
@@ -691,6 +692,7 @@ static void hmd_pose_freshness() {
         put(0, seq);
         put(4, valid);
         put(160, std::bit_cast<std::uint32_t>(yaw));
+        put(164, recenter);
         assert(::pwrite(fd, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()));
     };
     pose(1, 1, 40.f);
@@ -700,13 +702,28 @@ static void hmd_pose_freshness() {
     assert(!reader.poll(t));
     pose(2, 1, 42.f);
     assert(reader.poll(t + 11ms) == 42.0);
-    pose(3, 0, 42.f);
+    assert(!reader.take_recenter());
+    pose(3, 1, 42.f, 1);
+    assert(reader.poll(t + 12ms) == 42.0);
+    assert(reader.take_recenter());
+    assert(!reader.take_recenter());
+    pose(4, 0, 42.f, 1);
     assert(!reader.poll(t + 22ms));
-    pose(4, 1, std::numeric_limits<float>::quiet_NaN());
+    assert(!reader.take_recenter());
+    pose(5, 1, std::numeric_limits<float>::quiet_NaN(), 1);
     assert(!reader.poll(t + 33ms));
-    pose(5, 1, 20.f);
+    pose(6, 1, 20.f, 2);
     assert(reader.poll(t + 44ms) == 20.0);
-    assert(!reader.poll(t + 3s));
+    assert(reader.take_recenter());
+    pose(7, 1, 20.f);
+    assert(reader.poll(t + 45ms) == 20.0);
+    assert(!reader.take_recenter());
+    pose(8, 1, 20.f, 1);
+    assert(reader.poll(t + 46ms) == 20.0);
+    assert(reader.take_recenter());
+    pose(9, 1, 20.f);
+    assert(reader.poll(t + 3s) == 20.0);
+    assert(!reader.take_recenter());
     reader.stop();
     ::close(fd);
 

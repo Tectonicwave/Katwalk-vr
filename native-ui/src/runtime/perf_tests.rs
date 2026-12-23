@@ -82,27 +82,19 @@ fn perf_report() {
     });
     fs::remove_dir_all(&dir).unwrap();
 
-    let recenter_dir =
-        std::env::temp_dir().join(format!("katwalk-perf-recenter-{}", std::process::id()));
-    fs::create_dir_all(&recenter_dir).unwrap();
-    let recenter_path = recenter_dir.join("missing-recenter");
-    let mut recenter_time = Instant::now();
-    bench("recenter_poll_unthrottled", 20_000, || {
-        recenter_time += Duration::from_millis(11);
-        black_box(take_xr_recenter(black_box(&recenter_path)));
+    let mut hmd_reader = HmdYaw::default();
+    let mut pose_frame = [0u8; POSE_FRAME_BYTES];
+    pose_frame[4..8].copy_from_slice(&1u32.to_le_bytes());
+    pose_frame[160..164].copy_from_slice(&32f32.to_le_bytes());
+    let mut pose_seq = 0u32;
+    let mut pose_time = Instant::now();
+    bench("pose_observe_recenter_scan", 200_000, || {
+        pose_seq = pose_seq.wrapping_add(1);
+        pose_frame[0..4].copy_from_slice(&pose_seq.to_le_bytes());
+        pose_frame[164..168].copy_from_slice(&pose_seq.to_le_bytes());
+        pose_time += Duration::from_millis(11);
+        black_box(hmd_reader.observe(black_box(&pose_frame), pose_time));
     });
-    let mut recenter_session = SensorSession::new();
-    let mut recenter_time = Instant::now();
-    bench("recenter_poll_throttled", 20_000, || {
-        recenter_time += Duration::from_millis(11);
-        black_box(recenter_session.runtime_recenter_request(
-            false,
-            Some(0.0),
-            black_box(&recenter_path),
-            recenter_time,
-        ));
-    });
-    fs::remove_dir_all(&recenter_dir).unwrap();
 
     if Path::new("/tmp/katwalk/poses").exists() || Path::new("/tmp/katwalk/poses_openvr").exists() {
         let mut readers = VrPoseReaders::default();
