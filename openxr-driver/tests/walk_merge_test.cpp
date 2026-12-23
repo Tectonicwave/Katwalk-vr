@@ -22,5 +22,12 @@ int main() {
 
     current = std::numeric_limits<float>::infinity();
     assert(!kat::merge_walk_axis(1.f, current) && std::isinf(current));
-    std::puts("OpenXR movement merge: dominance, ties and unordered comparisons PASS");
+
+    assert(!kat::injected_state_changed(false, 0.f, 0.f, false, 0.f, 0.f));
+    assert(kat::injected_state_changed(false, 0.f, 0.f, true, 0.5f, 0.f));
+    assert(!kat::injected_state_changed(true, 0.5f, 0.f, true, 0.5f, 0.f));
+    assert(kat::injected_state_changed(true, 0.5f, 0.f, true, 0.6f, 0.f));
+    assert(kat::injected_state_changed(true, 0.5f, 0.f, true, 0.5f, 0.1f));
+    assert(kat::injected_state_changed(true, 0.5f, 0.f, false, 0.f, 0.f));
+    std::puts("OpenXR movement merge: dominance, ties, unordered comparisons and change tracking PASS");
 }

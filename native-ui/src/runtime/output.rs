@@ -396,7 +396,7 @@ impl OutputRoute {
         }
         if self.file.is_none() && now >= self.next_open {
             if let Some(parent) = self.path.parent()
-                && let Err(error) = fs::create_dir_all(parent)
+                && let Err(error) = super::create_shared_dir(parent)
             {
                 if !self.had_error {
                     eprintln!("Movement output directory {}: {error}", parent.display());

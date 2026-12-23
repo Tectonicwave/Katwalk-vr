@@ -15,10 +15,24 @@
 
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 namespace kat::safety {
+
+inline bool ensure_owned_directory(const std::string& path, mode_t mode = 0755) {
+    if (::mkdir(path.c_str(), mode) != 0 && errno != EEXIST)
+        return false;
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid())
+        return false;
+    if ((st.st_mode & 0022) != 0 &&
+        ::chmod(path.c_str(), (st.st_mode & 0777) & ~0022u) != 0)
+        return false;
+
+    return true;
+}
 
 namespace detail {
 

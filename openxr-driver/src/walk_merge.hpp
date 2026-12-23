@@ -14,4 +14,11 @@ inline bool merge_walk_axis(float walk, float& current) {
     return false;
 }
 
+// True when the reported injected value differs from the previous report, so
+// changedSinceLastSync follows actual value changes instead of staying set.
+inline bool injected_state_changed(bool was_active, float previous_x, float previous_y,
+                                   bool active, float x, float y) {
+    return was_active != active || (active && (previous_x != x || previous_y != y));
+}
+
 } // namespace kat
