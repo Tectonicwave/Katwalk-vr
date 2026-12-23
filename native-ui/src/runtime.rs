@@ -34,9 +34,6 @@ const SENSOR_FRESHNESS_MIN: Duration = Duration::from_millis(20);
 const SENSOR_FRESHNESS_MAX: Duration = Duration::from_millis(250);
 const SENSOR_FRESHNESS_REPORT_PERIODS: f64 = 4.0;
 const CONTACT_CONFIRM_REPORTS: u8 = 2;
-// Native C2 optical admission uses quality >= 25. Restrict this policy to
-// the captured 2F37 receiver family until other formats are verified.
-const C2_MIN_OPTICAL_QUALITY: u8 = 25;
 const RECEIVER_POLL_PERIOD: Duration = Duration::from_secs(1);
 const SEAT_KEEPALIVE_PERIOD: Duration = Duration::from_millis(300);
 // Bound both report work and interrupted read attempts before returning to
@@ -269,18 +266,12 @@ impl ShoeReading {
     }
 }
 
-// Native C2 driver interprets metadata as a little-endian signed word.
-// Keep its 0x4e20 exclusion distinct from the decoder's legacy raw idle marker.
-// Keep transport readiness and raw displacement independent of optical admission.
 fn optical_contact_idle(
     idle: bool,
     optical: Option<crate::sensors::OpticalReading>,
     quality_supported: bool,
 ) -> bool {
-    idle || (quality_supported
-        && optical.is_none_or(|reading| {
-            reading.quality < C2_MIN_OPTICAL_QUALITY || reading.metadata == 0x4e20
-        }))
+    idle || !crate::sensors::optical_admitted(optical, quality_supported)
 }
 
 fn next_contact(previous: u8, valid_non_idle: bool) -> u8 {
@@ -293,6 +284,21 @@ fn next_contact(previous: u8, valid_non_idle: bool) -> u8 {
 
 fn signed_angle(angle: f64) -> f64 {
     (angle + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Sleep in bounded slices so shutdown does not wait out protocol setup delays.
+fn wait_or_stop(stop: &AtomicBool, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(25)));
+    }
 }
 
 impl LiveState {
@@ -419,7 +425,7 @@ fn run(
         if reader.is_none()
             && connection.last_scan.elapsed() > Duration::from_secs(2)
             && connection
-                .connect(&mut reader, &mut sensors, &services)
+                .connect(&mut reader, &mut sensors, &services, &stop)
                 .is_break()
         {
             continue;
@@ -532,6 +538,7 @@ impl ReceiverConnection {
         reader: &mut Option<File>,
         sensors: &mut SensorSession,
         services: &RuntimeServices,
+        stop: &AtomicBool,
     ) -> ControlFlow<()> {
         self.last_scan = Instant::now();
         let incompatible_owner = match retired_daemon_running() {
@@ -545,7 +552,7 @@ impl ReceiverConnection {
                     services.publisher.submit(&live, true);
                 }
 
-                thread::sleep(Duration::from_millis(250));
+                wait_or_stop(stop, Duration::from_millis(250));
 
                 return ControlFlow::Break(());
             }
@@ -560,7 +567,7 @@ impl ReceiverConnection {
                 services.publisher.submit(&live, true);
             }
 
-            thread::sleep(Duration::from_millis(250));
+            wait_or_stop(stop, Duration::from_millis(250));
 
             return ControlFlow::Break(());
         }
@@ -604,7 +611,11 @@ impl ReceiverConnection {
                         return ControlFlow::Break(());
                     }
 
-                    thread::sleep(Duration::from_millis(3500));
+                    if !wait_or_stop(stop, Duration::from_millis(3500)) {
+                        *reader = Some(file);
+
+                        return ControlFlow::Break(());
+                    }
                     let devices = scan_devices();
 
                     if let Some(seat_device) = resolve(&devices, "seat") {
@@ -628,7 +639,11 @@ impl ReceiverConnection {
                         sensors.battery_trackers = std::array::from_fn(|_| Default::default());
                     }
                     sensors.battery_receiver = Some(device.serial.clone());
-                    sensors.optical_quality_supported = device.pid == "2F37";
+                    let optical_quality_supported = device.pid == "2F37";
+                    sensors.optical_quality_supported = optical_quality_supported;
+                    sensors
+                        .fitness_observer
+                        .set_optical_quality_supported(optical_quality_supported);
                     sensors
                         .fitness_observer
                         .set_supported(matches!(device.pid.as_str(), "2F37" | "3F37" | "3F12"));
@@ -777,7 +792,11 @@ impl SensorSession {
                     },
                     sample_now,
                 );
-                self.observe_fitness(Some((role, optical)), sample_now, services);
+                self.observe_fitness(
+                    Some((role, optical.filter(|_| pos.is_some()))),
+                    sample_now,
+                    services,
+                );
                 let shoe = if role == Role::Left {
                     &mut self.left_shoe
                 } else {
@@ -825,13 +844,15 @@ impl SensorSession {
                 if changed {
                     self.reset_channel_assignment(file, services);
                 }
-                match role {
-                    Role::Left => self.fitness_charges[0] = Some(charging),
-                    Role::Right => self.fitness_charges[1] = Some(charging),
-                    Role::Direction => {}
-                }
-                if charging {
-                    self.fitness_observer.finish(services.fitness);
+                if let Some(index) = match role {
+                    Role::Left => Some(0),
+                    Role::Right => Some(1),
+                    Role::Direction => None,
+                } {
+                    let previous = self.fitness_charges[index].replace(charging);
+                    if charging && previous != Some(true) {
+                        self.fitness_observer.finish(services.fitness);
+                    }
                 }
                 self.observe_fitness(None, sample_now, services);
                 if let Ok(mut live) = services.state.write() {
@@ -864,15 +885,15 @@ impl SensorSession {
                 quat,
                 recenter: physical_recenter,
             } => {
-                self.sensor_rates
-                    .observe(Role::Direction.index(), sample_now);
-
                 if valid_quaternion(quat) {
+                    self.sensor_rates
+                        .observe(Role::Direction.index(), sample_now);
                     self.last_body = sample_now;
                     self.stall = false;
                     self.body_quat = Some(quat);
                 } else {
                     self.body_quat = None;
+                    self.sensor_rates = SensorRates::default();
                     self.motion_rate = RateMeter::default();
                 }
 
@@ -1084,7 +1105,13 @@ impl SensorSession {
             params.deadzone,
             muted,
         );
-        let recentered = self.apply_recenter(physical_recenter, muted, hmd, services.recenter);
+        let recentered = self.apply_recenter(
+            physical_recenter,
+            muted,
+            hmd,
+            services.recenter,
+            Path::new("/tmp/katwalk/recenter"),
+        );
 
         let movement_muted = muted || (!left_ready && !right_ready);
         let (stick_x, stick_y) = if movement_muted {
@@ -1187,11 +1214,11 @@ impl SensorSession {
         muted: bool,
         hmd: Option<f32>,
         recenter: &AtomicBool,
+        runtime_path: &Path,
     ) -> bool {
-        let runtime_recenter = take_xr_recenter(std::path::Path::new("/tmp/katwalk/recenter"));
+        let runtime_recenter = !muted && hmd.is_some() && take_xr_recenter(runtime_path);
         let ui_recenter = !muted && recenter.swap(false, Ordering::AcqRel);
-        let recentered =
-            !muted && (physical_recenter || ui_recenter || (runtime_recenter && hmd.is_some()));
+        let recentered = !muted && (physical_recenter || ui_recenter || runtime_recenter);
 
         if recentered {
             let source = if physical_recenter {

@@ -1140,3 +1140,216 @@ fn output_worker_ticks_and_neutralises_without_new_samples() {
     drop(output);
     fs::remove_file(path).unwrap();
 }
+
+struct SessionFixture {
+    dir: PathBuf,
+    file: Option<File>,
+    state: RwLock<LiveState>,
+    store: RwLock<Store>,
+    recenter: AtomicBool,
+    calibration: Mutex<Capture>,
+    output: StickOutput,
+    publisher: Option<StatePublisher>,
+}
+
+impl SessionFixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("katwalk-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("receiver-fixture"))
+            .unwrap();
+        let calibration = Mutex::new(Capture::default());
+        calibration.lock().unwrap().begin(0);
+        Self {
+            publisher: Some(StatePublisher::new(dir.join("state.json"))),
+            dir,
+            file: Some(file),
+            state: RwLock::new(LiveState::default()),
+            store: RwLock::new(Store::default()),
+            recenter: AtomicBool::new(false),
+            calibration,
+            output: StickOutput {
+                mailbox: Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new())),
+                rate: Arc::new(AtomicU16::new(0)),
+                worker: None,
+            },
+        }
+    }
+
+    fn services(&self) -> RuntimeServices<'_> {
+        RuntimeServices {
+            state: &self.state,
+            store: &self.store,
+            recenter: &self.recenter,
+            games: &[],
+            calibration: &self.calibration,
+            output: &self.output,
+            publisher: self.publisher.as_ref().unwrap(),
+            fitness: None,
+        }
+    }
+}
+
+impl Drop for SessionFixture {
+    fn drop(&mut self) {
+        self.publisher.take();
+        fs::remove_dir_all(&self.dir).unwrap();
+    }
+}
+
+#[test]
+fn repeated_charging_status_does_not_restart_fitness_sessions() {
+    let mut fixture = SessionFixture::new("fitness-charging");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    session.fitness_observer.set_supported(true);
+    session.fitness_observer.set_identity(0x2f37, "serial");
+    let generation =
+        |session: &SensorSession| session.fitness_observer.telemetry().fitness_generation;
+    let status = |charging| Frame::Status {
+        role: Role::Left,
+        battery: Some(80),
+        firmware: 4,
+        charging,
+        changed: false,
+    };
+    let start = Instant::now();
+
+    session
+        .process_frame(&mut file, status(true), start, &services)
+        .is_continue();
+    let charging_generation = generation(&session);
+    assert!(charging_generation > 0);
+    for step in 1..=5 {
+        session
+            .process_frame(
+                &mut file,
+                status(true),
+                start + Duration::from_millis(step),
+                &services,
+            )
+            .is_continue();
+    }
+    assert_eq!(generation(&session), charging_generation);
+    session
+        .process_frame(
+            &mut file,
+            status(false),
+            start + Duration::from_millis(6),
+            &services,
+        )
+        .is_continue();
+    session
+        .process_frame(
+            &mut file,
+            status(true),
+            start + Duration::from_millis(7),
+            &services,
+        )
+        .is_continue();
+    assert_eq!(generation(&session), charging_generation + 1);
+}
+
+#[test]
+fn invalid_position_report_cannot_ground_fitness_shoe() {
+    let mut fixture = SessionFixture::new("fitness-position");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    session.fitness_observer.set_supported(true);
+    session.fitness_observer.set_identity(0x2f37, "serial");
+    let optical = Some(crate::sensors::OpticalReading {
+        displacement: (0, 0),
+        metadata: 0,
+        quality: 60,
+    });
+    let start = Instant::now();
+    for step in 0..4 {
+        session
+            .process_frame(
+                &mut file,
+                Frame::Foot {
+                    role: Role::Left,
+                    pos: None,
+                    idle: false,
+                    optical,
+                },
+                start + Duration::from_millis(step * 10),
+                &services,
+            )
+            .is_continue();
+    }
+    assert!(!session.fitness_observer.telemetry().fitness_grounded[0]);
+}
+
+#[test]
+fn invalid_direction_report_resets_direction_rate_and_freshness() {
+    let mut fixture = SessionFixture::new("direction-rate");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    let start = Instant::now();
+    for step in 0..=60 {
+        session
+            .process_frame(
+                &mut file,
+                Frame::Body {
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    recenter: false,
+                },
+                start + Duration::from_millis(step),
+                &services,
+            )
+            .is_continue();
+    }
+    let at = start + Duration::from_millis(60);
+    assert_eq!(
+        session
+            .sensor_rates
+            .freshness_window(Role::Direction.index(), at),
+        SENSOR_FRESHNESS_MIN
+    );
+    let previous = session.last_body;
+    session
+        .process_frame(
+            &mut file,
+            Frame::Body {
+                quat: [0.0; 4],
+                recenter: false,
+            },
+            at + Duration::from_millis(1),
+            &services,
+        )
+        .is_break();
+    assert_eq!(session.last_body, previous);
+    assert_eq!(
+        session
+            .sensor_rates
+            .freshness_window(Role::Direction.index(), at + Duration::from_millis(1)),
+        SENSOR_FRESHNESS_DEFAULT
+    );
+}
+
+#[test]
+fn shutdown_wait_ends_early_when_stop_is_set() {
+    let stop = AtomicBool::new(false);
+    assert!(wait_or_stop(&stop, Duration::from_millis(5)));
+    stop.store(true, Ordering::Release);
+    assert!(!wait_or_stop(&stop, Duration::from_secs(5)));
+
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Release);
+        });
+        assert!(!wait_or_stop(&stop, Duration::from_secs(5)));
+    });
+    assert!(start.elapsed() < Duration::from_secs(1));
+}

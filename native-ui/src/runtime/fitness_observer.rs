@@ -53,6 +53,7 @@ impl Shoe {
         reading: Option<OpticalReading>,
         at: Instant,
         freshness: Duration,
+        optical_quality_supported: bool,
     ) -> bool {
         if !self.fresh(at, freshness) {
             *self = Self::default();
@@ -65,7 +66,7 @@ impl Shoe {
             .last
             .map(|last| at.duration_since(last).as_secs_f64().max(0.004));
         self.last = Some(at);
-        let good = reading.quality >= 25 && reading.metadata != 0x4e20;
+        let good = crate::sensors::optical_admitted(Some(reading), optical_quality_supported);
         self.score = (self.score + if good { -1 } else { 1 }).clamp(-5, 6);
         let previous_ground = self.grounded;
         self.grounded = self.score < 0;
@@ -171,6 +172,7 @@ pub(super) struct FitnessObserver {
     point: Option<Point>,
     identity: Option<DeviceIdentity>,
     hardware_identity: Option<Arc<HardwareIdentity>>,
+    optical_quality_supported: bool,
 }
 
 impl Default for FitnessObserver {
@@ -192,6 +194,7 @@ impl Default for FitnessObserver {
             point: None,
             identity: None,
             hardware_identity: None,
+            optical_quality_supported: false,
         }
     }
 }
@@ -203,8 +206,13 @@ impl FitnessObserver {
         if !supported {
             self.identity = None;
             self.hardware_identity = None;
+            self.optical_quality_supported = false;
             self.point = None;
         }
+    }
+
+    pub(super) fn set_optical_quality_supported(&mut self, supported: bool) {
+        self.optical_quality_supported = supported;
     }
 
     pub(super) fn set_identity(&mut self, pid: u16, serial: &str) {
@@ -278,7 +286,12 @@ impl FitnessObserver {
                 Role::Right => 1,
                 Role::Direction => return,
             };
-            if self.shoes[index].observe(reading, at, observation.shoe_freshness[index]) {
+            if self.shoes[index].observe(
+                reading,
+                at,
+                observation.shoe_freshness[index],
+                self.optical_quality_supported,
+            ) {
                 landing = Some(index);
             }
         }
@@ -440,7 +453,8 @@ mod tests {
             assert!(!shoe.observe(
                 Some(reading(false, (0, 0))),
                 t + Duration::from_millis(i * 10),
-                FRESH
+                FRESH,
+                true
             ));
         }
         assert_eq!(shoe.score, 6);
@@ -448,21 +462,24 @@ mod tests {
             assert!(!shoe.observe(
                 Some(reading(true, (100, 0))),
                 t + Duration::from_millis(i * 10),
-                FRESH
+                FRESH,
+                true
             ));
         }
         assert_eq!(shoe.score, 0);
         assert!(shoe.observe(
             Some(reading(true, (100, 0))),
             t + Duration::from_millis(160),
-            FRESH
+            FRESH,
+            true
         ));
         assert!(shoe.grounded);
         for i in 17..30 {
             assert!(!shoe.observe(
                 Some(reading(true, (100, 0))),
                 t + Duration::from_millis(i * 10),
-                FRESH
+                FRESH,
+                true
             ));
         }
         assert_eq!(shoe.score, -5);
@@ -472,7 +489,12 @@ mod tests {
             displacement: (0, 0),
         };
         for i in 30..35 {
-            shoe.observe(Some(low_quality), t + Duration::from_millis(i * 10), FRESH);
+            shoe.observe(
+                Some(low_quality),
+                t + Duration::from_millis(i * 10),
+                FRESH,
+                true,
+            );
         }
         assert_eq!(shoe.score, 0);
         assert!(!shoe.grounded);
@@ -481,30 +503,55 @@ mod tests {
             quality: 25,
             displacement: (0, 0),
         };
-        assert!(shoe.observe(Some(little_endian), t + Duration::from_millis(350), FRESH));
+        assert!(shoe.observe(
+            Some(little_endian),
+            t + Duration::from_millis(350),
+            FRESH,
+            true
+        ));
         assert!(shoe.stationary);
+    }
+
+    #[test]
+    fn optical_quality_gate_follows_receiver_capability() {
+        let t = Instant::now();
+        let low_quality = OpticalReading {
+            metadata: 0,
+            quality: crate::sensors::OPTICAL_MIN_QUALITY - 1,
+            displacement: (0, 0),
+        };
+        let mut gated = Shoe::default();
+        gated.observe(Some(low_quality), t, FRESH, true);
+        assert!(!gated.grounded);
+
+        let mut legacy = Shoe::default();
+        legacy.observe(Some(low_quality), t, FRESH, false);
+        assert!(legacy.grounded);
     }
 
     #[test]
     fn no_first_or_reacquired_contact_and_no_stale_time() {
         let mut shoe = Shoe::default();
         let t = Instant::now();
-        assert!(!shoe.observe(Some(reading(true, (100, 0))), t, FRESH));
+        assert!(!shoe.observe(Some(reading(true, (100, 0))), t, FRESH, true));
         shoe.observe(
             Some(reading(false, (0, 0))),
             t + Duration::from_millis(10),
             FRESH,
+            true,
         );
         assert!(!shoe.observe(
             Some(reading(true, (100, 0))),
             t + Duration::from_millis(100),
-            FRESH
+            FRESH,
+            true
         ));
-        assert!(!shoe.observe(None, t + Duration::from_millis(110), FRESH));
+        assert!(!shoe.observe(None, t + Duration::from_millis(110), FRESH, true));
         assert!(!shoe.observe(
             Some(reading(true, (100, 0))),
             t + Duration::from_millis(120),
-            FRESH
+            FRESH,
+            true
         ));
         let mut observer = FitnessObserver::default();
         let point = |ms, count, moving| Point {
