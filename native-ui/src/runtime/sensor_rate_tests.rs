@@ -1,5 +1,6 @@
 use super::output::OutputFiles;
 use super::*;
+use std::os::unix::fs::FileExt;
 
 fn measure(period: Duration, count: usize) -> u16 {
     let start = Instant::now();
@@ -1240,8 +1241,7 @@ fn repeated_charging_status_does_not_restart_fitness_sessions() {
     let mut file = fixture.file.take().unwrap();
     let services = fixture.services();
     let mut session = SensorSession::new();
-    session.fitness_observer.set_supported(true);
-    session.fitness_observer.set_identity(0x2f37, "serial");
+    session.fitness_observer.begin_receiver(0x2f37, "serial");
     let generation =
         |session: &SensorSession| session.fitness_observer.telemetry().fitness_generation;
     let status = |charging| Frame::Status {
@@ -1294,8 +1294,7 @@ fn invalid_position_report_cannot_ground_fitness_shoe() {
     let mut file = fixture.file.take().unwrap();
     let services = fixture.services();
     let mut session = SensorSession::new();
-    session.fitness_observer.set_supported(true);
-    session.fitness_observer.set_identity(0x2f37, "serial");
+    session.fitness_observer.begin_receiver(0x2f37, "serial");
     let optical = Some(crate::sensors::OpticalReading {
         displacement: (0, 0),
         metadata: 0,
@@ -1326,10 +1325,7 @@ fn idle_shoe_marker_is_not_admitted_to_fitness() {
     let mut file = fixture.file.take().unwrap();
     let services = fixture.services();
     let mut session = SensorSession::new();
-    session.fitness_observer.set_supported(true);
-    session.fitness_observer.set_identity(0x2f37, "serial");
-    session.fitness_observer.set_optical_quality_supported(true);
-    session.optical_quality_supported = true;
+    session.fitness_observer.begin_receiver(0x2f37, "serial");
     let start = Instant::now();
     let optical = Some(crate::sensors::OpticalReading {
         displacement: (12, -8),
@@ -1563,13 +1559,13 @@ mod invariant_properties {
             hmd in prop::option::of(-180.0f32..180.0),
         ) {
             let mut session = SensorSession::new();
-            session.hmd_reader.openxr.recenter_pending = xr_pending;
+            session.recenter_requests.pending = xr_pending;
             let flag = AtomicBool::new(ui);
             let runtime_recenter = session.runtime_recenter_request(muted, hmd);
             let expected_runtime = xr_pending && !muted && hmd.is_some();
             prop_assert_eq!(runtime_recenter, expected_runtime);
             prop_assert_eq!(
-                session.hmd_reader.openxr.recenter_pending,
+                session.recenter_requests.pending,
                 xr_pending && !(!muted && hmd.is_some())
             );
             let applied =
@@ -1592,8 +1588,7 @@ mod invariant_properties {
             let mut file = fixture.file.take().unwrap();
             let services = fixture.services();
             let mut session = SensorSession::new();
-            session.fitness_observer.set_supported(true);
-            session.fitness_observer.set_identity(0x2f37, "serial");
+            session.fitness_observer.begin_receiver(0x2f37, "serial");
             let generation = |session: &SensorSession| {
                 session.fitness_observer.telemetry().fitness_generation
             };

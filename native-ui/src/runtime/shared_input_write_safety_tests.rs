@@ -2,6 +2,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
 
 struct ScriptedPwrite {
     outcomes: RefCell<VecDeque<Result<usize, ErrorKind>>>,

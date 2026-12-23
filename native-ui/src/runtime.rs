@@ -1,5 +1,6 @@
 pub mod fitness_observer;
 mod output;
+mod pose;
 pub mod replay;
 #[cfg(test)]
 use output::OutputMailbox;
@@ -9,12 +10,11 @@ use movement::Model;
 
 use crate::calibration::{Capture, Sample};
 use crate::haptics::{self, WalkingHaptics};
-use crate::secure_fs::{
-    create_shared_dir, owned_regular_file, trusted_shared_file, trusted_shared_parent,
-};
+use crate::secure_fs::{create_shared_dir, owned_regular_file};
 use crate::sensors::{Decoder, Frame, HID_PAYLOAD_BYTES, HID_REPORT_BYTES, Role, valid_quaternion};
 use crate::steam::{self, Game};
 use crate::store::{Params, Store};
+use pose::{PoseReadout, VrPoseReaders};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU16;
@@ -33,22 +33,8 @@ use std::time::{Duration, Instant};
 
 const UI_SNAPSHOT_PERIOD: Duration = Duration::from_millis(8);
 
-// KatPoses shared-memory layout, matching the native ABI.
-const POSE_FRAME_BYTES: usize = 168;
-const POSE_SEQUENCE_BYTES: std::ops::Range<usize> = 0..4;
-const POSE_VALID_BYTES: std::ops::Range<usize> = 4..8;
-const POSE_HMD_YAW_BYTES: std::ops::Range<usize> = 160..164;
-const POSE_RECENTER_SEQ_BYTES: std::ops::Range<usize> = 164..168;
 const POSE_OPENXR_PATH: &str = "/tmp/katwalk/poses";
 const POSE_OPENVR_PATH: &str = "/tmp/katwalk/poses_openvr";
-const POSE_STALE_AFTER: Duration = Duration::from_secs(2);
-const _: () = {
-    assert!(POSE_FRAME_BYTES == 168);
-    assert!(POSE_SEQUENCE_BYTES.start == 0 && POSE_SEQUENCE_BYTES.end == 4);
-    assert!(POSE_VALID_BYTES.start == 4 && POSE_VALID_BYTES.end == 8);
-    assert!(POSE_HMD_YAW_BYTES.start == 160 && POSE_HMD_YAW_BYTES.end == 164);
-    assert!(POSE_RECENTER_SEQ_BYTES.start == 164 && POSE_RECENTER_SEQ_BYTES.end == 168);
-};
 
 pub fn start(
     store: Arc<RwLock<Store>>,
@@ -306,8 +292,45 @@ pub enum ReceiverPhase {
     Stopped,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct LiveState {
+macro_rules! live_state_clone_field {
+    (String, $dst:expr, $src:expr) => {{
+        $dst.clear();
+        $dst.push_str($src);
+    }};
+    (Option<String>, $dst:expr, $src:expr) => {
+        match ($dst, $src) {
+            (Some(dst), Some(src)) => {
+                dst.clear();
+                dst.push_str(src);
+            }
+            (dst, src) => *dst = src.clone(),
+        }
+    };
+    ($ty:ty, $dst:expr, $src:expr) => {
+        $dst.clone_from($src);
+    };
+}
+
+macro_rules! live_state {
+    ($( $(#[$meta:meta])* $vis:vis $field:ident : $ty:ty ),* $(,)?) => {
+        #[derive(Debug, Serialize)]
+        pub struct LiveState {
+            $( $(#[$meta])* $vis $field : $ty, )*
+        }
+
+        impl Clone for LiveState {
+            fn clone(&self) -> Self {
+                Self { $( $field: self.$field.clone(), )* }
+            }
+
+            fn clone_from(&mut self, source: &Self) {
+                $( live_state_clone_field!($ty, &mut self.$field, &source.$field); )*
+            }
+        }
+    };
+}
+
+live_state! {
     pub connected: bool,
     pub status: String,
     #[serde(skip)]
@@ -355,48 +378,6 @@ pub struct LiveState {
     pub game_appid: Option<String>,
     pub game_name: Option<String>,
     pub params: Params,
-}
-
-impl LiveState {
-    pub(super) fn assign_from(&mut self, source: &Self) {
-        self.connected.clone_from(&source.connected);
-        self.status.clear();
-        self.status.push_str(&source.status);
-        self.phase.clone_from(&source.phase);
-        self.speed.clone_from(&source.speed);
-        self.heading.clone_from(&source.heading);
-        self.direction.clone_from(&source.direction);
-        self.cadence_spm.clone_from(&source.cadence_spm);
-        self.fitness.clone_from(&source.fitness);
-        self.sensor_rate_hz.clone_from(&source.sensor_rate_hz);
-        self.motion_rate_hz.clone_from(&source.motion_rate_hz);
-        self.output_rate_hz.clone_from(&source.output_rate_hz);
-        self.moving.clone_from(&source.moving);
-        self.sprinting.clone_from(&source.sprinting);
-        self.foot_l.clone_from(&source.foot_l);
-        self.foot_r.clone_from(&source.foot_r);
-        self.grounded_l.clone_from(&source.grounded_l);
-        self.grounded_r.clone_from(&source.grounded_r);
-        self.battery.clone_from(&source.battery);
-        self.fw.clone_from(&source.fw);
-        self.left_battery.clone_from(&source.left_battery);
-        self.right_battery.clone_from(&source.right_battery);
-        self.battery_estimates.clone_from(&source.battery_estimates);
-        self.left_ready.clone_from(&source.left_ready);
-        self.right_ready.clone_from(&source.right_ready);
-        self.hr.clone_from(&source.hr);
-        self.hmd_yaw.clone_from(&source.hmd_yaw);
-        self.stick.clone_from(&source.stick);
-        self.recenter_seq.clone_from(&source.recenter_seq);
-        self.cal_offset.clone_from(&source.cal_offset);
-        self.cal_hmd_offset.clone_from(&source.cal_hmd_offset);
-        self.haptics_supported.clone_from(&source.haptics_supported);
-        self.haptics_level.clone_from(&source.haptics_level);
-        self.haptics_error.clone_from(&source.haptics_error);
-        self.game_appid.clone_from(&source.game_appid);
-        self.game_name.clone_from(&source.game_name);
-        self.params.clone_from(&source.params);
-    }
 }
 
 impl Default for LiveState {
@@ -1418,7 +1399,7 @@ impl StatePublisher {
         let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
         let waiting_first_snapshot = pending.latest.is_none();
         match &mut pending.latest {
-            Some(latest) => latest.assign_from(live),
+            Some(latest) => latest.clone_from(live),
             None => pending.latest = Some(live.clone()),
         }
         pending.urgent |= urgent;
@@ -1763,14 +1744,37 @@ impl RuntimeServices<'_> {
     }
 }
 
+/// Buffer recenter events until they can be applied.
+#[derive(Default)]
+struct RecenterRequests {
+    pending: bool,
+}
+
+impl RecenterRequests {
+    fn observe(&mut self, recenter: bool) {
+        self.pending |= recenter;
+    }
+
+    fn take_if_allowed(&mut self, muted: bool, hmd: Option<f32>) -> bool {
+        if muted || hmd.is_none() {
+            return false;
+        }
+        std::mem::take(&mut self.pending)
+    }
+
+    fn clear(&mut self) {
+        self.pending = false;
+    }
+}
+
 pub(super) struct SensorSession {
     pub(super) walking_haptics: WalkingHaptics,
     pub(super) active_game: Option<String>,
     pub(super) model: Model,
-    pub(super) hmd_reader: VrPoseReaders,
+    hmd_reader: VrPoseReaders,
+    recenter_requests: RecenterRequests,
     pub(super) left_shoe: ShoeReading,
     pub(super) right_shoe: ShoeReading,
-    pub(super) optical_quality_supported: bool,
     fitness_observer: fitness_observer::FitnessObserver,
     pub(super) fitness_charges: [Option<bool>; 2],
     pub(super) batteries: [Option<u8>; 3],
@@ -1799,9 +1803,9 @@ impl SensorSession {
             active_game: None,
             model: Model::default(),
             hmd_reader: VrPoseReaders::default(),
+            recenter_requests: RecenterRequests::default(),
             left_shoe: ShoeReading::default(),
             right_shoe: ShoeReading::default(),
-            optical_quality_supported: false,
             fitness_observer: fitness_observer::FitnessObserver::default(),
             fitness_charges: [None; 2],
             batteries: [None; 3],
@@ -1832,13 +1836,7 @@ impl SensorSession {
         now: Instant,
     ) {
         self.battery_receiver = Some(serial.to_owned());
-        let optical_quality_supported = pid == 0x2f37;
-        self.optical_quality_supported = optical_quality_supported;
-        self.fitness_observer
-            .set_optical_quality_supported(optical_quality_supported);
-        self.fitness_observer
-            .set_supported(matches!(pid, 0x2f37 | 0x3f37 | 0x3f12));
-        self.fitness_observer.set_identity(pid, serial);
+        self.fitness_observer.begin_receiver(pid, serial);
         self.fitness_charges = [None; 2];
         self.walking_haptics = WalkingHaptics::new(&format!("{pid:04X}"), writer, now);
         self.last_body = now;
@@ -1907,6 +1905,7 @@ impl SensorSession {
                     sample_now,
                     services,
                 );
+                let optical_quality_supported = self.fitness_observer.optical_quality_supported();
                 let shoe = if role == Role::Left {
                     &mut self.left_shoe
                 } else {
@@ -1915,7 +1914,7 @@ impl SensorSession {
 
                 shoe.observe(
                     pos,
-                    optical_contact_idle(idle, optical, self.optical_quality_supported),
+                    optical_contact_idle(idle, optical, optical_quality_supported),
                     sample_now,
                     &self.sensor_rates,
                     channel,
@@ -2147,10 +2146,7 @@ impl SensorSession {
             return consumed;
         }
 
-        if muted || hmd.is_none() {
-            return false;
-        }
-        self.hmd_reader.take_recenter()
+        self.recenter_requests.take_if_allowed(muted, hmd)
     }
 }
 
@@ -2215,8 +2211,11 @@ impl SensorSession {
         };
         self.model.update_at(&motion_sample, &params);
         self.motion_rate.observe(sample_now);
-        let hmd = if self.replay_mode {
-            self.replay_hmd.flatten()
+        let pose = if self.replay_mode {
+            PoseReadout {
+                yaw: self.replay_hmd.flatten(),
+                recenter: false,
+            }
         } else {
             self.hmd_reader.poll_paths(
                 Path::new(POSE_OPENXR_PATH),
@@ -2224,6 +2223,8 @@ impl SensorSession {
                 sample_now,
             )
         };
+        let hmd = pose.yaw;
+        self.recenter_requests.observe(pose.recenter);
         // Starting calibration can race with motion processing after the
         // capture observation. Serialize the final output decision with
         // begin/cancel/finish, and keep a report muted if either check saw
@@ -2405,14 +2406,13 @@ impl SensorSession {
         services: &RuntimeServices,
     ) {
         self.walking_haptics.disconnect(file, now);
-        self.fitness_observer.finish(services.fitness);
+        self.fitness_observer.end_receiver(services.fitness);
         services.output.neutral();
+        self.recenter_requests.clear();
 
         self.body_quat = None;
         self.left_shoe = ShoeReading::default();
         self.right_shoe = ShoeReading::default();
-        self.optical_quality_supported = false;
-        self.fitness_observer.set_supported(false);
         self.fitness_charges = [None; 2];
         self.model.reset_motion();
         self.decoder = None;
@@ -2560,200 +2560,5 @@ impl SensorSession {
             sync_haptics(&mut live, &self.walking_haptics);
             services.publish(&live, true);
         }
-    }
-}
-
-/// Track SteamVR and OpenXR pose freshness separately. Prefer OpenXR game space while it is live.
-#[derive(Default)]
-pub(super) struct VrPoseReaders {
-    openxr: HmdYaw,
-    openvr: HmdYaw,
-}
-
-impl VrPoseReaders {
-    pub(super) fn poll_paths(&mut self, openxr: &Path, openvr: &Path, now: Instant) -> Option<f32> {
-        self.openxr
-            .poll_path(openxr, now)
-            .or_else(|| self.openvr.poll_path(openvr, now))
-    }
-
-    pub(super) fn take_recenter(&mut self) -> bool {
-        self.openxr.take_recenter()
-    }
-}
-
-const POSE_IDENTITY_PERIOD: Duration = Duration::from_millis(250);
-const POSE_REOPEN_PERIOD: Duration = Duration::from_millis(250);
-
-struct PoseSource {
-    file: File,
-    device: u64,
-    inode: u64,
-    next_identity_check: Instant,
-}
-
-fn open_pose_source(path: &Path, now: Instant) -> std::io::Result<PoseSource> {
-    if !trusted_shared_parent(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Pose directory is not owned by this user",
-        ));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-
-    if !trusted_shared_file(&metadata) || metadata.len() < POSE_FRAME_BYTES as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Pose source is not an owned complete regular file",
-        ));
-    }
-
-    Ok(PoseSource {
-        file,
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        next_identity_check: now + POSE_IDENTITY_PERIOD,
-    })
-}
-
-/// Accept only changing, complete pose records; an unchanged sequence becomes stale.
-#[derive(Default)]
-pub(super) struct HmdYaw {
-    last_seq: Option<u32>,
-    last_change: Option<Instant>,
-    last_recenter_seq: Option<u32>,
-    recenter_pending: bool,
-    connection: PoseConnection,
-}
-
-enum PoseConnection {
-    Closed { retry_at: Option<Instant> },
-    Open(PoseSource),
-}
-
-impl Default for PoseConnection {
-    fn default() -> Self {
-        Self::Closed { retry_at: None }
-    }
-}
-
-impl HmdYaw {
-    pub(super) fn poll_path(&mut self, path: &Path, now: Instant) -> Option<f32> {
-        if !self.ensure_source(path, now) {
-            return None;
-        }
-        let mut first = [0; POSE_FRAME_BYTES];
-        let mut second = [0; POSE_FRAME_BYTES];
-        let read = match &self.connection {
-            PoseConnection::Open(source) => {
-                source.file.read_exact_at(&mut first, 0).is_ok()
-                    && source.file.read_exact_at(&mut second, 0).is_ok()
-            }
-            PoseConnection::Closed { .. } => return None,
-        };
-        if !read || first != second {
-            if !read {
-                self.last_seq = None;
-                self.last_change = None;
-                self.connection = PoseConnection::Closed {
-                    retry_at: Some(now + POSE_REOPEN_PERIOD),
-                };
-            }
-
-            return None;
-        }
-
-        self.observe(&first, now)
-    }
-
-    fn ensure_source(&mut self, path: &Path, now: Instant) -> bool {
-        if let PoseConnection::Open(source) = &mut self.connection
-            && now >= source.next_identity_check
-        {
-            source.next_identity_check = now + POSE_IDENTITY_PERIOD;
-            let same = fs::symlink_metadata(path).ok().is_some_and(|metadata| {
-                trusted_shared_file(&metadata)
-                    && metadata.dev() == source.device
-                    && metadata.ino() == source.inode
-            });
-            if !same {
-                self.connection = PoseConnection::Closed { retry_at: None };
-            }
-        }
-        if matches!(self.connection, PoseConnection::Open(_)) {
-            return true;
-        }
-        if let PoseConnection::Closed { retry_at } = self.connection
-            && retry_at.is_some_and(|at| now < at)
-        {
-            return false;
-        }
-        match open_pose_source(path, now) {
-            Ok(source) => {
-                self.connection = PoseConnection::Open(source);
-
-                true
-            }
-            Err(_) => {
-                self.connection = PoseConnection::Closed {
-                    retry_at: Some(now + POSE_REOPEN_PERIOD),
-                };
-                self.last_seq = None;
-                self.last_change = None;
-
-                false
-            }
-        }
-    }
-
-    fn take_recenter(&mut self) -> bool {
-        std::mem::take(&mut self.recenter_pending)
-    }
-
-    pub(super) fn observe(&mut self, bytes: &[u8], now: Instant) -> Option<f32> {
-        if bytes.len() < POSE_FRAME_BYTES {
-            *self = Self::default();
-
-            return None;
-        }
-
-        let seq = u32::from_le_bytes(bytes[POSE_SEQUENCE_BYTES].try_into().ok()?);
-        let valid = u32::from_le_bytes(bytes[POSE_VALID_BYTES].try_into().ok()?);
-        let recenter_seq = u32::from_le_bytes(bytes[POSE_RECENTER_SEQ_BYTES].try_into().ok()?);
-
-        if seq == 0 {
-            *self = Self::default();
-
-            return None;
-        }
-        if let Some(previous) = self.last_recenter_seq {
-            if recenter_seq > previous {
-                self.recenter_pending = true;
-            } else if recenter_seq < previous {
-                self.recenter_pending = false;
-            }
-        }
-        self.last_recenter_seq = Some(recenter_seq);
-        if self
-            .last_seq
-            .replace(seq)
-            .is_some_and(|previous| previous != seq)
-        {
-            self.last_change = Some(now);
-        }
-        // Do not treat an old shared-memory file at startup as active tracking.
-        let age = now.saturating_duration_since(self.last_change?);
-
-        if age > POSE_STALE_AFTER || valid == 0 {
-            return None;
-        }
-
-        let yaw = f32::from_le_bytes(bytes[POSE_HMD_YAW_BYTES].try_into().ok()?);
-
-        yaw.is_finite().then_some(yaw)
     }
 }
