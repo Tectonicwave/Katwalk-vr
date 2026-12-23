@@ -243,17 +243,15 @@ fn sync_haptics(live: &mut LiveState, haptics: &WalkingHaptics) -> bool {
     let level = haptics.active_level();
     let fault = haptics.fault();
 
-    if (
-        live.haptics_supported,
-        live.haptics_level,
-        &live.haptics_error,
-    ) == (supported, level, &fault)
+    if live.haptics_supported == supported
+        && live.haptics_level == level
+        && live.haptics_error.as_deref() == fault
     {
         return false;
     }
     live.haptics_supported = supported;
     live.haptics_level = level;
-    live.haptics_error = fault;
+    live.haptics_error = fault.map(str::to_owned);
 
     true
 }
@@ -1417,12 +1415,15 @@ impl StatePublisher {
     pub(super) fn submit(&self, live: &LiveState, urgent: bool) {
         let (lock, wake) = &*self.queue;
         let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let waiting_first_snapshot = pending.latest.is_none();
         match &mut pending.latest {
             Some(latest) => latest.assign_from(live),
             None => pending.latest = Some(live.clone()),
         }
         pending.urgent |= urgent;
-        wake.notify_one();
+        if urgent || waiting_first_snapshot {
+            wake.notify_one();
+        }
     }
 }
 
@@ -1918,7 +1919,7 @@ impl SensorSession {
                     sample_now,
                 );
                 self.observe_fitness(
-                    Some((role, optical.filter(|_| pos.is_some()))),
+                    Some((role, optical.filter(|_| pos.is_some() && !idle))),
                     sample_now,
                     services,
                 );

@@ -88,8 +88,8 @@ impl WalkingHaptics {
         self.active_level
     }
 
-    pub fn fault(&self) -> Option<String> {
-        self.fault.clone()
+    pub fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
     }
 
     fn fail(&mut self, action: &str, error: io::Error) {

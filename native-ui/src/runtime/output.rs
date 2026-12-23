@@ -277,6 +277,7 @@ impl StickOutput {
         let mut sequence = 0u32;
         let mut rate_meter = RateMeter::default();
         let mut previous_refresh_hz = None;
+        let mut pending_activation = None;
 
         loop {
             let now = Instant::now();
@@ -314,6 +315,7 @@ impl StickOutput {
                     continue;
                 }
                 state.neutral_pending = false;
+                pending_activation = None;
                 published_generation = if state.current.is_some() {
                     state.generation.wrapping_sub(1)
                 } else {
@@ -325,30 +327,33 @@ impl StickOutput {
 
             let target_changed = published_generation != state.generation;
             let refresh_period = state.current.and_then(MotionTarget::period);
+            let activation_due = pending_activation.is_some_and(|at| now >= at);
 
-            if target_changed || (refresh_period.is_some() && now >= next_refresh) {
+            if target_changed || activation_due || (refresh_period.is_some() && now >= next_refresh)
+            {
                 published_generation = state.generation;
-                let (x, y, sprint) = if let Some(target) = state.current {
-                    target.value(now)
-                } else {
-                    (0.0, 0.0, false)
-                };
+                let target = state.current;
+                let (x, y, sprint) = target.map_or((0.0, 0.0, false), |target| target.value(now));
+                pending_activation = target
+                    .filter(|target| now < target.at)
+                    .map(|target| target.at);
 
                 sequence = sequence.wrapping_add(1);
                 // Hold the lock through publication so an old target cannot follow an accepted
                 // neutral command.
                 let frame_written = write(x, y, sprint, sequence);
 
-                let refresh_hz = state.current.and_then(|target| target.refresh_hz);
+                let refresh_hz = target.and_then(|target| target.refresh_hz);
 
                 if refresh_hz != previous_refresh_hz {
                     rate_meter = RateMeter::default();
                     previous_refresh_hz = refresh_hz;
                 }
 
-                if frame_written && state.current.is_some() {
-                    rate_meter.observe(Instant::now());
-                    rate.store(rate_meter.hz(Instant::now()), Ordering::Release);
+                if frame_written && target.is_some() && pending_activation.is_none() {
+                    let observed = Instant::now();
+                    rate_meter.observe(observed);
+                    rate.store(rate_meter.hz(observed), Ordering::Release);
                 } else {
                     rate_meter = RateMeter::default();
                     rate.store(0, Ordering::Release);
@@ -369,11 +374,14 @@ impl StickOutput {
             }
 
             if let Some(target) = state.current {
-                let deadline = if target.period().is_some() {
+                let mut deadline = if refresh_period.is_some() {
                     next_refresh.min(target.expires)
                 } else {
                     target.expires
                 };
+                if let Some(at) = pending_activation {
+                    deadline = deadline.min(at);
+                }
                 let wait_duration = deadline.saturating_duration_since(Instant::now());
                 state = wake
                     .wait_timeout(state, wait_duration)
@@ -382,6 +390,7 @@ impl StickOutput {
             } else {
                 state = wake.wait(state).unwrap_or_else(|p| p.into_inner());
                 next_refresh = Instant::now();
+                pending_activation = None;
             }
         }
     }
@@ -748,6 +757,27 @@ mod neutral_barrier_tests {
         drop(output);
         assert_eq!(next_frame(&frames), (0.0, 0.0, false, 2));
         assert!(frames.recv().is_err());
+    }
+
+    #[test]
+    fn future_target_writes_neutral_until_its_activation_time() {
+        let mut output = established_output();
+        let activation = Instant::now() + Duration::from_millis(80);
+        output.submit(MotionTarget {
+            at: activation,
+            expires: activation + Duration::from_secs(5),
+            x: 0.6,
+            y: 0.0,
+            sprint: false,
+            refresh_hz: None,
+        });
+        let frames = start_writer(&mut output, |_| true);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
+        let (x, _, _, sequence) = next_frame(&frames);
+        assert_eq!(sequence, 2);
+        assert!(x > 0.5, "future target did not activate: {x}");
+        drop(output);
+        assert_eq!(next_frame(&frames), (0.0, 0.0, false, 3));
     }
 
     #[test]

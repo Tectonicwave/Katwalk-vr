@@ -332,6 +332,122 @@ impl Params {
                 && (self.sprint_reference_scale > 0.0 || self.pace_cadence_weight == 0.0)))
     }
 
+    /// Compare only the parameters that feed the locomotion model.
+    /// Output cadence, vibration and profile metadata stay live without resetting gait state.
+    pub fn movement_equivalent(&self, other: &Self) -> bool {
+        let Self {
+            speed_multiplier,
+            deadzone,
+            accuracy,
+            player_height: _,
+            forward_sens,
+            lateral_sens,
+            back_sens,
+            walk_speed_type,
+            constant_speed,
+            cruise_enabled,
+            cruise_speed,
+            cruise_engage_s,
+            sprint_threshold,
+            speed_scale,
+            speed_headroom,
+            paired_steering,
+            left_gait_yaw,
+            right_gait_yaw,
+            left_gait_yaw_fast,
+            right_gait_yaw_fast,
+            gait_yaw_fade_start,
+            gait_yaw_fade_end,
+            turn_slowdown,
+            pace_model,
+            heading_mode: _,
+            high_rate_output: _,
+            output_refresh_hz: _,
+            base_scale,
+            accel_up,
+            accel_down,
+            pace_cadence_weight,
+            pace_cadence_floor,
+            pace_cadence_gate,
+            sprint_classifier_enabled,
+            sprint_reference_scale,
+            sprint_classifier_cut,
+            sprint_classifier_release,
+            sprint_classifier_delay,
+            sprint_classifier_floor,
+            sprint_speed_mid,
+            sprint_speed_scale,
+            sprint_speed_direction,
+            sprint_speed_weight,
+            sprint_cadence_mid,
+            sprint_cadence_scale,
+            sprint_cadence_direction,
+            sprint_cadence_weight,
+            sprint_contact_mid,
+            sprint_contact_scale,
+            sprint_contact_direction,
+            sprint_contact_weight,
+            sprint_stride_mid,
+            sprint_stride_scale,
+            sprint_stride_direction,
+            sprint_stride_weight,
+            cadence_gain: _,
+            min_cadence: _,
+            walking_vibration: _,
+        } = self;
+        *speed_multiplier == other.speed_multiplier
+            && *deadzone == other.deadzone
+            && *accuracy == other.accuracy
+            && *forward_sens == other.forward_sens
+            && *lateral_sens == other.lateral_sens
+            && *back_sens == other.back_sens
+            && *walk_speed_type == other.walk_speed_type
+            && *constant_speed == other.constant_speed
+            && *cruise_enabled == other.cruise_enabled
+            && *cruise_speed == other.cruise_speed
+            && *cruise_engage_s == other.cruise_engage_s
+            && *sprint_threshold == other.sprint_threshold
+            && *speed_scale == other.speed_scale
+            && *speed_headroom == other.speed_headroom
+            && *paired_steering == other.paired_steering
+            && *left_gait_yaw == other.left_gait_yaw
+            && *right_gait_yaw == other.right_gait_yaw
+            && *left_gait_yaw_fast == other.left_gait_yaw_fast
+            && *right_gait_yaw_fast == other.right_gait_yaw_fast
+            && *gait_yaw_fade_start == other.gait_yaw_fade_start
+            && *gait_yaw_fade_end == other.gait_yaw_fade_end
+            && *turn_slowdown == other.turn_slowdown
+            && *pace_model == other.pace_model
+            && *base_scale == other.base_scale
+            && *accel_up == other.accel_up
+            && *accel_down == other.accel_down
+            && *pace_cadence_weight == other.pace_cadence_weight
+            && *pace_cadence_floor == other.pace_cadence_floor
+            && *pace_cadence_gate == other.pace_cadence_gate
+            && *sprint_classifier_enabled == other.sprint_classifier_enabled
+            && *sprint_reference_scale == other.sprint_reference_scale
+            && *sprint_classifier_cut == other.sprint_classifier_cut
+            && *sprint_classifier_release == other.sprint_classifier_release
+            && *sprint_classifier_delay == other.sprint_classifier_delay
+            && *sprint_classifier_floor == other.sprint_classifier_floor
+            && *sprint_speed_mid == other.sprint_speed_mid
+            && *sprint_speed_scale == other.sprint_speed_scale
+            && *sprint_speed_direction == other.sprint_speed_direction
+            && *sprint_speed_weight == other.sprint_speed_weight
+            && *sprint_cadence_mid == other.sprint_cadence_mid
+            && *sprint_cadence_scale == other.sprint_cadence_scale
+            && *sprint_cadence_direction == other.sprint_cadence_direction
+            && *sprint_cadence_weight == other.sprint_cadence_weight
+            && *sprint_contact_mid == other.sprint_contact_mid
+            && *sprint_contact_scale == other.sprint_contact_scale
+            && *sprint_contact_direction == other.sprint_contact_direction
+            && *sprint_contact_weight == other.sprint_contact_weight
+            && *sprint_stride_mid == other.sprint_stride_mid
+            && *sprint_stride_scale == other.sprint_stride_scale
+            && *sprint_stride_direction == other.sprint_stride_direction
+            && *sprint_stride_weight == other.sprint_stride_weight
+    }
+
     pub fn refresh_hz(&self) -> Option<u16> {
         // Explicitly enabled, bounded software refresh only. This is not a
         // request to change the USB endpoint or physical sampling rate.
@@ -1033,6 +1149,66 @@ mod calibrated_model_tests {
         store.reset_game_override("game", "sprint_threshold");
         assert!(!store.game_overrides.contains_key("game"));
         assert_eq!(store.effective(Some("game")).sprint_classifier_enabled, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod movement_params_tests {
+    use super::*;
+
+    #[test]
+    fn movement_equivalence_ignores_ui_and_hardware_only_fields() {
+        let base = Params::default();
+        for changed in [
+            Params {
+                player_height: 1.99,
+                ..base.clone()
+            },
+            Params {
+                heading_mode: 1.0,
+                ..base.clone()
+            },
+            Params {
+                high_rate_output: 1.0,
+                ..base.clone()
+            },
+            Params {
+                output_refresh_hz: 500.0,
+                ..base.clone()
+            },
+            Params {
+                cadence_gain: 2.0,
+                min_cadence: 2.0,
+                ..base.clone()
+            },
+            Params {
+                walking_vibration: 5.0,
+                ..base.clone()
+            },
+        ] {
+            assert!(base.movement_equivalent(&changed));
+            assert!(changed.movement_equivalent(&base));
+        }
+        for changed in [
+            Params {
+                speed_multiplier: 2.0,
+                ..base.clone()
+            },
+            Params {
+                deadzone: 90.0,
+                ..base.clone()
+            },
+            Params {
+                pace_model: 1.0,
+                ..base.clone()
+            },
+            Params {
+                sprint_classifier_cut: 0.5,
+                ..base.clone()
+            },
+        ] {
+            assert!(!base.movement_equivalent(&changed));
+        }
     }
 }
 
