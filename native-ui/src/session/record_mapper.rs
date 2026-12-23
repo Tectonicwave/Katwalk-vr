@@ -254,6 +254,7 @@ pub fn map_record(
                 .parse::<i32>()
                 .map_err(|_| "Invalid timestamp".to_owned())
         };
+        // SAFETY: libc::tm is a plain C struct for which an all-zero value is valid.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         tm.tm_year = parse(0, 4)?.checked_sub(1900).ok_or("Invalid year")?;
         tm.tm_mon = parse(5, 7)?.checked_sub(1).ok_or("Invalid month")?;
@@ -261,7 +262,7 @@ pub fn map_record(
         tm.tm_hour = parse(11, 13)?;
         tm.tm_min = parse(14, 16)?;
         tm.tm_sec = parse(17, 19)?;
-        // timegm operates on this local tm; roundtrip rejects normalized dates.
+        // SAFETY: timegm operates on the fully initialized local tm struct.
         let seconds = unsafe { libc::timegm(&mut tm) };
         let ms = u64::try_from(seconds)
             .ok()

@@ -719,6 +719,7 @@ impl ReceiverConnection {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: poll reads and writes the single initialized pollfd in this frame.
         let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
         let poll_error = (ready < 0).then(std::io::Error::last_os_error);
         receiver_poll_readable(ready, pollfd.revents, poll_error)
@@ -1450,7 +1451,11 @@ fn sync_haptics(live: &mut LiveState, haptics: &WalkingHaptics) -> bool {
 fn create_shared_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    match fs::DirBuilder::new().recursive(true).mode(0o755).create(path) {
+    match fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path)
+    {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
         Err(error) => Err(error),
@@ -2022,6 +2027,7 @@ fn open_verified_hid(device: &HidDevice) -> std::io::Result<File> {
         product: 0,
     };
 
+    // SAFETY: ioctl writes a HidRawInfo matching the requested HIDIOCGRAWINFO size.
     if unsafe {
         libc::ioctl(
             file.as_raw_fd(),
@@ -2043,6 +2049,7 @@ fn open_verified_hid(device: &HidDevice) -> std::io::Result<File> {
     let query = |nr| -> std::io::Result<String> {
         let mut bytes = [0u8; 256];
 
+        // SAFETY: ioctl writes at most bytes.len() bytes to the stack buffer above.
         if unsafe {
             libc::ioctl(
                 file.as_raw_fd(),

@@ -132,10 +132,9 @@ impl StickOutput {
         let metadata = file.metadata()?;
 
         // Never resize or publish through a special file, symlink, or shared hard link.
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.uid() != unsafe { libc::geteuid() }
-        {
+        // SAFETY: geteuid takes no arguments and does not dereference memory.
+        let euid = unsafe { libc::geteuid() };
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != euid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "movement output must be a regular, singly linked file owned by this user",
@@ -201,7 +200,6 @@ impl StickOutput {
 
         Ok(())
     }
-
 
     fn next_refresh_deadline(
         mut next_refresh: Instant,
@@ -386,9 +384,9 @@ impl OutputRoute {
         {
             self.next_identity_check = now + OUTPUT_IDENTITY_PERIOD;
             let same_file = file.metadata().ok().is_some_and(|opened| {
-                fs::symlink_metadata(&self.path).ok().is_some_and(|path| {
-                    path.dev() == opened.dev() && path.ino() == opened.ino()
-                })
+                fs::symlink_metadata(&self.path)
+                    .ok()
+                    .is_some_and(|path| path.dev() == opened.dev() && path.ino() == opened.ino())
             });
             if !same_file {
                 self.file = None;
@@ -432,14 +430,7 @@ impl OutputFiles {
     }
 
     fn write(&mut self, x: f64, y: f64, sprint: bool, sequence: u32, route_flags: u32) -> bool {
-        self.write_at(
-            Instant::now(),
-            x,
-            y,
-            sprint,
-            sequence,
-            route_flags,
-        )
+        self.write_at(Instant::now(), x, y, sprint, sequence, route_flags)
     }
 
     fn write_at(
@@ -597,14 +588,7 @@ mod neutral_barrier_tests {
         );
 
         fs::remove_file(&path).unwrap();
-        assert!(files.write_at(
-            start + OUTPUT_IDENTITY_PERIOD * 2,
-            0.25,
-            0.0,
-            false,
-            2,
-            0
-        ));
+        assert!(files.write_at(start + OUTPUT_IDENTITY_PERIOD * 2, 0.25, 0.0, false, 2, 0));
         assert_eq!(
             f32::from_le_bytes(read(&path)[0..4].try_into().unwrap()),
             0.25
@@ -613,14 +597,7 @@ mod neutral_barrier_tests {
         let replacement = dir.join("replacement");
         fs::File::create(&replacement).unwrap();
         fs::rename(&replacement, &path).unwrap();
-        let moved = files.write_at(
-            start + OUTPUT_IDENTITY_PERIOD * 4,
-            0.75,
-            0.0,
-            false,
-            3,
-            0
-        );
+        let moved = files.write_at(start + OUTPUT_IDENTITY_PERIOD * 4, 0.75, 0.0, false, 3, 0);
         assert!(moved);
         assert_eq!(
             f32::from_le_bytes(read(&path)[0..4].try_into().unwrap()),
@@ -652,10 +629,7 @@ mod neutral_barrier_tests {
             0
         ));
         let mut frame = [0u8; INPUT_FRAME_BYTES];
-        File::open(&path)
-            .unwrap()
-            .read_at(&mut frame, 0)
-            .unwrap();
+        File::open(&path).unwrap().read_at(&mut frame, 0).unwrap();
         assert_eq!(f32::from_le_bytes(frame[0..4].try_into().unwrap()), 0.4);
         drop(files);
         fs::remove_dir_all(dir).unwrap();

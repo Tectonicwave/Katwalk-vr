@@ -875,7 +875,12 @@ fn responsive_worker_writes_only_on_new_reports_or_expiry() {
     let worker_rate = Arc::clone(&rate);
     let output_path = path.clone();
     let worker = thread::spawn(move || {
-        StickOutput::deliver(OutputFiles::new(vec![output_path]), worker_mailbox, worker_rate, 0)
+        StickOutput::deliver(
+            OutputFiles::new(vec![output_path]),
+            worker_mailbox,
+            worker_rate,
+            0,
+        )
     });
     let output = StickOutput {
         mailbox,
@@ -999,7 +1004,12 @@ fn configured_refresh_rates_and_live_switching() {
     let worker_rate = Arc::clone(&rate);
     let output_path = path.clone();
     let worker = thread::spawn(move || {
-        StickOutput::deliver(OutputFiles::new(vec![output_path]), worker_mailbox, worker_rate, 0)
+        StickOutput::deliver(
+            OutputFiles::new(vec![output_path]),
+            worker_mailbox,
+            worker_rate,
+            0,
+        )
     });
     let output = StickOutput {
         mailbox,
@@ -1097,7 +1107,12 @@ fn output_worker_ticks_and_neutralises_without_new_samples() {
     let worker_rate = Arc::clone(&rate);
     let output_path = path.clone();
     let worker = thread::spawn(move || {
-        StickOutput::deliver(OutputFiles::new(vec![output_path]), worker_mailbox, worker_rate, 0)
+        StickOutput::deliver(
+            OutputFiles::new(vec![output_path]),
+            worker_mailbox,
+            worker_rate,
+            0,
+        )
     });
     let output = StickOutput {
         mailbox,

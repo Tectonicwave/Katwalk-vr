@@ -33,10 +33,11 @@ pub(super) fn frame(
 pub(super) fn utc_timestamp(ms: u64) -> Result<String, String> {
     let seconds: libc::time_t = (ms / 1000).try_into().map_err(|_| "Timestamp overflow")?;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // gmtime_r writes only to the provided local output.
+    // SAFETY: gmtime_r writes only into the supplied uninitialized tm buffer.
     if unsafe { libc::gmtime_r(&seconds, tm.as_mut_ptr()) }.is_null() {
         return Err("Timestamp out of range".into());
     }
+    // SAFETY: gmtime_r returned non-null, so it initialized the full tm value.
     let t = unsafe { tm.assume_init() };
     let year = t
         .tm_year

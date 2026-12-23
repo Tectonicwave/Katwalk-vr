@@ -443,3 +443,135 @@ mod tests {
         assert!(!valid_quaternion([f64::NAN, 0., 0., 0.]));
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn assigned_decoder(channel: u8, role_id: u8) -> Decoder {
+        let mut decoder = Decoder::default();
+        let mut status = vec![0u8; STATUS_REPORT_BYTES];
+        status[..REPORT_MAGIC.len()].copy_from_slice(&REPORT_MAGIC);
+        status[REPORT_KIND_OFFSET] = STATUS_REPORT;
+        status[CHANNEL_OFFSET] = channel;
+        status[STATUS_ROLE_OFFSET] = role_id;
+        status[STATUS_BATTERY_OFFSET] = 50;
+        let _ = decoder.parse(&status);
+        decoder
+    }
+
+    fn motion_bytes(prefix: &[u8], channel: u8, payload: &[u8]) -> Vec<u8> {
+        let mut report = prefix.to_vec();
+        report.extend_from_slice(&REPORT_MAGIC);
+        report.extend_from_slice(&[0x00, 0x00]);
+        report.push(MOTION_REPORT);
+        report.push(channel);
+        report.extend_from_slice(payload);
+        report
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn arbitrary_reports_never_panic_and_stay_bounded(
+            chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..96), 0..8)
+        ) {
+            let mut decoder = Decoder::default();
+            for chunk in chunks {
+                let Some(frame) = decoder.parse(&chunk) else { continue };
+                match frame {
+                    Frame::Body { quat, .. } => {
+                        prop_assert!(quat.iter().all(|v| v.is_finite() && v.abs() <= 2.0));
+                    }
+                    Frame::Foot { role, pos, optical, .. } => {
+                        prop_assert!(matches!(role, Role::Left | Role::Right));
+                        if let (Some((x, y)), Some(reading)) = (pos, optical) {
+                            prop_assert_eq!(reading.displacement, (x, y));
+                        }
+                    }
+                    Frame::Status { battery, firmware, .. } => {
+                        prop_assert!(battery.is_none_or(|value| value <= 100));
+                        let _ = firmware;
+                    }
+                    Frame::Other => {}
+                }
+            }
+        }
+
+        #[test]
+        fn shoe_reports_follow_packet_layout(
+            channel in 0u8..3,
+            role_id in 2u8..4,
+            prefix in prop::collection::vec(0u8..0x1f, 0..8),
+            payload in prop::collection::vec(any::<u8>(), 0..32),
+        ) {
+            let mut decoder = assigned_decoder(channel, role_id);
+            let report = motion_bytes(&prefix, channel, &payload);
+            let packet = &report[prefix.len()..];
+            let frame = decoder.parse(&report);
+            // Packet layout from docs/PLUSE-PROTOCOL.md: 8-byte minimum report,
+            // shoe position at 21/23, idle marker at 9-10, quality at 26.
+            if packet.len() < 8 {
+                prop_assert!(frame.is_none());
+                return Ok(());
+            }
+            let frame = frame.unwrap();
+            if packet.len() < 25 {
+                prop_assert_eq!(frame, Frame::Other);
+                return Ok(());
+            }
+            let Frame::Foot { role, pos, idle, optical } = frame else {
+                prop_assert!(false, "expected foot frame");
+                return Ok(());
+            };
+            let expected_role = if role_id == 2 { Role::Left } else { Role::Right };
+            prop_assert_eq!(role, expected_role);
+            let raw_displacement = (
+                i16::from_le_bytes([packet[21], packet[22]]),
+                i16::from_le_bytes([packet[23], packet[24]]),
+            );
+            let expected_pos = (packet[7] == 1).then_some(raw_displacement);
+            prop_assert_eq!(pos, expected_pos);
+            prop_assert_eq!(idle, packet[9..11] == [0x4e, 0x20]);
+            let expected_optical = packet.get(26).map(|quality| OpticalReading {
+                displacement: raw_displacement,
+                metadata: i16::from_le_bytes([packet[9], packet[10]]),
+                quality: *quality,
+            });
+            prop_assert_eq!(optical, expected_optical);
+        }
+
+        #[test]
+        fn direction_reports_decode_quaternion_or_stay_other(
+            channel in 0u8..3,
+            prefix in prop::collection::vec(0u8..0x1f, 0..8),
+            payload in prop::collection::vec(any::<u8>(), 0..32),
+        ) {
+            let mut decoder = assigned_decoder(channel, 1);
+            let report = motion_bytes(&prefix, channel, &payload);
+            let packet = &report[prefix.len()..];
+            let frame = decoder.parse(&report);
+            if packet.len() < 8 {
+                prop_assert!(frame.is_none());
+                return Ok(());
+            }
+            let frame = frame.unwrap();
+            if packet.len() < 15 {
+                prop_assert_eq!(frame, Frame::Other);
+                return Ok(());
+            }
+            let Frame::Body { quat, .. } = frame else {
+                prop_assert!(false, "expected body frame");
+                return Ok(());
+            };
+            // Direction quaternion: four signed Q14 words starting at byte 7.
+            let expected: [f64; 4] = std::array::from_fn(|i| {
+                let offset = 7 + i * 2;
+                i16::from_le_bytes([packet[offset], packet[offset + 1]]) as f64 / 16384.0
+            });
+            prop_assert_eq!(quat, expected);
+        }
+    }
+}
