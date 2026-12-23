@@ -188,7 +188,7 @@ impl Recorded {
     }
 
     fn sample_for(&self, params: &Params) -> Sample {
-        if params.pace_model >= 0.5 {
+        if crate::runtime::movement::PaceModel::from_param(params.pace_model).is_driven() {
             self.gait_sample()
         } else {
             self.sample
@@ -1310,8 +1310,8 @@ impl SteeringMetrics {
 
 pub fn fit_shoe_steering(run: &Run, profile: &Params) -> Result<[f32; 6], String> {
     validate_capture(run)?;
-    if profile.pace_model < 0.5
-        || profile.pace_model >= 1.5
+    if crate::runtime::movement::PaceModel::from_param(profile.pace_model)
+        != crate::runtime::movement::PaceModel::Gait
         || profile.paired_steering < 0.5
         || profile.walk_speed_type >= 0.5
         || profile.cruise_enabled >= 0.5

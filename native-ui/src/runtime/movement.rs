@@ -8,6 +8,29 @@ use std::time::{Duration, Instant};
 pub(crate) mod sprint_classifier;
 use sprint_classifier::{Classifier, ClassifierState, FeaturePoint};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaceModel {
+    Legacy,
+    Gait,
+    Responsive,
+}
+
+impl PaceModel {
+    pub(crate) fn from_param(value: f32) -> Self {
+        if value >= 1.5 {
+            Self::Responsive
+        } else if value >= 0.5 {
+            Self::Gait
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub(crate) fn is_driven(self) -> bool {
+        self != Self::Legacy
+    }
+}
+
 /// Linear response for small steps, with a quadratic shoulder that still reaches full stick
 /// deflection.
 pub(crate) fn pace_to_stick(speed: f64, headroom: f64) -> f64 {
@@ -463,7 +486,7 @@ impl Model {
         response: DirectionResponse,
     ) {
         let valid = params.valid_calibration_model();
-        let gait = (0.5..1.5).contains(&params.pace_model);
+        let gait = PaceModel::from_param(params.pace_model) == PaceModel::Gait;
         let enabled = gait
             && params.walk_speed_type < 0.5
             && params.cruise_enabled < 0.5
@@ -531,8 +554,9 @@ impl Model {
             ..
         } = *sample;
 
-        let responsive_mode = params.pace_model >= 1.5;
-        let gait_mode = params.pace_model >= 0.5 && !responsive_mode;
+        let pace_model = PaceModel::from_param(params.pace_model);
+        let responsive_mode = pace_model == PaceModel::Responsive;
+        let gait_mode = pace_model == PaceModel::Gait;
 
         if self.gait_mode != gait_mode
             || self.responsive_mode != responsive_mode
