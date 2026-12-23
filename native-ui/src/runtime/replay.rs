@@ -442,6 +442,395 @@ pub fn cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
     0
 }
 
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+
+    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.below(denominator) < numerator
+    }
+}
+
+struct CountWriter(u64);
+
+impl std::io::Write for CountWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn simulation_status(channel: u8, role: u8, battery: u8, firmware: u8) -> Vec<u8> {
+    let mut packet = vec![0u8; 32];
+    packet[..3].copy_from_slice(&[0x1f, 0x55, 0xaa]);
+    packet[5] = 0x32;
+    packet[6] = channel;
+    packet[7] = role;
+    packet[8] = u8::from(battery.is_multiple_of(4));
+    packet[10] = battery;
+    packet[11] = firmware;
+    packet
+}
+
+fn simulation_body(channel: u8, q: [i16; 4], recenter: bool) -> Vec<u8> {
+    let mut packet = vec![0u8; 32];
+    packet[..3].copy_from_slice(&[0x1f, 0x55, 0xaa]);
+    packet[5] = 0x30;
+    packet[6] = channel;
+    for (index, component) in q.into_iter().enumerate() {
+        let offset = 7 + index * 2;
+        packet[offset..offset + 2].copy_from_slice(&component.to_le_bytes());
+    }
+    packet[25] = if recenter { 0x80 } else { 0 };
+    packet
+}
+
+fn simulation_foot(channel: u8, x: i16, y: i16, idle: bool, quality: u8) -> Vec<u8> {
+    let mut packet = vec![0u8; 32];
+    packet[..3].copy_from_slice(&[0x1f, 0x55, 0xaa]);
+    packet[5] = 0x30;
+    packet[6] = channel;
+    packet[7] = 1;
+    packet[9..11].copy_from_slice(if idle { &[0x4e, 0x20] } else { &[0, 0] });
+    packet[21..23].copy_from_slice(&x.to_le_bytes());
+    packet[23..25].copy_from_slice(&y.to_le_bytes());
+    packet[26] = quality;
+    packet
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SimulationSummary {
+    pub seed: u64,
+    pub steps: u64,
+    pub reports: u64,
+    pub rejected_frames: u64,
+    pub disconnects: u64,
+    pub recenters: u32,
+    pub muted_frames: u64,
+    pub neutral_frames: u64,
+}
+
+/// Deterministic synthetic simulation of the sensor runtime with injected
+/// clock, writer and seeded faults. No hardware, files or threads are used.
+pub fn simulate_faults(seed: u64, steps: u64) -> Result<SimulationSummary, String> {
+    let mut rng = SplitMix64(seed ^ 0x6b61_7477_616c_6b00);
+    let start = Instant::now();
+    let state = RwLock::new(LiveState::default());
+    let store = RwLock::new(Store::default());
+    let recenter = AtomicBool::new(false);
+    let calibration = Mutex::new(Capture::default());
+    let output = ReplayOutput::new();
+    let mut session = SensorSession::new();
+    session.replay_mode = true;
+    let mut writer = CountWriter(0);
+    let mut mapped: [Option<u8>; 3] = [None; 3];
+    let mut connected = false;
+    let mut calibration_active = false;
+    let mut calibration_steps = 0u64;
+    let mut summary = SimulationSummary {
+        seed,
+        steps,
+        reports: 0,
+        rejected_frames: 0,
+        disconnects: 0,
+        recenters: 0,
+        muted_frames: 0,
+        neutral_frames: 0,
+    };
+    let mut last_recenter_seq = 0u32;
+
+    for step in 0..steps {
+        let now = start + Duration::from_millis(step * 11);
+        let services = RuntimeServices {
+            state: &state,
+            recenter: &recenter,
+            store: &store,
+            games: &[],
+            calibration: &calibration,
+            output: &output,
+            publisher: None,
+            fitness: None,
+            recorder: None,
+        };
+        if !connected {
+            if rng.chance(1, 12) {
+                session.attach_receiver(0x2f37, "SIMULATED", &mut writer, now);
+                let mut roles = [1u8, 2, 3];
+                if rng.chance(1, 2) {
+                    roles.swap(0, 2);
+                } else if rng.chance(1, 2) {
+                    roles.swap(1, 2);
+                }
+                mapped = [None; 3];
+                for (channel, role) in roles.into_iter().enumerate() {
+                    let packet = simulation_status(
+                        channel as u8,
+                        role,
+                        rng.below(101) as u8,
+                        rng.below(8) as u8,
+                    );
+                    if rng.chance(1, 30) {
+                        let _ = session.decoder.as_mut().and_then(|d| d.parse(&packet));
+                    } else if let Some(frame) = session
+                        .decoder
+                        .as_mut()
+                        .and_then(|decoder| decoder.parse(&packet))
+                    {
+                        mapped[channel] = Some(role);
+                        let _ = session.process_frame(&mut writer, frame, now, &services);
+                    }
+                }
+                connected = mapped.iter().all(Option::is_some);
+                session.finish_iteration_at(&mut writer, now, &services);
+                summary.reports += 1;
+            }
+            continue;
+        }
+
+        if rng.chance(1, 450) {
+            session.disconnect(&mut writer, "simulated disconnect", now, &services);
+            connected = false;
+            mapped = [None; 3];
+            summary.disconnects += 1;
+            session.finish_iteration_at(&mut writer, now, &services);
+            continue;
+        }
+
+        if calibration_active {
+            calibration_steps += 1;
+            if rng.chance(1, 260) {
+                if let Ok(mut capture) = calibration.lock() {
+                    capture.invalidate("simulated channel reassignment");
+                    capture.run.take();
+                }
+                calibration_active = false;
+                recenter.store(true, Ordering::Release);
+            } else if calibration_steps > 420 {
+                if let Ok(mut capture) = calibration.lock() {
+                    capture.run.take();
+                }
+                calibration_active = false;
+            }
+        } else if rng.chance(1, 500) {
+            if let Ok(mut capture) = calibration.lock() {
+                capture.begin_at(0, now);
+            }
+            calibration_active = true;
+            calibration_steps = 0;
+        }
+
+        session.replay_hmd = if rng.chance(4, 5) {
+            Some(Some((rng.below(720) as f32) - 360.0))
+        } else {
+            Some(None)
+        };
+        if rng.chance(1, 220) {
+            if rng.chance(1, 2) {
+                recenter.store(true, Ordering::Release);
+            } else {
+                session.replay_xr_recenter = true;
+            }
+        }
+
+        let channel_for = |role: u8| mapped.iter().position(|entry| *entry == Some(role));
+        let send = |session: &mut SensorSession,
+                    writer: &mut CountWriter,
+                    services: &RuntimeServices<'_>,
+                    packet: Vec<u8>,
+                    now: Instant,
+                    summary: &mut SimulationSummary| {
+            if let Some(frame) = session
+                .decoder
+                .as_mut()
+                .and_then(|decoder| decoder.parse(&packet))
+            {
+                let flow = session.process_frame(writer, frame, now, services);
+                summary.reports += 1;
+                if flow.is_break() {
+                    summary.neutral_frames += 1;
+                }
+            } else {
+                summary.rejected_frames += 1;
+            }
+        };
+
+        if rng.chance(1, 60) {
+            let mut noise = vec![0u8; rng.below(48) as usize];
+            for byte in &mut noise {
+                *byte = rng.next() as u8;
+            }
+            if rng.chance(1, 2) {
+                noise.truncate(rng.below(noise.len().max(1) as u64) as usize);
+            }
+            let _ = session.decoder.as_mut().and_then(|d| d.parse(&noise));
+            summary.rejected_frames += 1;
+        } else {
+            let choice = rng.below(100);
+            if choice < 18 {
+                let recenter_pressed = rng.chance(1, 15);
+                let valid = rng.chance(15, 16);
+                let q0 = if valid {
+                    14_500 + rng.below(3_000) as i16
+                } else {
+                    0
+                };
+                if let Some(channel) = channel_for(1) {
+                    let packet = simulation_body(
+                        channel as u8,
+                        [
+                            q0,
+                            rng.below(800) as i16 - 400,
+                            0,
+                            rng.below(400) as i16 - 200,
+                        ],
+                        recenter_pressed,
+                    );
+                    send(
+                        &mut session,
+                        &mut writer,
+                        &services,
+                        packet,
+                        now,
+                        &mut summary,
+                    );
+                }
+            } else if choice < 53 || choice < 88 {
+                let role = if choice < 53 { 2 } else { 3 };
+                if let Some(channel) = channel_for(role) {
+                    let idle = rng.chance(1, 9);
+                    let quality = if rng.chance(1, 6) {
+                        rng.below(24) as u8
+                    } else {
+                        25 + rng.below(200) as u8
+                    };
+                    let packet = simulation_foot(
+                        channel as u8,
+                        rng.below(4_000) as i16 - 2_000,
+                        rng.below(4_000) as i16 - 2_000,
+                        idle,
+                        quality,
+                    );
+                    send(
+                        &mut session,
+                        &mut writer,
+                        &services,
+                        packet,
+                        now,
+                        &mut summary,
+                    );
+                }
+            } else if let Some(channel) = channel_for(1) {
+                let packet =
+                    simulation_status(channel as u8, 1, rng.below(101) as u8, rng.below(8) as u8);
+                send(
+                    &mut session,
+                    &mut writer,
+                    &services,
+                    packet,
+                    now,
+                    &mut summary,
+                );
+            }
+        }
+
+        session.finish_iteration_at(&mut writer, now, &services);
+        let (x, y, _) = output.snapshot(now);
+        if !x.is_finite() || !y.is_finite() || x.abs() > 1.001 || y.abs() > 1.001 {
+            return Err(format!(
+                "seed {seed} step {step}: non-finite or out-of-range output ({x}, {y})"
+            ));
+        }
+        let neutral = x == 0.0 && y == 0.0;
+        summary.neutral_frames += u64::from(neutral);
+        let muted = session.calibration_muted;
+        summary.muted_frames += u64::from(muted);
+        if muted && !neutral {
+            return Err(format!(
+                "seed {seed} step {step}: muted calibration emitted output ({x}, {y})"
+            ));
+        }
+        if session.phase != ReceiverPhase::Streaming && !neutral {
+            return Err(format!(
+                "seed {seed} step {step}: phase {:?} emitted output ({x}, {y})",
+                session.phase
+            ));
+        }
+        let sequence = session.model.recenter_seq;
+        if sequence < last_recenter_seq {
+            return Err(format!(
+                "seed {seed} step {step}: recenter sequence regressed"
+            ));
+        }
+        last_recenter_seq = sequence;
+        let live = state.read().unwrap_or_else(|p| p.into_inner());
+        if !live.speed.is_finite() || !live.heading.is_finite() || !live.direction.is_finite() {
+            return Err(format!("seed {seed} step {step}: non-finite live state"));
+        }
+    }
+    if calibration_active && let Ok(mut capture) = calibration.lock() {
+        capture.run.take();
+    }
+    summary.recenters = last_recenter_seq;
+    Ok(summary)
+}
+
+pub fn simulate_cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let args: Vec<_> = args.collect();
+    let Some(seed) = args
+        .first()
+        .and_then(|value| value.to_str())
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        eprintln!("Usage: katwalk-ui --simulate <seed> [steps]");
+        return 2;
+    };
+    let steps = match args.get(1) {
+        Some(value) => match value.to_str().and_then(|value| value.parse::<u64>().ok()) {
+            Some(steps) => steps,
+            None => {
+                eprintln!("invalid simulation step count");
+                return 2;
+            }
+        },
+        None => 20_000,
+    };
+    match simulate_faults(seed, steps) {
+        Ok(summary) => {
+            println!(
+                "simulation seed={} steps={} reports={} rejected={} disconnects={} recenters={} muted={} neutral={} PASS",
+                summary.seed,
+                summary.steps,
+                summary.reports,
+                summary.rejected_frames,
+                summary.disconnects,
+                summary.recenters,
+                summary.muted_frames,
+                summary.neutral_frames
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("simulation failed: {error}");
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +881,20 @@ mod tests {
                     .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
                     .collect();
             assert_eq!(trace, expected, "golden trace changed: {scenario}");
+        }
+    }
+
+    #[test]
+    fn fault_simulation_is_deterministic_and_preserves_neutral_invariants() {
+        for seed in [0u64, 1, 7, 42, 0xdead_beef] {
+            let first = simulate_faults(seed, 4_000).unwrap();
+            let second = simulate_faults(seed, 4_000).unwrap();
+            assert_eq!(
+                first, second,
+                "simulation not deterministic for seed {seed}"
+            );
+            assert!(first.reports > 0, "seed {seed} produced no reports");
+            assert!(first.neutral_frames > 0);
         }
     }
 

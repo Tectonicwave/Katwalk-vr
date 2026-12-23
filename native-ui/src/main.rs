@@ -894,6 +894,10 @@ fn main() -> eframe::Result {
         std::process::exit(runtime::replay::cli(std::env::args_os().skip(2)));
     }
 
+    if args.get(1).is_some_and(|v| v == "--simulate") {
+        std::process::exit(runtime::replay::simulate_cli(std::env::args_os().skip(2)));
+    }
+
     if args.get(1).is_some_and(|v| v == "--replay-calibration") {
         if args.len() != 3 {
             eprintln!("Usage: katwalk-ui --replay-calibration <capture.json>");
