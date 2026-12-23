@@ -18,6 +18,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -1228,28 +1229,128 @@ pub(super) fn create_shared_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) fn publish_state(path: &Path, live: &LiveState) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(live).map_err(std::io::Error::other)?;
-    create_shared_dir(path.parent().ok_or_else(|| {
+struct BoundedJsonWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl std::io::Write for BoundedJsonWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let end = self
+            .len
+            .checked_add(data.len())
+            .filter(|&end| end <= self.buf.len())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "state snapshot exceeds stack buffer",
+                )
+            })?;
+        self.buf[self.len..end].copy_from_slice(data);
+        self.len = end;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn temp_state_path<'a>(path: &Path, sequence: u64, buf: &'a mut [u8]) -> std::io::Result<&'a Path> {
+    let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "state path has no parent")
-    })?)?;
+    })?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path has invalid name",
+        )
+    })?;
+    let base = parent.as_os_str().as_bytes();
+    let mut len = 0usize;
+    {
+        let mut push = |bytes: &[u8]| -> std::io::Result<()> {
+            let end = len
+                .checked_add(bytes.len())
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "state temp path too long",
+                    )
+                })?;
+            buf[len..end].copy_from_slice(bytes);
+            len = end;
+            Ok(())
+        };
+        push(base)?;
+        if !base.ends_with(b"/") {
+            push(b"/")?;
+        }
+        push(name.as_bytes())?;
+        push(b".tmp.")?;
+        let pid = u64::from(std::process::id());
+        let mut digits = [0u8; 20];
+        for (index, value) in [pid, sequence].into_iter().enumerate() {
+            let mut n = value;
+            let mut i = digits.len();
+            loop {
+                i -= 1;
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            push(&digits[i..])?;
+            if index == 0 {
+                push(b".")?;
+            }
+        }
+    }
+    let os = std::ffi::OsStr::from_bytes(&buf[..len]);
+    Ok(Path::new(os))
+}
+
+pub(super) fn publish_state(path: &Path, live: &LiveState) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "state path has no parent")
+    })?;
+    create_shared_dir(parent)?;
+    let mut stack = [0u8; 4096];
+    let (serialized, stack_len) = {
+        let mut writer = BoundedJsonWriter {
+            buf: &mut stack,
+            len: 0,
+        };
+        let result = serde_json::to_writer(&mut writer, live);
+        (result, writer.len)
+    };
+    let heap;
+    let bytes = match serialized {
+        Ok(()) => &stack[..stack_len],
+        Err(_) => {
+            heap = serde_json::to_vec(live).map_err(std::io::Error::other)?;
+            &heap[..]
+        }
+    };
     static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_extension(format!("json.tmp.{}.{sequence}", std::process::id()));
+    let mut temp_buf = [0u8; 1024];
+    let temp = temp_state_path(path, sequence, &mut temp_buf)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temp)?;
+        .open(temp)?;
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         drop(file);
 
-        fs::rename(&temp, path)
+        fs::rename(temp, path)
     })();
 
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        let _ = fs::remove_file(temp);
     }
 
     result
