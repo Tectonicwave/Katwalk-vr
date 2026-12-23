@@ -63,6 +63,16 @@ impl FitnessSink {
         self.fault()
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_events(&self) -> usize {
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .events
+            .len()
+    }
+
     pub fn fail(&self, message: &str) {
         let (lock, wake) = &*self.queue;
         let mut pending = lock.lock().unwrap_or_else(|p| p.into_inner());

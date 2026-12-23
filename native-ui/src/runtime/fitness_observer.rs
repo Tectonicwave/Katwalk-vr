@@ -173,6 +173,7 @@ pub(super) struct FitnessObserver {
     identity: Option<DeviceIdentity>,
     hardware_identity: Option<Arc<HardwareIdentity>>,
     optical_quality_supported: bool,
+    stopped: bool,
 }
 
 impl Default for FitnessObserver {
@@ -195,6 +196,7 @@ impl Default for FitnessObserver {
             identity: None,
             hardware_identity: None,
             optical_quality_supported: false,
+            stopped: false,
         }
     }
 }
@@ -216,6 +218,8 @@ impl FitnessObserver {
     }
 
     pub(super) fn set_identity(&mut self, pid: u16, serial: &str) {
+        // A new receiver session replaces a faulted observer.
+        self.stopped = false;
         // Do not attribute a delayed point to a newly opened receiver.
         self.point = None;
         let identity = DeviceIdentity::from_receiver(pid, serial);
@@ -250,23 +254,30 @@ impl FitnessObserver {
 
     // The producer clock is monotonic, anchored to wall time at reader start.
     // No elapsed time is manufactured across a stale/missing observation.
+    fn stop(&mut self, sink: Option<&FitnessSink>, message: &str) {
+        self.stopped = true;
+        self.point = None;
+        if let Some(sink) = sink {
+            sink.fail(message);
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         foot: Option<(Role, Option<OpticalReading>)>,
         observation: Observation,
         sink: Option<&FitnessSink>,
     ) {
+        if self.stopped {
+            return;
+        }
         let at = observation.at;
         let Some(elapsed) = at.checked_duration_since(self.clock_start) else {
-            if let Some(sink) = sink {
-                sink.fail("Retrograde observer clock");
-            }
+            self.stop(sink, "Retrograde observer clock");
             return;
         };
         let Ok(monotonic_ns) = u64::try_from(elapsed.as_nanos()) else {
-            if let Some(sink) = sink {
-                sink.fail("Observer clock overflow");
-            }
+            self.stop(sink, "Observer clock overflow");
             return;
         };
         if !self.telemetry.fitness_supported
@@ -358,13 +369,14 @@ impl FitnessObserver {
     }
 
     fn advance(&mut self, mut next: Point, sink: Option<&FitnessSink>) {
+        if self.stopped {
+            return;
+        }
         if let Some(previous) = self.point.take() {
             if previous.epoch_ms == next.epoch_ms {
                 for i in 0..2 {
                     let Some(count) = next.counts[i].checked_add(previous.counts[i]) else {
-                        if let Some(sink) = sink {
-                            sink.fail("Observer step overflow");
-                        }
+                        self.stop(sink, "Observer step overflow");
                         return;
                     };
                     next.counts[i] = count;
@@ -382,8 +394,12 @@ impl FitnessObserver {
                     0
                 };
                 self.emit(previous, active, sink);
-            } else if let Some(sink) = sink {
-                sink.fail("Fitness timestamps moved backwards; tracking stopped.");
+            } else {
+                self.stop(
+                    sink,
+                    "Fitness timestamps moved backwards; tracking stopped.",
+                );
+                return;
             }
         }
         self.point = Some(next);
@@ -422,7 +438,9 @@ impl FitnessObserver {
     }
 
     pub(super) fn finish(&mut self, sink: Option<&FitnessSink>) {
-        if let Some(point) = self.point.take() {
+        if let Some(point) = self.point.take()
+            && !self.stopped
+        {
             self.emit(point, 0, sink);
         }
         if let Some(sink) = sink {
@@ -653,9 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn backwards_epoch_and_retrograde_clock_latch_fault() {
+    fn backwards_epoch_and_retrograde_clock_latch_fault_and_stop_tracking() {
         let sink = FitnessSink::detached();
         let mut observer = FitnessObserver::default();
+        observer.set_identity(0x2f37, "test-only");
         let point = |ms| Point {
             epoch_ms: ms,
             counts: [0; 2],
@@ -663,17 +682,35 @@ mod tests {
             heading: None,
             ground: 0,
             ready: true,
-            moving: false,
+            moving: true,
             freshness: FRESH,
         };
         observer.advance(point(1000), Some(&sink));
-        observer.advance(point(990), Some(&sink));
+        observer.advance(point(1010), Some(&sink));
+        let active_before = observer.telemetry.fitness_active_ms;
+        observer.advance(point(1005), Some(&sink));
         assert!(
             sink.fault_message()
                 .as_deref()
                 .unwrap_or_default()
                 .contains("backwards")
         );
+        assert!(observer.stopped);
+        assert!(observer.point.is_none());
+        let queued = sink.queued_events();
+        observer.advance(point(1020), Some(&sink));
+        observer.advance(point(1030), Some(&sink));
+        observer.finish(Some(&sink));
+        assert_eq!(observer.telemetry.fitness_active_ms, active_before);
+        assert!(observer.point.is_none());
+        assert_eq!(sink.queued_events(), queued);
+
+        // A new receiver session replaces the faulted observer.
+        observer.set_identity(0x2f37, "replacement");
+        assert!(!observer.stopped);
+        observer.advance(point(1040), Some(&sink));
+        observer.advance(point(1050), Some(&sink));
+        assert_eq!(observer.telemetry.fitness_active_ms, active_before + 10);
 
         let clock_sink = FitnessSink::detached();
         let base = Instant::now();
@@ -699,5 +736,19 @@ mod tests {
                 .unwrap_or_default()
                 .contains("Retrograde")
         );
+        assert!(clock_observer.stopped);
+        clock_observer.observe(
+            None,
+            Observation {
+                at: base + Duration::from_secs(5),
+                body_ready: true,
+                shoe_freshness: [FRESH; 2],
+                charges: [Some(false); 2],
+                heading: Some(0.0),
+            },
+            Some(&clock_sink),
+        );
+        assert_eq!(clock_observer.telemetry.fitness_active_ms, 0);
+        assert_eq!(clock_sink.queued_events(), 0);
     }
 }
