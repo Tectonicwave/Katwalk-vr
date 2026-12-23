@@ -2730,10 +2730,12 @@ impl HmdYaw {
 
             return None;
         }
-        if let Some(previous) = self.last_recenter_seq
-            && recenter_seq > previous
-        {
-            self.recenter_pending = true;
+        if let Some(previous) = self.last_recenter_seq {
+            if recenter_seq > previous {
+                self.recenter_pending = true;
+            } else if recenter_seq < previous {
+                self.recenter_pending = false;
+            }
         }
         self.last_recenter_seq = Some(recenter_seq);
         if self

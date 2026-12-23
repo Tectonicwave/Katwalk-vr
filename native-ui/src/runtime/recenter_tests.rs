@@ -138,6 +138,12 @@ fn pose_recenter_sequence_triggers_once_and_ignores_initial_or_reset_value() {
     assert!(!reader.take_recenter());
     reader.observe(&frame(6, 1), start + Duration::from_millis(50));
     assert!(reader.take_recenter());
+    reader.observe(&frame(7, 2), start + Duration::from_millis(60));
+    reader.observe(&frame(8, 0), start + Duration::from_millis(70));
+    assert!(!reader.take_recenter());
+    reader.observe(&frame(9, 3), start + Duration::from_millis(80));
+    reader.observe(&frame(0, 3), start + Duration::from_millis(90));
+    assert!(!reader.take_recenter());
 }
 
 #[test]

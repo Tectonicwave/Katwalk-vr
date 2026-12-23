@@ -116,6 +116,8 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
     if (!sequence) {
         last_sequence_.reset();
         yaw_.reset();
+        last_recenter_seq_.reset();
+        recenter_pending_ = false;
 
         return std::nullopt;
     }
@@ -125,8 +127,10 @@ std::optional<double> HmdYaw::poll(Clock::time_point now) {
     else if (recenter_seq > *last_recenter_seq_) {
         last_recenter_seq_ = recenter_seq;
         recenter_pending_ = true;
-    } else if (recenter_seq < *last_recenter_seq_)
+    } else if (recenter_seq < *last_recenter_seq_) {
         last_recenter_seq_ = recenter_seq;
+        recenter_pending_ = false;
+    }
 
     if (!last_sequence_) {
         // An existing file does not prove a live producer.
