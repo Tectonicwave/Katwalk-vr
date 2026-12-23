@@ -253,7 +253,7 @@ impl ReplayHarness {
             InputEvent::Disconnect { reason } => {
                 self.session
                     .disconnect(&mut self.sink, &reason, now, &services);
-                self.session.stall = true;
+                self.session.phase = ReceiverPhase::Reconnecting;
             }
             InputEvent::Shutdown => {
                 self.session

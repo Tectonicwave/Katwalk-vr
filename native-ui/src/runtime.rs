@@ -72,10 +72,24 @@ const POLL: [u8; 6] = [0x1f, 0x55, 0xaa, 0, 0, 0x30];
 const STOP: [u8; 6] = [0x1f, 0x55, 0xaa, 0, 0, 0x31];
 const SLEEP: [u8; 6] = [0x1f, 0x55, 0xaa, 0, 0, 0xa0];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReceiverPhase {
+    #[default]
+    Searching,
+    Identifying,
+    Streaming,
+    Waiting,
+    InvalidOrientation,
+    Reconnecting,
+    Stopped,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LiveState {
     pub connected: bool,
     pub status: String,
+    #[serde(skip)]
+    pub phase: ReceiverPhase,
     pub speed: f64,
     pub heading: f64,
     pub direction: f64,
@@ -126,6 +140,7 @@ impl Default for LiveState {
         Self {
             connected: false,
             status: "Looking for KAT Walk receiver".into(),
+            phase: ReceiverPhase::Searching,
             speed: 0.0,
             heading: 0.0,
             direction: 0.0,
@@ -322,8 +337,14 @@ impl LiveState {
         self.stick = [0.0, 0.0];
     }
 
-    fn clear_sensor_display(&mut self, status: &str, fitness: fitness_observer::FitnessTelemetry) {
+    fn clear_sensor_display(
+        &mut self,
+        phase: ReceiverPhase,
+        status: &str,
+        fitness: fitness_observer::FitnessTelemetry,
+    ) {
         self.connected = false;
+        self.phase = phase;
         self.status = status.into();
         self.left_ready = false;
         self.right_ready = false;
@@ -522,7 +543,7 @@ fn run(
                 sensors.disconnect(file, &reason, Instant::now(), &services);
                 reader = None;
                 connection.seat = None;
-                sensors.stall = true;
+                sensors.phase = ReceiverPhase::Reconnecting;
                 connection.last_scan = Instant::now() - Duration::from_secs(2);
 
                 continue;
@@ -589,7 +610,7 @@ struct SensorSession {
     direction_firmware: Option<u8>,
     decoder: Option<Decoder>,
     last_body: Instant,
-    stall: bool,
+    phase: ReceiverPhase,
     sensor_rates: SensorRates,
     motion_rate: RateMeter,
     body_quat: Option<[f64; 4]>,
@@ -615,6 +636,7 @@ impl ReceiverConnection {
             Err(error) => {
                 if let Ok(mut live) = services.state.write() {
                     live.connected = false;
+                    live.phase = ReceiverPhase::Searching;
                     live.status = format!(
                         "Cannot check for older KatWalk processes · refusing receiver access: {error}"
                     );
@@ -630,6 +652,7 @@ impl ReceiverConnection {
         if incompatible_owner {
             if let Ok(mut live) = services.state.write() {
                 live.connected = false;
+                live.phase = ReceiverPhase::Searching;
                 live.status =
                     "An older KatWalk daemon is running · stop it before opening the native app"
                         .into();
@@ -647,6 +670,7 @@ impl ReceiverConnection {
             Err(error) => {
                 if let Ok(mut live) = services.state.write() {
                     live.connected = false;
+                    live.phase = ReceiverPhase::Searching;
                     live.status = format!("Device configuration error · {error}");
                     services.publish(&live, true);
                 }
@@ -662,6 +686,7 @@ impl ReceiverConnection {
             if Decoder::for_receiver(pid).is_none() {
                 if let Ok(mut live) = services.state.write() {
                     live.connected = false;
+                    live.phase = ReceiverPhase::Searching;
                     live.status = unsupported_receiver_status(pid);
                     services.publish(&live, true);
                 }
@@ -682,6 +707,7 @@ impl ReceiverConnection {
                         if let Ok(mut live) = services.state.write() {
                             live.connected = false;
                             live.clear_motion_display();
+                            live.phase = ReceiverPhase::Searching;
                             live.status = format!("Receiver INIT write failed · retrying: {error}");
                             services.publish(&live, true);
                         }
@@ -713,6 +739,7 @@ impl ReceiverConnection {
                     }
                     if let Ok(mut live) = services.state.write() {
                         live.connected = false;
+                        live.phase = ReceiverPhase::Identifying;
                         live.status = format!("Identifying sensors · {}", device.name);
                         services.publish(&live, true);
                     }
@@ -728,6 +755,7 @@ impl ReceiverConnection {
                 }
                 Err(error) => {
                     if let Ok(mut live) = services.state.write() {
+                        live.phase = ReceiverPhase::Searching;
                         live.status = format!("{} · cannot open hidraw: {error}", device.name);
                         services.publish(&live, true);
                     }
@@ -735,6 +763,7 @@ impl ReceiverConnection {
             }
         } else if let Ok(mut live) = services.state.write() {
             live.connected = false;
+            live.phase = ReceiverPhase::Searching;
             live.status = "No KATVR receiver found · check USB and device permissions".into();
             services.publish(&live, true);
         }
@@ -801,7 +830,7 @@ impl SensorSession {
             direction_firmware: None,
             decoder: None,
             last_body: Instant::now(),
-            stall: false,
+            phase: ReceiverPhase::Searching,
             sensor_rates: SensorRates::default(),
             motion_rate: RateMeter::default(),
             body_quat: None,
@@ -827,7 +856,7 @@ impl SensorSession {
         self.walking_haptics = WalkingHaptics::new(&format!("{pid:04X}"), writer, now);
         self.last_body = now;
         self.decoder = Decoder::for_receiver(pid);
-        self.stall = false;
+        self.phase = ReceiverPhase::Identifying;
     }
 
     fn game_name(&self, games: &[Game]) -> Option<String> {
@@ -952,6 +981,7 @@ impl SensorSession {
                     live.battery_estimates = self.battery_estimates;
                     if changed {
                         live.connected = false;
+                        live.phase = ReceiverPhase::Identifying;
                         live.status = "Identifying sensor channels".into();
                         live.left_ready = false;
                         live.right_ready = false;
@@ -978,7 +1008,7 @@ impl SensorSession {
                     self.sensor_rates
                         .observe(Role::Direction.index(), sample_now);
                     self.last_body = sample_now;
-                    self.stall = false;
+                    self.phase = ReceiverPhase::Streaming;
                     self.body_quat = Some(quat);
                 } else {
                     self.body_quat = None;
@@ -1061,7 +1091,7 @@ impl SensorSession {
             c.invalidate("Sensor channel assignment changed during calibration. Retry once all sensors are ready.");
         }
 
-        self.stall = false;
+        self.phase = ReceiverPhase::Identifying;
     }
 
     fn sample_at(&mut self, sample_now: Instant, quat: [f64; 4]) -> Sample {
@@ -1155,11 +1185,12 @@ impl SensorSession {
         }
 
         if !valid_quaternion(quat) {
-            self.stall = true;
+            self.phase = ReceiverPhase::InvalidOrientation;
             self.reset_motion_epoch(file, sample_now, services);
 
             if let Ok(mut live) = services.state.write() {
                 live.clear_sensor_display(
+                    ReceiverPhase::InvalidOrientation,
                     "Invalid direction sensor orientation",
                     self.fitness_observer.telemetry(),
                 );
@@ -1297,6 +1328,7 @@ impl SensorSession {
         let live = LiveState {
             connected: true,
             status: "Streaming".into(),
+            phase: self.phase,
             speed: self.model.out_speed,
             heading: self.model.heading,
             direction: self.model.direction,
@@ -1395,6 +1427,7 @@ impl SensorSession {
         }
 
         self.direction_firmware = None;
+        self.phase = ReceiverPhase::Reconnecting;
         if let Ok(mut c) = services.calibration.lock() {
             c.invalidate("Receiver disconnected during calibration.");
         }
@@ -1404,6 +1437,7 @@ impl SensorSession {
             let game_name = live.game_name.clone();
             *live = LiveState {
                 status: format!("Receiver disconnected ({reason}) · reconnecting"),
+                phase: ReceiverPhase::Reconnecting,
                 params,
                 game_appid,
                 game_name,
@@ -1427,9 +1461,15 @@ impl SensorSession {
             > self
                 .sensor_rates
                 .freshness_window(Role::Direction.index(), now)
-            && !self.stall
+            && !matches!(
+                self.phase,
+                ReceiverPhase::Waiting
+                    | ReceiverPhase::InvalidOrientation
+                    | ReceiverPhase::Reconnecting
+                    | ReceiverPhase::Stopped
+            )
         {
-            self.stall = true;
+            self.phase = ReceiverPhase::Waiting;
             self.reset_motion_epoch(file, now, services);
             for tracker in &mut self.battery_trackers {
                 tracker.disconnect();
@@ -1437,6 +1477,7 @@ impl SensorSession {
 
             if let Ok(mut live) = services.state.write() {
                 live.clear_sensor_display(
+                    ReceiverPhase::Waiting,
                     "Waiting for sensor signal",
                     self.fitness_observer.telemetry(),
                 );
@@ -1473,6 +1514,7 @@ impl SensorSession {
         mut wait: impl FnMut(Duration),
         services: &RuntimeServices,
     ) {
+        self.phase = ReceiverPhase::Stopped;
         self.fitness_observer.finish(services.fitness);
         services.output.neutral();
 
@@ -1487,6 +1529,7 @@ impl SensorSession {
             live.grounded_l = false;
             live.grounded_r = false;
             live.fitness = self.fitness_observer.telemetry();
+            live.phase = ReceiverPhase::Stopped;
             live.status = "Stopping receiver".into();
             services.publish(&live, true);
         }

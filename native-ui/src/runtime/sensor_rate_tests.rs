@@ -704,7 +704,7 @@ fn direction_timeout_does_not_readmit_pre_stall_shoes_to_calibration() {
         } else {
             session.expire_direction_if_due(&mut file, at, &services);
         }
-        assert!(session.stall);
+        assert_eq!(session.phase, ReceiverPhase::Waiting);
         assert!(session.body_quat.is_none());
         assert_eq!(output.hz(), 0);
         assert!(session.right_shoe.last_report.is_none());
