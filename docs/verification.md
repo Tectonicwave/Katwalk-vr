@@ -23,6 +23,7 @@ All replay inputs under `native-ui/src/runtime/golden/` are synthetic. Real-sess
 | Session teardown and stop/start state models | `verification/SessionTeardown.tla`, `verification/StopStart.tla` |
 | Output mailbox and vibration stop obligation models | `verification/OutputMailbox.tla`, `verification/Haptics.tla` |
 | Calibration capture and apply model | `verification/CalibrationLifecycle.tla` |
+| Pose reader open, retry and identity model | `verification/PoseReader.tla` |
 | Deterministic injected-clock fault simulation | `runtime::replay::tests::fault_simulation_is_deterministic_and_preserves_neutral_invariants`; `katwalk-ui --simulate <seed> [steps]` |
 | Backend crate boundary and forbidden UI dependencies | `python3 scripts/check-backend-deps.py` |
 | Public source boundary and workaround marker policy | `bash scripts/check-public-boundary.sh`; `python3 scripts/check-no-workaround-markers.py` |
