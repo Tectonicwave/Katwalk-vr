@@ -724,6 +724,20 @@ static void hmd_pose_freshness() {
     pose(9, 1, 20.f);
     assert(reader.poll(t + 3s) == 20.0);
     assert(!reader.take_recenter());
+    pose(10, 1, 20.f, 1);
+    assert(reader.poll(t + 3s + 10ms) == 20.0);
+    pose(11, 1, 20.f, 0);
+    assert(reader.poll(t + 3s + 20ms) == 20.0);
+    assert(!reader.take_recenter());
+    pose(12, 1, 20.f, 1);
+    assert(reader.poll(t + 3s + 30ms) == 20.0);
+    pose(0, 1, 20.f, 1);
+    assert(!reader.poll(t + 3s + 40ms));
+    pose(13, 1, 20.f, 5);
+    assert(!reader.poll(t + 3s + 50ms));
+    pose(14, 1, 20.f, 5);
+    assert(reader.poll(t + 3s + 60ms) == 20.0);
+    assert(!reader.take_recenter());
     reader.stop();
     ::close(fd);
 
