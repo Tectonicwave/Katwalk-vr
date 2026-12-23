@@ -73,10 +73,30 @@ impl Default for OutputMailbox {
     }
 }
 
+pub(super) trait MotionOutput {
+    fn submit(&self, target: MotionTarget);
+    fn neutral(&self);
+    fn hz(&self) -> u16;
+}
+
 pub(super) struct StickOutput {
     pub(super) mailbox: Arc<(Mutex<OutputMailbox>, Condvar)>,
     pub(super) rate: Arc<AtomicU16>,
     pub(super) worker: Option<thread::JoinHandle<()>>,
+}
+
+impl MotionOutput for StickOutput {
+    fn submit(&self, target: MotionTarget) {
+        StickOutput::submit(self, target);
+    }
+
+    fn neutral(&self) {
+        StickOutput::neutral(self);
+    }
+
+    fn hz(&self) -> u16 {
+        StickOutput::hz(self)
+    }
 }
 
 impl StickOutput {
