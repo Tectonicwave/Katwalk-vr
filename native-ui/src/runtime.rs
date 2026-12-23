@@ -50,6 +50,12 @@ const POSE_OPENXR_PATH: &str = "/tmp/katwalk/poses";
 const POSE_OPENVR_PATH: &str = "/tmp/katwalk/poses_openvr";
 const POSE_STALE_AFTER: Duration = Duration::from_secs(2);
 const RECENTER_NOTIFICATION_MAX_AGE: Duration = Duration::from_secs(2);
+const _: () = {
+    assert!(POSE_FRAME_BYTES == 168);
+    assert!(POSE_SEQUENCE_BYTES.start == 0 && POSE_SEQUENCE_BYTES.end == 4);
+    assert!(POSE_VALID_BYTES.start == 4 && POSE_VALID_BYTES.end == 8);
+    assert!(POSE_HMD_YAW_BYTES.start == 160 && POSE_HMD_YAW_BYTES.end == 164);
+};
 
 const INIT: [[u8; 6]; 4] = [
     [0x1f, 0x55, 0xaa, 0, 0, 0x31],

@@ -41,9 +41,11 @@ class HudFrameReader {
         struct stat opened{};
         struct stat current{};
 
-        return fd_ && ::fstat(fd_.get(), &opened) == 0 && S_ISREG(opened.st_mode) &&
+        return fd_ && ::fstat(fd_.get(), &opened) == 0 &&
+               safety::owned_shared_file(opened) &&
                opened.st_size >= static_cast<off_t>(KATWALK_HUD_MAP_BYTES) &&
-               ::lstat(path_.c_str(), &current) == 0 && S_ISREG(current.st_mode) &&
+               safety::trusted_shared_parent(path_) && ::lstat(path_.c_str(), &current) == 0 &&
+               safety::owned_shared_file(current) &&
                current.st_size >= static_cast<off_t>(KATWALK_HUD_MAP_BYTES) &&
                opened.st_dev == current.st_dev && opened.st_ino == current.st_ino;
     }
@@ -59,6 +61,8 @@ class HudFrameReader {
 
         if (!fd_ && now >= retry_after_) {
             retry_after_ = now + reopen_after;
+            if (!safety::trusted_shared_parent(path_))
+                return false;
             safety::UniqueFd candidate(
                 ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
             if (!candidate)
@@ -66,9 +70,9 @@ class HudFrameReader {
 
             struct stat opened{};
             struct stat current{};
-            if (::fstat(candidate.get(), &opened) != 0 || !S_ISREG(opened.st_mode) ||
+            if (::fstat(candidate.get(), &opened) != 0 || !safety::owned_shared_file(opened) ||
                 opened.st_size < static_cast<off_t>(KATWALK_HUD_MAP_BYTES) ||
-                ::lstat(path_.c_str(), &current) != 0 || !S_ISREG(current.st_mode) ||
+                ::lstat(path_.c_str(), &current) != 0 || !safety::owned_shared_file(current) ||
                 current.st_size < static_cast<off_t>(KATWALK_HUD_MAP_BYTES) ||
                 opened.st_dev != current.st_dev || opened.st_ino != current.st_ino)
                 return false;

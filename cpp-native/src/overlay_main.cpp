@@ -40,6 +40,7 @@ class HudWriter {
   public:
     explicit HudWriter(const fs::path& dir) {
         fs::create_directories(dir);
+        require(safety::ensure_owned_directory(dir.string()), "HUD directory is not owned by this user");
         struct stat info{};
         lock_.reset(::open((dir / "hud.lock").c_str(),
                            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
@@ -333,7 +334,8 @@ Json stale_state(Json state) {
 
 Json read_state(const fs::path& path) {
     struct stat info{};
-    if (::lstat(path.c_str(), &info) != 0 || !kat::safety::owned_shared_file(info))
+    if (!kat::safety::trusted_shared_parent(path.string()) ||
+        ::lstat(path.c_str(), &info) != 0 || !kat::safety::owned_shared_file(info))
         return Json::object();
     try {
         auto state = read_json(path);

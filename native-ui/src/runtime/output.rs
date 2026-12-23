@@ -14,6 +14,13 @@ const INPUT_X_BYTES: std::ops::Range<usize> = 0..4;
 const INPUT_Y_BYTES: std::ops::Range<usize> = 4..8;
 const INPUT_BUTTON_BYTES: std::ops::Range<usize> = 8..12;
 const INPUT_SEQUENCE_BYTES: std::ops::Range<usize> = 12..16;
+const _: () = {
+    assert!(INPUT_FRAME_BYTES == 16);
+    assert!(INPUT_X_BYTES.start == 0 && INPUT_X_BYTES.end == 4);
+    assert!(INPUT_Y_BYTES.start == 4 && INPUT_Y_BYTES.end == 8);
+    assert!(INPUT_BUTTON_BYTES.start == 8 && INPUT_BUTTON_BYTES.end == 12);
+    assert!(INPUT_SEQUENCE_BYTES.start == 12 && INPUT_SEQUENCE_BYTES.end == 16);
+};
 const GAMEPAD_ROUTE_FLAG: u32 = 1u32 << 31;
 const NEUTRAL_RETRY_PERIOD: Duration = Duration::from_millis(16);
 const OUTPUT_RETRY_PERIOD: Duration = Duration::from_millis(250);
