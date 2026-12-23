@@ -139,8 +139,10 @@ fn manual_gait_sprint_release_grace_is_bounded_and_requires_new_entry() {
         ..Params::default()
     };
     let start = Instant::now();
-    let mut model = Model::default();
-    model.moving = true;
+    let mut model = Model {
+        moving: true,
+        ..Model::default()
+    };
     let update = |model: &mut Model, ms, speed| {
         model.out_speed = speed;
         model.update_sprint(start + Duration::from_millis(ms), true, &p);
@@ -179,8 +181,10 @@ fn manual_gait_sprint_hard_inhibits_clear_both_timers() {
     };
     let start = Instant::now();
     for stopped in [false, true] {
-        let mut model = Model::default();
-        model.moving = true;
+        let mut model = Model {
+            moving: true,
+            ..Model::default()
+        };
         let update = |model: &mut Model, ms, speed| {
             model.out_speed = speed;
             model.update_sprint(start + Duration::from_millis(ms), true, &p);
@@ -363,7 +367,7 @@ fn calibrated_cadence_rejects_too_fast_opposite_contact_without_consuming_next_s
         for ms in (0..=700_u64).step_by(period) {
             // True alternating contact starts at 0, 300 and 600 ms.
             // A brief opposite contact at 50 ms is too close to count.
-            let gl = ms < 260 || ms >= 600;
+            let gl = !(260..600).contains(&ms);
             let gr = (50..80).contains(&ms) || (300..560).contains(&ms);
             let sample = Sample {
                 time: start + Duration::from_millis(ms),
