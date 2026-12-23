@@ -280,7 +280,86 @@ fn decode_profile(values: &serde_json::Value) -> io::Result<Params> {
     Ok(params)
 }
 
+macro_rules! params_accessors {
+    ($($field:ident),* $(,)?) => {
+        pub fn get(&self, key: &str) -> f32 {
+            match key {
+                $(stringify!($field) => self.$field,)*
+                _ => 0.0,
+            }
+        }
+
+        pub fn set(&mut self, key: &str, value: f32) {
+            match key {
+                $(stringify!($field) => self.$field = value,)*
+                _ => {}
+            }
+        }
+    };
+}
+
 impl Params {
+    params_accessors!(
+        speed_multiplier,
+        deadzone,
+        accuracy,
+        player_height,
+        forward_sens,
+        lateral_sens,
+        back_sens,
+        walk_speed_type,
+        constant_speed,
+        cruise_enabled,
+        cruise_speed,
+        cruise_engage_s,
+        sprint_threshold,
+        speed_scale,
+        speed_headroom,
+        paired_steering,
+        left_gait_yaw,
+        right_gait_yaw,
+        left_gait_yaw_fast,
+        right_gait_yaw_fast,
+        gait_yaw_fade_start,
+        gait_yaw_fade_end,
+        turn_slowdown,
+        pace_model,
+        heading_mode,
+        high_rate_output,
+        output_refresh_hz,
+        base_scale,
+        accel_up,
+        accel_down,
+        pace_cadence_weight,
+        pace_cadence_floor,
+        pace_cadence_gate,
+        sprint_classifier_enabled,
+        sprint_reference_scale,
+        sprint_classifier_cut,
+        sprint_classifier_release,
+        sprint_classifier_delay,
+        sprint_classifier_floor,
+        sprint_speed_mid,
+        sprint_speed_scale,
+        sprint_speed_direction,
+        sprint_speed_weight,
+        sprint_cadence_mid,
+        sprint_cadence_scale,
+        sprint_cadence_direction,
+        sprint_cadence_weight,
+        sprint_contact_mid,
+        sprint_contact_scale,
+        sprint_contact_direction,
+        sprint_contact_weight,
+        sprint_stride_mid,
+        sprint_stride_scale,
+        sprint_stride_direction,
+        sprint_stride_weight,
+        cadence_gain,
+        min_cadence,
+        walking_vibration,
+    );
+
     // Validate every fitted coefficient, even when disabled.
     pub fn valid_calibration_model(&self) -> bool {
         let range = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
@@ -335,117 +414,23 @@ impl Params {
     /// Compare only the parameters that feed the locomotion model.
     /// Output cadence, vibration and profile metadata stay live without resetting gait state.
     pub fn movement_equivalent(&self, other: &Self) -> bool {
-        let Self {
-            speed_multiplier,
-            deadzone,
-            accuracy,
-            player_height: _,
-            forward_sens,
-            lateral_sens,
-            back_sens,
-            walk_speed_type,
-            constant_speed,
-            cruise_enabled,
-            cruise_speed,
-            cruise_engage_s,
-            sprint_threshold,
-            speed_scale,
-            speed_headroom,
-            paired_steering,
-            left_gait_yaw,
-            right_gait_yaw,
-            left_gait_yaw_fast,
-            right_gait_yaw_fast,
-            gait_yaw_fade_start,
-            gait_yaw_fade_end,
-            turn_slowdown,
-            pace_model,
-            heading_mode: _,
-            high_rate_output: _,
-            output_refresh_hz: _,
-            base_scale,
-            accel_up,
-            accel_down,
-            pace_cadence_weight,
-            pace_cadence_floor,
-            pace_cadence_gate,
-            sprint_classifier_enabled,
-            sprint_reference_scale,
-            sprint_classifier_cut,
-            sprint_classifier_release,
-            sprint_classifier_delay,
-            sprint_classifier_floor,
-            sprint_speed_mid,
-            sprint_speed_scale,
-            sprint_speed_direction,
-            sprint_speed_weight,
-            sprint_cadence_mid,
-            sprint_cadence_scale,
-            sprint_cadence_direction,
-            sprint_cadence_weight,
-            sprint_contact_mid,
-            sprint_contact_scale,
-            sprint_contact_direction,
-            sprint_contact_weight,
-            sprint_stride_mid,
-            sprint_stride_scale,
-            sprint_stride_direction,
-            sprint_stride_weight,
-            cadence_gain: _,
-            min_cadence: _,
-            walking_vibration: _,
-        } = self;
-        *speed_multiplier == other.speed_multiplier
-            && *deadzone == other.deadzone
-            && *accuracy == other.accuracy
-            && *forward_sens == other.forward_sens
-            && *lateral_sens == other.lateral_sens
-            && *back_sens == other.back_sens
-            && *walk_speed_type == other.walk_speed_type
-            && *constant_speed == other.constant_speed
-            && *cruise_enabled == other.cruise_enabled
-            && *cruise_speed == other.cruise_speed
-            && *cruise_engage_s == other.cruise_engage_s
-            && *sprint_threshold == other.sprint_threshold
-            && *speed_scale == other.speed_scale
-            && *speed_headroom == other.speed_headroom
-            && *paired_steering == other.paired_steering
-            && *left_gait_yaw == other.left_gait_yaw
-            && *right_gait_yaw == other.right_gait_yaw
-            && *left_gait_yaw_fast == other.left_gait_yaw_fast
-            && *right_gait_yaw_fast == other.right_gait_yaw_fast
-            && *gait_yaw_fade_start == other.gait_yaw_fade_start
-            && *gait_yaw_fade_end == other.gait_yaw_fade_end
-            && *turn_slowdown == other.turn_slowdown
-            && *pace_model == other.pace_model
-            && *base_scale == other.base_scale
-            && *accel_up == other.accel_up
-            && *accel_down == other.accel_down
-            && *pace_cadence_weight == other.pace_cadence_weight
-            && *pace_cadence_floor == other.pace_cadence_floor
-            && *pace_cadence_gate == other.pace_cadence_gate
-            && *sprint_classifier_enabled == other.sprint_classifier_enabled
-            && *sprint_reference_scale == other.sprint_reference_scale
-            && *sprint_classifier_cut == other.sprint_classifier_cut
-            && *sprint_classifier_release == other.sprint_classifier_release
-            && *sprint_classifier_delay == other.sprint_classifier_delay
-            && *sprint_classifier_floor == other.sprint_classifier_floor
-            && *sprint_speed_mid == other.sprint_speed_mid
-            && *sprint_speed_scale == other.sprint_speed_scale
-            && *sprint_speed_direction == other.sprint_speed_direction
-            && *sprint_speed_weight == other.sprint_speed_weight
-            && *sprint_cadence_mid == other.sprint_cadence_mid
-            && *sprint_cadence_scale == other.sprint_cadence_scale
-            && *sprint_cadence_direction == other.sprint_cadence_direction
-            && *sprint_cadence_weight == other.sprint_cadence_weight
-            && *sprint_contact_mid == other.sprint_contact_mid
-            && *sprint_contact_scale == other.sprint_contact_scale
-            && *sprint_contact_direction == other.sprint_contact_direction
-            && *sprint_contact_weight == other.sprint_contact_weight
-            && *sprint_stride_mid == other.sprint_stride_mid
-            && *sprint_stride_scale == other.sprint_stride_scale
-            && *sprint_stride_direction == other.sprint_stride_direction
-            && *sprint_stride_weight == other.sprint_stride_weight
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.player_height = 0.0;
+        b.player_height = 0.0;
+        a.heading_mode = 0.0;
+        b.heading_mode = 0.0;
+        a.high_rate_output = 0.0;
+        b.high_rate_output = 0.0;
+        a.output_refresh_hz = 0.0;
+        b.output_refresh_hz = 0.0;
+        a.cadence_gain = 0.0;
+        b.cadence_gain = 0.0;
+        a.min_cadence = 0.0;
+        b.min_cadence = 0.0;
+        a.walking_vibration = 0.0;
+        b.walking_vibration = 0.0;
+        a == b
     }
 
     pub fn refresh_hz(&self) -> Option<u16> {
@@ -457,134 +442,6 @@ impl Params {
             && (f32::from(MIN_OUTPUT_REFRESH_HZ)..=f32::from(MAX_OUTPUT_REFRESH_HZ))
                 .contains(&self.output_refresh_hz))
         .then(|| self.output_refresh_hz.round() as u16)
-    }
-
-    pub fn get(&self, key: &str) -> f32 {
-        match key {
-            "speed_multiplier" => self.speed_multiplier,
-            "deadzone" => self.deadzone,
-            "accuracy" => self.accuracy,
-            "player_height" => self.player_height,
-            "forward_sens" => self.forward_sens,
-            "lateral_sens" => self.lateral_sens,
-            "back_sens" => self.back_sens,
-            "walk_speed_type" => self.walk_speed_type,
-            "constant_speed" => self.constant_speed,
-            "cruise_enabled" => self.cruise_enabled,
-            "cruise_speed" => self.cruise_speed,
-            "cruise_engage_s" => self.cruise_engage_s,
-            "sprint_threshold" => self.sprint_threshold,
-            "speed_scale" => self.speed_scale,
-            "speed_headroom" => self.speed_headroom,
-            "paired_steering" => self.paired_steering,
-            "left_gait_yaw" => self.left_gait_yaw,
-            "right_gait_yaw" => self.right_gait_yaw,
-            "left_gait_yaw_fast" => self.left_gait_yaw_fast,
-            "right_gait_yaw_fast" => self.right_gait_yaw_fast,
-            "gait_yaw_fade_start" => self.gait_yaw_fade_start,
-            "gait_yaw_fade_end" => self.gait_yaw_fade_end,
-            "turn_slowdown" => self.turn_slowdown,
-            "pace_model" => self.pace_model,
-            "heading_mode" => self.heading_mode,
-            "high_rate_output" => self.high_rate_output,
-            "output_refresh_hz" => self.output_refresh_hz,
-            "base_scale" => self.base_scale,
-            "accel_up" => self.accel_up,
-            "accel_down" => self.accel_down,
-            "pace_cadence_weight" => self.pace_cadence_weight,
-            "pace_cadence_floor" => self.pace_cadence_floor,
-            "pace_cadence_gate" => self.pace_cadence_gate,
-            "sprint_classifier_enabled" => self.sprint_classifier_enabled,
-            "sprint_reference_scale" => self.sprint_reference_scale,
-            "sprint_classifier_cut" => self.sprint_classifier_cut,
-            "sprint_classifier_release" => self.sprint_classifier_release,
-            "sprint_classifier_delay" => self.sprint_classifier_delay,
-            "sprint_classifier_floor" => self.sprint_classifier_floor,
-            "sprint_speed_mid" => self.sprint_speed_mid,
-            "sprint_speed_scale" => self.sprint_speed_scale,
-            "sprint_speed_direction" => self.sprint_speed_direction,
-            "sprint_speed_weight" => self.sprint_speed_weight,
-            "sprint_cadence_mid" => self.sprint_cadence_mid,
-            "sprint_cadence_scale" => self.sprint_cadence_scale,
-            "sprint_cadence_direction" => self.sprint_cadence_direction,
-            "sprint_cadence_weight" => self.sprint_cadence_weight,
-            "sprint_contact_mid" => self.sprint_contact_mid,
-            "sprint_contact_scale" => self.sprint_contact_scale,
-            "sprint_contact_direction" => self.sprint_contact_direction,
-            "sprint_contact_weight" => self.sprint_contact_weight,
-            "sprint_stride_mid" => self.sprint_stride_mid,
-            "sprint_stride_scale" => self.sprint_stride_scale,
-            "sprint_stride_direction" => self.sprint_stride_direction,
-            "sprint_stride_weight" => self.sprint_stride_weight,
-            "cadence_gain" => self.cadence_gain,
-            "min_cadence" => self.min_cadence,
-            "walking_vibration" => self.walking_vibration,
-            _ => 0.0,
-        }
-    }
-
-    pub fn set(&mut self, key: &str, value: f32) {
-        match key {
-            "speed_multiplier" => self.speed_multiplier = value,
-            "deadzone" => self.deadzone = value,
-            "accuracy" => self.accuracy = value,
-            "player_height" => self.player_height = value,
-            "forward_sens" => self.forward_sens = value,
-            "lateral_sens" => self.lateral_sens = value,
-            "back_sens" => self.back_sens = value,
-            "walk_speed_type" => self.walk_speed_type = value,
-            "constant_speed" => self.constant_speed = value,
-            "cruise_enabled" => self.cruise_enabled = value,
-            "cruise_speed" => self.cruise_speed = value,
-            "cruise_engage_s" => self.cruise_engage_s = value,
-            "sprint_threshold" => self.sprint_threshold = value,
-            "speed_scale" => self.speed_scale = value,
-            "speed_headroom" => self.speed_headroom = value,
-            "paired_steering" => self.paired_steering = value,
-            "left_gait_yaw" => self.left_gait_yaw = value,
-            "right_gait_yaw" => self.right_gait_yaw = value,
-            "left_gait_yaw_fast" => self.left_gait_yaw_fast = value,
-            "right_gait_yaw_fast" => self.right_gait_yaw_fast = value,
-            "gait_yaw_fade_start" => self.gait_yaw_fade_start = value,
-            "gait_yaw_fade_end" => self.gait_yaw_fade_end = value,
-            "turn_slowdown" => self.turn_slowdown = value,
-            "pace_model" => self.pace_model = value,
-            "heading_mode" => self.heading_mode = value,
-            "high_rate_output" => self.high_rate_output = value,
-            "output_refresh_hz" => self.output_refresh_hz = value,
-            "base_scale" => self.base_scale = value,
-            "accel_up" => self.accel_up = value,
-            "accel_down" => self.accel_down = value,
-            "pace_cadence_weight" => self.pace_cadence_weight = value,
-            "pace_cadence_floor" => self.pace_cadence_floor = value,
-            "pace_cadence_gate" => self.pace_cadence_gate = value,
-            "sprint_classifier_enabled" => self.sprint_classifier_enabled = value,
-            "sprint_reference_scale" => self.sprint_reference_scale = value,
-            "sprint_classifier_cut" => self.sprint_classifier_cut = value,
-            "sprint_classifier_release" => self.sprint_classifier_release = value,
-            "sprint_classifier_delay" => self.sprint_classifier_delay = value,
-            "sprint_classifier_floor" => self.sprint_classifier_floor = value,
-            "sprint_speed_mid" => self.sprint_speed_mid = value,
-            "sprint_speed_scale" => self.sprint_speed_scale = value,
-            "sprint_speed_direction" => self.sprint_speed_direction = value,
-            "sprint_speed_weight" => self.sprint_speed_weight = value,
-            "sprint_cadence_mid" => self.sprint_cadence_mid = value,
-            "sprint_cadence_scale" => self.sprint_cadence_scale = value,
-            "sprint_cadence_direction" => self.sprint_cadence_direction = value,
-            "sprint_cadence_weight" => self.sprint_cadence_weight = value,
-            "sprint_contact_mid" => self.sprint_contact_mid = value,
-            "sprint_contact_scale" => self.sprint_contact_scale = value,
-            "sprint_contact_direction" => self.sprint_contact_direction = value,
-            "sprint_contact_weight" => self.sprint_contact_weight = value,
-            "sprint_stride_mid" => self.sprint_stride_mid = value,
-            "sprint_stride_scale" => self.sprint_stride_scale = value,
-            "sprint_stride_direction" => self.sprint_stride_direction = value,
-            "sprint_stride_weight" => self.sprint_stride_weight = value,
-            "cadence_gain" => self.cadence_gain = value,
-            "min_cadence" => self.min_cadence = value,
-            "walking_vibration" => self.walking_vibration = value,
-            _ => {}
-        }
     }
 }
 

@@ -1,6 +1,5 @@
 //! Local profile and optional read-only account connection.
 use super::*;
-mod extension;
 mod history;
 mod kat_account;
 mod secret;
@@ -100,6 +99,5 @@ impl KatwalkApp {
         ui.add_space(SP_M);
         ui.label(emphasis("How estimates work", 16.));
         activity_note(ui, self.activity.error.as_deref());
-        extension::show(ui, &self.profile_ui);
     }
 }
