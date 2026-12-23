@@ -32,7 +32,9 @@ jobs:
         run: python3 scripts/check-no-workaround-markers.py
 
       - name: Check backend dependency boundary
-        run: python3 scripts/check-backend-deps.py
+        run: |
+          python3 scripts/check-backend-deps.py --self-test
+          python3 scripts/check-backend-deps.py
 
       - name: Install Linux build dependencies
         run: |

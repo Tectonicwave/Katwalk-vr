@@ -4,6 +4,7 @@ cd -- "$(dirname -- "$0")/.."
 cargo fmt --manifest-path native-ui/Cargo.toml -- --check
 cargo clippy --locked --release --all-targets --manifest-path native-ui/Cargo.toml -- -D warnings
 cargo test --locked --release --manifest-path native-ui/Cargo.toml
+python3 scripts/check-backend-deps.py --self-test
 python3 scripts/check-backend-deps.py
 python3 scripts/check-no-workaround-markers.py
 bash scripts/check-public-boundary.sh --self-test
