@@ -166,8 +166,86 @@ fn perf_report() {
         cpu_elapsed as f64 / frames as f64,
         cpu_elapsed as f64 / 1.0e6
     );
+    for (label, foot_only) in [("foot_only", true), ("body_only", false)] {
+        let mut isolated = SensorSession::new();
+        let mut cpu = 0u64;
+        let start = Instant::now();
+        let cpu_start = cpu_time_ns();
+        for step in 0..20_000u64 {
+            let at = start + Duration::from_millis(step * 11);
+            let frame = if foot_only {
+                Frame::Foot {
+                    role: if step % 2 == 0 {
+                        Role::Left
+                    } else {
+                        Role::Right
+                    },
+                    pos: Some((0, 600)),
+                    idle: false,
+                    optical: Some(optical_reading),
+                }
+            } else {
+                Frame::Body {
+                    quat: [1.0, 0.0, 0.0, 0.0],
+                    recenter: false,
+                }
+            };
+            isolated
+                .process_frame(&mut file, frame, at, &services)
+                .is_continue();
+        }
+        cpu += cpu_time_ns() - cpu_start;
+        println!(
+            "process_frame_{label}: {:.1} ns/frame",
+            cpu as f64 / 20_000.0
+        );
+    }
     drop(publisher);
     fs::remove_dir_all(&dir).unwrap();
+
+    let raw_dir = std::env::temp_dir().join(format!("katwalk-perf-raw-{}", std::process::id()));
+    fs::create_dir_all(&raw_dir).unwrap();
+    let raw_path = raw_dir.join("pose");
+    fs::write(&raw_path, [0u8; POSE_FRAME_BYTES]).unwrap();
+    let raw_file = fs::File::open(&raw_path).unwrap();
+    let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&raw_file);
+    let mut buffer = [0u8; POSE_FRAME_BYTES];
+    // SAFETY: pread writes at most buffer.len() bytes into the initialized stack buffer.
+    bench("raw_pread_168_x2", 200_000, || {
+        let first = unsafe { libc::pread(raw_fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        let second = unsafe { libc::pread(raw_fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        black_box((first, second, buffer[0]));
+    });
+    let missing = std::ffi::CString::new(raw_dir.join("missing").to_str().unwrap()).unwrap();
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: lstat writes into the provided uninitialized stat buffer.
+    bench("raw_lstat_missing", 200_000, || {
+        let result = unsafe { libc::lstat(missing.as_ptr(), stat.as_mut_ptr()) };
+        black_box(result);
+    });
+    let missing_path = raw_dir.join("missing");
+    bench("fs_symlink_metadata_missing", 200_000, || {
+        black_box(fs::symlink_metadata(&missing_path).is_ok());
+    });
+    bench("raw_open_pread_close", 50_000, || {
+        let file = fs::File::open(&raw_path).unwrap();
+        let _ = file.read_exact_at(&mut buffer, 0).unwrap();
+        black_box(file);
+    });
+    let payload = serde_json::to_vec(&live).unwrap();
+    let temporary = raw_dir.join("state.tmp");
+    let destination = raw_dir.join("state.json");
+    bench("raw_atomic_publish", 2_000, || {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .unwrap();
+        file.write_all(&payload).unwrap();
+        drop(file);
+        fs::rename(&temporary, &destination).unwrap();
+    });
+    fs::remove_dir_all(raw_dir).unwrap();
 
     let mut observer = fitness_observer::FitnessObserver::default();
     observer.set_supported(true);

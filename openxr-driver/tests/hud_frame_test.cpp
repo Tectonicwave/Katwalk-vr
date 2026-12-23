@@ -130,8 +130,26 @@ void test_atomic_path_replacement_reopens_new_inode() {
 
 } // namespace
 
+void test_untrusted_hud_files_are_rejected() {
+    Fd file;
+    const auto path = temporary_path("/tmp/katwalk-hud-untrusted-XXXXXX", file);
+    size_file(file.get());
+    write_frame(file.get(), 1, 0x33);
+    require(::chmod(path.c_str(), 0666) == 0, "make HUD file group writable");
+    kat::HudFrameReader untrusted(path);
+    std::vector<std::byte> pixels(KATWALK_HUD_BYTES);
+    std::uint32_t sequence = 0;
+    const auto start = std::chrono::steady_clock::time_point{} + std::chrono::seconds(1);
+    require(!untrusted.read_new_frame(pixels, sequence, start),
+            "untrusted HUD file mode is rejected");
+    require(::chmod(path.c_str(), 0600) == 0, "restore HUD file mode");
+    kat::HudFrameReader trusted(path);
+    require(trusted.read_new_frame(pixels, sequence, start), "owned HUD file is accepted");
+}
+
 int main() {
     try {
+        test_untrusted_hud_files_are_rejected();
         test_snapshot_and_torn_frame_rejection();
         test_atomic_path_replacement_reopens_new_inode();
         std::cout << "OpenXR HUD input: stable snapshots, torn-frame rejection, truncation and "
