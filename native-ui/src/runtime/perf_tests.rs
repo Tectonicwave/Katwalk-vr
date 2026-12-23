@@ -86,7 +86,11 @@ fn perf_report() {
         let mut readers = VrPoseReaders::default();
         let now = Instant::now();
         bench("vr_pose_poll", 50_000, || {
-            black_box(readers.poll(black_box(now)));
+            black_box(readers.poll_paths(
+                Path::new(POSE_OPENXR_PATH),
+                Path::new(POSE_OPENVR_PATH),
+                black_box(now),
+            ));
         });
     }
 

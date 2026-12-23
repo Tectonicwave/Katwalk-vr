@@ -40,15 +40,18 @@ class HudWriter {
   public:
     explicit HudWriter(const fs::path& dir) {
         fs::create_directories(dir);
+        struct stat info{};
         lock_.reset(::open((dir / "hud.lock").c_str(),
                            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
-        require(lock_ && owned_regular_file(lock_.get()), "Cannot open HUD lock");
+        require(lock_ && ::fstat(lock_.get(), &info) == 0 && safety::owned_shared_file(info),
+                "Cannot open HUD lock");
         require(::flock(lock_.get(), LOCK_EX | LOCK_NB) == 0,
                 "HUD already owned or lock unavailable");
 
         file_.reset(::open((dir / "hud").c_str(),
                            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
-        require(file_ && owned_regular_file(file_.get()), "Cannot open HUD file");
+        require(file_ && ::fstat(file_.get(), &info) == 0 && safety::owned_shared_file(info),
+                "Cannot open HUD file");
         require(::ftruncate(file_.get(), KATWALK_HUD_MAP_BYTES) == 0, "Cannot size HUD file");
         safety::pread_exact(file_.get(), std::as_writable_bytes(std::span(&header_, 1)), 0);
         seq_ = header_.seq_start;
@@ -82,13 +85,6 @@ class HudWriter {
     }
 
   private:
-    static bool owned_regular_file(int fd) {
-        struct stat info{};
-
-        return ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == getuid() &&
-               info.st_nlink == 1 && !(info.st_mode & 0022);
-    }
-
     void write_frame(std::span<const uint8_t> rgba) {
         if (++seq_ == 0)
             ++seq_;
