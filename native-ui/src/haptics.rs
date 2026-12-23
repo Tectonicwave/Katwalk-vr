@@ -479,6 +479,68 @@ mod tests {
         assert!(haptics.fault().is_some());
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn scripted_write_failures_latch_fault_and_preserve_stop_obligation(
+            failures in proptest::collection::vec(proptest::prelude::any::<bool>(), 0..64),
+        ) {
+            struct ScriptedWriter {
+                failures: Vec<bool>,
+                index: usize,
+            }
+            impl Write for ScriptedWriter {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    let fails = self.failures.get(self.index).copied().unwrap_or(false);
+                    self.index += 1;
+                    if fails {
+                        Err(io::Error::other("scripted write failure"))
+                    } else {
+                        Ok(bytes.len())
+                    }
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let start = Instant::now();
+            let mut writer = ScriptedWriter {
+                failures,
+                index: 0,
+            };
+            let mut haptics = WalkingHaptics::new("2F37", &mut writer, start);
+            let mut latched_fault: Option<String> = None;
+            for step in 0..20u64 {
+                let at = start + Duration::from_millis(step * 60);
+                let (left, right) = if step.is_multiple_of(2) {
+                    (300, 0)
+                } else {
+                    (0, 300)
+                };
+                let selected = if step % 5 == 4 { 3 } else { 5 };
+                haptics.observe(&mut writer, &sample(at, left, right), selected, 60., false);
+                if let Some(message) = haptics.fault() {
+                    match &latched_fault {
+                        Some(previous) => proptest::prelude::prop_assert_eq!(message, previous),
+                        None => latched_fault = Some(message.to_owned()),
+                    }
+                }
+                if haptics.active_level() != 0 {
+                    proptest::prelude::prop_assert!(haptics.stop_obligated());
+                }
+            }
+            let mut final_writer = Vec::new();
+            haptics.tick(&mut final_writer, start + Duration::from_secs(30));
+            proptest::prelude::prop_assert_eq!(haptics.active_level(), 0);
+            proptest::prelude::prop_assert!(!haptics.stop_obligated());
+            if let Some(previous) = &latched_fault {
+                proptest::prelude::prop_assert_eq!(haptics.fault(), Some(previous.as_str()));
+            }
+        }
+    }
+
     #[test]
     fn failed_stop_retries_and_latches_fault() {
         struct Broken;
