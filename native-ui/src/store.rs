@@ -1048,3 +1048,41 @@ mod calibrated_model_tests {
         assert_eq!(store.effective(Some("game")).sprint_classifier_enabled, 1.0);
     }
 }
+
+#[cfg(test)]
+mod config_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arbitrary_json(depth: u8) -> impl Strategy<Value = serde_json::Value> {
+        let leaf = prop_oneof![
+            Just(serde_json::Value::Null),
+            any::<bool>().prop_map(serde_json::Value::Bool),
+            any::<f64>()
+                .prop_filter("finite", |v| v.is_finite())
+                .prop_map(|v| serde_json::json!(v)),
+            "[a-zA-Z0-9_ .:-]{0,32}".prop_map(serde_json::Value::String),
+        ];
+        leaf.prop_recursive(depth.min(3) as u32, 32, 8, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(serde_json::Value::Array),
+                prop::collection::btree_map("[a-zA-Z0-9_]{1,20}", inner, 0..6)
+                    .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn malformed_or_arbitrary_settings_never_panic(value in arbitrary_json(3)) {
+            let result = Store::from_root(&value);
+            if let Ok(store) = result {
+                let effective = store.effective(Some("game"));
+                prop_assert!(effective.deadzone.is_finite());
+                prop_assert!(effective.speed_multiplier.is_finite());
+                prop_assert!(serde_json::to_value(effective).is_ok());
+            }
+        }
+    }
+}

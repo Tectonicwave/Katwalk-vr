@@ -1314,3 +1314,51 @@ mod calendar_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod parser_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn field() -> impl Strategy<Value = String> {
+        prop_oneof![
+            any::<u64>().prop_map(|v| v.to_string()),
+            any::<f64>()
+                .prop_filter("finite", |v| v.is_finite())
+                .prop_map(|v| v.to_string()),
+            "[^\t\r\n]{0,24}".prop_map(String::from),
+        ]
+    }
+    fn row(count: usize) -> impl Strategy<Value = String> {
+        prop::collection::vec(field(), count..=count).prop_map(|v| v.join("\t"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn profile_and_session_text_parsers_never_panic(
+            raw in any::<String>(),
+            profile in row(5),
+            session in row(11),
+        ) {
+            if let Ok(p) = parse_profile(&raw) { prop_assert!(p.validate().is_ok()); }
+            if let Ok(rows) = parse_sessions(&raw) {
+                for r in rows {
+                    prop_assert!(r.steps.is_finite() && r.steps >= 0.0);
+                    prop_assert!(r.seconds.is_finite() && r.seconds >= 0.0);
+                }
+            }
+            let profile_doc = format!("v1\n{profile}");
+            let parsed = parse_profile(&profile_doc);
+            if let Ok(p) = &parsed { prop_assert!(p.validate().is_ok()); }
+            let session_doc = format!("v4\n{session}");
+            if let Ok(rows) = parse_sessions(&session_doc) {
+                for r in rows {
+                    prop_assert!(r.steps.is_finite() && r.steps >= 0.0);
+                    prop_assert!(r.seconds.is_finite() && r.seconds >= 0.0);
+                    prop_assert!(r.start <= r.end);
+                }
+            }
+        }
+    }
+}
