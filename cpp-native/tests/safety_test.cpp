@@ -354,6 +354,29 @@ void test_pread_exact_handles_short_reads_and_eintr() {
 
 } // namespace
 
+void test_ensure_owned_directory_repairs_shared_modes() {
+    const std::string base = "/tmp/katwalk-safety-dir-test-" + std::to_string(::getpid());
+    (void)::rmdir(base.c_str());
+    require(::mkdir(base.c_str(), 0775) == 0, "test creates a group-writable directory");
+    require(::chmod(base.c_str(), 0775) == 0, "test applies group-writable mode");
+    require(kat::safety::ensure_owned_directory(base), "owned shared directory is accepted");
+    struct stat st{};
+    require(::lstat(base.c_str(), &st) == 0 && (st.st_mode & 0022) == 0,
+            "shared directory drops group and other write bits");
+
+    const std::string file = base + "/file";
+    kat::safety::UniqueFd fd(::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
+    require(fd, "test creates a blocking file");
+    require(!kat::safety::ensure_owned_directory(file), "regular file is not a shared directory");
+
+    const std::string link = base + "/link";
+    require(::symlink(base.c_str(), link.c_str()) == 0, "test creates a symlink");
+    require(!kat::safety::ensure_owned_directory(link), "symlink is not accepted as a directory");
+    require(::unlink(link.c_str()) == 0 && ::unlink(file.c_str()) == 0 &&
+                ::rmdir(base.c_str()) == 0,
+            "test cleans up shared directory fixtures");
+}
+
 int main() {
     try {
         test_unique_fd_moves_and_exactly_once_close();
@@ -365,6 +388,7 @@ int main() {
         test_fixed_frame_writes_are_single_syscalls();
         test_positioned_frame_writes_are_single_syscalls();
         test_pread_exact_handles_short_reads_and_eintr();
+        test_ensure_owned_directory_repairs_shared_modes();
         std::cout << "shared safety primitives: PASS\n";
 
         return 0;

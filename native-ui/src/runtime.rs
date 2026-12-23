@@ -1447,9 +1447,19 @@ fn sync_haptics(live: &mut LiveState, haptics: &WalkingHaptics) -> bool {
     true
 }
 
+fn create_shared_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    match fs::DirBuilder::new().recursive(true).mode(0o755).create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn publish_state(path: &Path, live: &LiveState) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(live).map_err(std::io::Error::other)?;
-    fs::create_dir_all(path.parent().ok_or_else(|| {
+    create_shared_dir(path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "state path has no parent")
     })?)?;
     static NEXT_SNAPSHOT: AtomicU64 = AtomicU64::new(0);

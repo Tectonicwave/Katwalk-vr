@@ -41,6 +41,7 @@ static_assert(sizeof(KatPoses) == 168, "KatPoses layout drifted");
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <map>
 #include <string>
@@ -64,6 +65,19 @@ namespace {
 // Diagnostics
 std::mutex g_logmtx;
 
+kat::safety::UniqueFile openLogFile(const char* path) {
+    kat::safety::UniqueFd fd(
+        ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644));
+    if (!fd)
+        return {};
+    FILE* file = ::fdopen(fd.get(), "a");
+    if (!file)
+        return {};
+    (void)fd.release();
+
+    return kat::safety::UniqueFile(file);
+}
+
 void layer_log(const std::string& msg) {
     static kat::safety::UniqueFile f;
     static bool tried = false;
@@ -71,7 +85,7 @@ void layer_log(const std::string& msg) {
     if (!tried) {
         tried = true;
         // Prefer the host-shared directory; the sandbox runtime directory may be private.
-        ::mkdir("/tmp/katwalk", 0777);
+        (void)kat::safety::ensure_owned_directory("/tmp/katwalk");
         char p_xdg[256] = {0}, p_run[64] = {0};
         const char* xdg = std::getenv("XDG_RUNTIME_DIR");
         if (xdg && *xdg)
@@ -81,7 +95,7 @@ void layer_log(const std::string& msg) {
         const char* cands[] = {"/tmp/katwalk/xr-layer.log", p_xdg[0] ? p_xdg : nullptr, p_run};
         for (const char* c : cands) {
             if (c && !f)
-                f.reset(std::fopen(c, "a"));
+                f = openLogFile(c);
         }
     }
 
@@ -148,7 +162,12 @@ std::mutex g_mtx;
 bool g_hudEnabled = false;
 std::map<XrAction, kat::MovementBinding> g_boundMovement;
 std::map<XrAction, kat::MovementBinding> g_suggestedMovement;
-std::map<std::pair<XrAction, XrPath>, bool> g_injected;
+struct InjectedValue {
+    bool active = false;
+    float x = 0;
+    float y = 0;
+};
+std::map<std::pair<XrAction, XrPath>, InjectedValue> g_injected;
 kat::OutputStatusWriter g_xrOutput("openxr");
 
 void invalidateMovementBindings() {
@@ -175,9 +194,10 @@ BindingResolution resolveBoundMovement(XrSession session, XrAction action,
     if (result != XR_SUCCESS)
         return BindingResolution::failed;
 
-    std::vector<XrPath> paths(count);
     if (count == 0)
-        return BindingResolution::resolved;
+        return BindingResolution::failed;
+
+    std::vector<XrPath> paths(count);
 
     if (g.nextBoundSources(session, &info, count, &count, paths.data()) != XR_SUCCESS ||
         count > paths.size())
@@ -198,7 +218,8 @@ BindingResolution resolveBoundMovement(XrSession session, XrAction action,
 }
 
 kat::MovementAxis movementAxis(XrSession session, const XrActionStateGetInfo& gi, bool scalar) {
-    if (gi.subactionPath != XR_NULL_PATH && gi.subactionPath != g.leftHand)
+    if (g.leftHand == XR_NULL_PATH ||
+        (gi.subactionPath != XR_NULL_PATH && gi.subactionPath != g.leftHand))
         return kat::MovementAxis::None;
 
     std::lock_guard<std::mutex> lock(g_mtx);
@@ -222,20 +243,18 @@ kat::MovementAxis movementAxis(XrSession session, const XrActionStateGetInfo& gi
                               gi.subactionPath == XR_NULL_PATH, scalar);
 }
 
-bool injectedTransition(const XrActionStateGetInfo& gi, bool injected) {
-    std::lock_guard<std::mutex> lk(g_mtx);
-    auto& before = g_injected[{gi.action, gi.subactionPath}];
-    const bool changed = before != injected;
-    before = injected;
-
-    return changed;
-}
-
 void reportInjectedMovement(const XrActionStateGetInfo& action_info, XrBool32& changed,
                             bool injected, float x, float y) {
-    const bool transition = injectedTransition(action_info, injected);
-    if (injected || transition)
-        changed = XR_TRUE;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        auto& previous = g_injected[{action_info.action, action_info.subactionPath}];
+        const bool was_injected = previous.active;
+        const bool differs = kat::injected_state_changed(was_injected, previous.x, previous.y,
+                                                         injected, x, y);
+        previous = {injected, injected ? x : 0.f, injected ? y : 0.f};
+        if (injected || was_injected)
+            changed = differs ? XR_TRUE : XR_FALSE;
+    }
     g_xrOutput.report(kat::OutputReady, x, y);
 }
 
@@ -331,6 +350,7 @@ struct State {
     VkDeviceMemory readbackMem = VK_NULL_HANDLE;
     bool dumped = false;   // one-shot readback dump done
     bool uploaded = false; // at least one frame uploaded to the swapchain
+    bool pending_upload = false;
     bool swapchainImageAcquired = false;
     bool swapchainImageWaited = false;
     uint32_t acquiredImageIndex = 0;
@@ -340,12 +360,20 @@ struct State {
     XrSwapchain swapchain = XR_NULL_HANDLE;
     bool bgra = false;
     std::vector<VkImage> images;
-    XrCompositionLayerQuad quad{};
     VkFns vk;
 };
 
 State g_h;
 std::mutex g_hmtx;
+
+struct PreparedFrame {
+    bool has_quad = false;
+    XrCompositionLayerQuad quad{};
+};
+
+void openPosesShm();
+bool ensurePoseSpaces(XrSession session);
+void destroySessionState(bool failed) noexcept;
 
 // Hand poses and laser input use a separate action set.
 struct HandState {
@@ -717,8 +745,17 @@ void ensureActions() {
         !g.nextCreateAction || !g.nextStringToPath)
         return;
 
-    g.nextStringToPath(g.instance, "/user/hand/left", &g_hand.hands[left_hand]);
-    g.nextStringToPath(g.instance, "/user/hand/right", &g_hand.hands[right_hand]);
+    if (XR_FAILED(g.nextStringToPath(g.instance, "/user/hand/left",
+                                     &g_hand.hands[left_hand])) ||
+        XR_FAILED(g.nextStringToPath(g.instance, "/user/hand/right",
+                                     &g_hand.hands[right_hand])) ||
+        g_hand.hands[left_hand] == XR_NULL_PATH || g_hand.hands[right_hand] == XR_NULL_PATH) {
+        g_hand.hands[left_hand] = XR_NULL_PATH;
+        g_hand.hands[right_hand] = XR_NULL_PATH;
+        layer_log("HUD: hand path conversion failed; no HUD actions");
+
+        return;
+    }
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
     std::strcpy(asci.actionSetName, "katwalk_hud");
     std::strcpy(asci.localizedActionSetName, "katwalk-linux HUD");
@@ -757,6 +794,7 @@ void ensureActions() {
 // Include HUD bindings in the application's suggested profiles. Select click
 // and grab paths per profile; retry with poses only if buttons are rejected.
 XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggestedBinding* sb) {
+    std::lock_guard<std::mutex> lk(g_hmtx);
     ensureActions();
     if (!g_hand.created || !g.nextStringToPath || !g.nextPathToString)
         return g.nextSuggest(instance, sb);
@@ -776,25 +814,38 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
         grab = "squeeze/click";
     }
 
-    auto path = [&](const char* hand, const char* suffix) {
+    auto path = [&](const char* hand, const char* suffix) -> std::optional<XrPath> {
         XrPath out = XR_NULL_PATH;
         std::string s = std::string("/user/hand/") + hand + "/input/" + suffix;
-        g.nextStringToPath(instance, s.c_str(), &out);
+        if (XR_FAILED(g.nextStringToPath(instance, s.c_str(), &out)) || out == XR_NULL_PATH)
+            return std::nullopt;
 
         return out;
     };
-    std::vector<XrActionSuggestedBinding> ours;
+    std::vector<XrActionSuggestedBinding> poses;
+    std::vector<XrActionSuggestedBinding> buttons;
     for (const char* h : {"left", "right"}) {
-        ours.push_back({g_hand.gripPose, path(h, "grip/pose")});
-        ours.push_back({g_hand.aimPose, path(h, "aim/pose")});
-        ours.push_back({g_hand.trigBool, path(h, click)});
+        if (auto p = path(h, "grip/pose")) {
+            poses.push_back({g_hand.gripPose, *p});
+        }
+        if (auto p = path(h, "aim/pose")) {
+            poses.push_back({g_hand.aimPose, *p});
+        }
+        if (auto p = path(h, click)) {
+            buttons.push_back({g_hand.trigBool, *p});
+        }
         if (grab)
-            ours.push_back({g_hand.sqzBool, path(h, grab)});
+            if (auto p = path(h, grab)) {
+                buttons.push_back({g_hand.sqzBool, *p});
+            }
     }
+    if (poses.empty() && buttons.empty())
+        return g.nextSuggest(instance, sb);
 
     std::vector<XrActionSuggestedBinding> v(sb->suggestedBindings,
                                             sb->suggestedBindings + sb->countSuggestedBindings);
-    v.insert(v.end(), ours.begin(), ours.end());
+    v.insert(v.end(), poses.begin(), poses.end());
+    v.insert(v.end(), buttons.begin(), buttons.end());
     XrInteractionProfileSuggestedBinding nsb = *sb;
     nsb.countSuggestedBindings = (uint32_t)v.size();
     nsb.suggestedBindings = v.data();
@@ -807,11 +858,7 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
         layer_log(m);
         // Retry without button bindings if the profile rejects them.
         v.assign(sb->suggestedBindings, sb->suggestedBindings + sb->countSuggestedBindings);
-        for (const char* h : {"left", "right"}) {
-            v.push_back({g_hand.gripPose, path(h, "grip/pose")});
-            v.push_back({g_hand.aimPose, path(h, "aim/pose")});
-        }
-
+        v.insert(v.end(), poses.begin(), poses.end());
         nsb.countSuggestedBindings = (uint32_t)v.size();
         nsb.suggestedBindings = v.data();
         res = g.nextSuggest(instance, &nsb);
@@ -831,6 +878,7 @@ XrResult suggestWithOurs(XrInstance instance, const XrInteractionProfileSuggeste
 
 // Attach the HUD action set alongside the application's sets once per session.
 XrResult attachWithOurs(XrSession session, const XrSessionActionSetsAttachInfo* ai) {
+    std::lock_guard<std::mutex> lk(g_hmtx);
     if (!g_hand.created || g_hand.attached || !g.nextAttachActionSets)
         return g.nextAttachActionSets ? g.nextAttachActionSets(session, ai)
                                       : XR_ERROR_FUNCTION_UNSUPPORTED;
@@ -867,6 +915,7 @@ XrResult attachWithOurs(XrSession session, const XrSessionActionSetsAttachInfo* 
 
 // Keep our set active on every sync so the runtime updates the grip pose.
 XrResult syncWithOurs(XrSession session, const XrActionsSyncInfo* si) {
+    std::lock_guard<std::mutex> lk(g_hmtx);
     g_syncCalls.fetch_add(1, std::memory_order_relaxed);
     if (!g_hand.attached || !g.nextSyncActions)
         return g.nextSyncActions ? g.nextSyncActions(session, si) : XR_ERROR_FUNCTION_UNSUPPORTED;
@@ -888,9 +937,12 @@ XrResult syncWithOurs(XrSession session, const XrActionsSyncInfo* si) {
 // the instance-level entry points. Device-level ones are loaded later in init().
 void onSessionCreated(XrSession session, const XrSessionCreateInfo* ci) {
     std::lock_guard<std::mutex> lk(g_hmtx);
+    if (g_h.session != XR_NULL_HANDLE || g_h.inited || g_h.vkLib)
+        destroySessionState(false);
     g_h.session = session;
     g_h.parsed = true;
     g_h.failed = false;
+    (void)ensurePoseSpaces(session);
     const XrBaseInStructure* b = ci ? (const XrBaseInStructure*)ci->next : nullptr;
     const XrGraphicsBindingVulkanKHR* vb = nullptr;
     for (; b; b = b->next)
@@ -1045,97 +1097,63 @@ bool releaseAcquiredSwapchainImage() noexcept {
     return true;
 }
 
-bool destroySessionState(bool failed) noexcept {
+void destroySessionState(bool failed) noexcept {
+    bool vk_safe = true;
     if (g_h.queue) {
         if (!g_h.vk.QueueWaitIdle) {
-            g_h.failed = failed;
+            vk_safe = false;
             layer_log(
-                "HUD: no vkQueueWaitIdle entry point during cleanup; retaining Vulkan resources");
-            return false;
-        }
-
-        const VkResult result = g_h.vk.QueueWaitIdle(g_h.queue);
-        // Vulkan specifies VK_ERROR_DEVICE_LOST as equivalent to VK_SUCCESS
-        // when determining whether submitted work is still pending/in use.
-        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-            g_h.failed = failed;
-            char message[144];
-            std::snprintf(
-                message, sizeof(message),
-                "HUD: vkQueueWaitIdle failed during cleanup (%d); retaining owned resources",
-                static_cast<int>(result));
-            layer_log(message);
-            return false;
+                "HUD: no vkQueueWaitIdle entry point during cleanup; leaking Vulkan resources");
+        } else {
+            const VkResult result = g_h.vk.QueueWaitIdle(g_h.queue);
+            // Vulkan specifies VK_ERROR_DEVICE_LOST as equivalent to VK_SUCCESS
+            // when determining whether submitted work is still pending/in use.
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                vk_safe = false;
+                char message[144];
+                std::snprintf(message, sizeof(message),
+                              "HUD: vkQueueWaitIdle failed during cleanup (%d); leaking owned "
+                              "resources",
+                              static_cast<int>(result));
+                layer_log(message);
+            }
         }
     }
 
-    if (!releaseAcquiredSwapchainImage()) {
-        g_h.failed = failed;
-        layer_log("HUD: swapchain image cleanup incomplete; retaining session resources");
-        return false;
-    }
+    (void)releaseAcquiredSwapchainImage();
 
-    releaseVulkanObjects();
     if (g_h.swapchain) {
-        if (!g.nextDestroySwapchain) {
-            g_h.failed = failed;
-            layer_log("HUD: xrDestroySwapchain entry point unavailable; retaining session state");
-            return false;
-        }
-
-        const XrResult result = g.nextDestroySwapchain(g_h.swapchain);
-        if (XR_FAILED(result)) {
-            g_h.failed = failed;
-            char message[128];
-            std::snprintf(message, sizeof(message), "HUD: xrDestroySwapchain failed (%d)",
-                          static_cast<int>(result));
-            layer_log(message);
-            return false;
-        }
-
+        if (g.nextDestroySwapchain) {
+            const XrResult result = g.nextDestroySwapchain(g_h.swapchain);
+            if (XR_FAILED(result)) {
+                char message[128];
+                std::snprintf(message, sizeof(message), "HUD: xrDestroySwapchain failed (%d)",
+                              static_cast<int>(result));
+                layer_log(message);
+            }
+        } else
+            layer_log("HUD: xrDestroySwapchain entry point unavailable");
         g_h.swapchain = XR_NULL_HANDLE;
     }
 
-    if (g_h.viewSpace) {
-        if (!g.nextDestroySpace) {
-            g_h.failed = failed;
-            layer_log("HUD: xrDestroySpace entry point unavailable; retaining view space");
-            return false;
-        }
-
-        const XrResult result = g.nextDestroySpace(g_h.viewSpace);
-        if (XR_FAILED(result)) {
-            g_h.failed = failed;
-            char message[128];
-            std::snprintf(message, sizeof(message), "HUD: xrDestroySpace(view) failed (%d)",
-                          static_cast<int>(result));
-            layer_log(message);
-            return false;
-        }
-
-        g_h.viewSpace = XR_NULL_HANDLE;
+    for (XrSpace* space : {&g_h.viewSpace, &g_h.localSpace}) {
+        if (!*space)
+            continue;
+        if (g.nextDestroySpace) {
+            const XrResult result = g.nextDestroySpace(*space);
+            if (XR_FAILED(result)) {
+                char message[128];
+                std::snprintf(message, sizeof(message), "HUD: xrDestroySpace failed (%d)",
+                              static_cast<int>(result));
+                layer_log(message);
+            }
+        } else
+            layer_log("HUD: xrDestroySpace entry point unavailable");
+        *space = XR_NULL_HANDLE;
     }
 
-    if (g_h.localSpace) {
-        if (!g.nextDestroySpace) {
-            g_h.failed = failed;
-            layer_log("HUD: xrDestroySpace entry point unavailable; retaining local space");
-            return false;
-        }
-
-        const XrResult result = g.nextDestroySpace(g_h.localSpace);
-        if (XR_FAILED(result)) {
-            g_h.failed = failed;
-            char message[128];
-            std::snprintf(message, sizeof(message), "HUD: xrDestroySpace(local) failed (%d)",
-                          static_cast<int>(result));
-            layer_log(message);
-            return false;
-        }
-
-        g_h.localSpace = XR_NULL_HANDLE;
-    }
-
+    if (vk_safe)
+        releaseVulkanObjects();
     if (g_h.vkLib) {
         (void)::dlclose(g_h.vkLib);
         g_h.vkLib = nullptr;
@@ -1143,8 +1161,6 @@ bool destroySessionState(bool failed) noexcept {
 
     g_h = State{};
     g_h.failed = failed;
-
-    return true;
 }
 
 int64_t chooseFormat(XrSession s) {
@@ -1163,7 +1179,6 @@ int64_t chooseFormat(XrSession s) {
 }
 
 void openLaserShm(); // defined with the shm bridge below
-void openPosesShm();
 void publishPoses(XrTime displayTime);
 
 bool createHudBuffer(VkBufferUsageFlags usage, VkBuffer& buffer) {
@@ -1216,20 +1231,28 @@ void initDebugReadback() {
     }
 }
 
-bool createHudReferenceSpaces(XrSession s) {
-    XrReferenceSpaceCreateInfo si{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-    si.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-    si.poseInReferenceSpace.orientation.w = 1.0f;
-    if (XR_FAILED(g.nextCreateRefSpace(s, &si, &g_h.viewSpace))) {
-        layer_log("HUD: view space failed");
+bool ensurePoseSpaces(XrSession s) {
+    if (!g.nextCreateRefSpace)
         return false;
+    if (g_h.viewSpace == XR_NULL_HANDLE) {
+        XrReferenceSpaceCreateInfo si{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        si.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+        si.poseInReferenceSpace.orientation.w = 1.0f;
+        if (XR_FAILED(g.nextCreateRefSpace(s, &si, &g_h.viewSpace))) {
+            layer_log("HUD: view space failed");
+            return false;
+        }
     }
-
-    si.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-    if (XR_FAILED(g.nextCreateRefSpace(s, &si, &g_h.localSpace))) {
-        layer_log("HUD: local space failed");
-        return false;
+    if (g_h.localSpace == XR_NULL_HANDLE) {
+        XrReferenceSpaceCreateInfo si{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        si.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        si.poseInReferenceSpace.orientation.w = 1.0f;
+        if (XR_FAILED(g.nextCreateRefSpace(s, &si, &g_h.localSpace))) {
+            layer_log("HUD: local space failed");
+            return false;
+        }
     }
+    openPosesShm();
 
     return true;
 }
@@ -1376,7 +1399,7 @@ bool init(XrSession s) {
         return false;
     }
 
-    if (!createHudReferenceSpaces(s))
+    if (!ensurePoseSpaces(s))
         return false;
 
     bool debug_readback = false;
@@ -1390,7 +1413,6 @@ bool init(XrSession s) {
         return false;
 
     openLaserShm(); // interaction channel out (we own it)
-    openPosesShm(); // HMD yaw out for the daemon
 
     if (debug_readback)
         initDebugReadback();
@@ -1471,7 +1493,7 @@ QueueOperationResult uploadTo(VkImage img) {
 
 // Host-shared runtime directory
 std::string hudDir() {
-    ::mkdir("/tmp/katwalk", 0777);
+    (void)kat::safety::ensure_owned_directory("/tmp/katwalk");
 
     return "/tmp/katwalk";
 }
@@ -1479,7 +1501,6 @@ std::string hudDir() {
 // HUD frame input and laser event output
 kat::HudFrameReader g_hudReader{"/tmp/katwalk/hud"};
 kat::FrameOutput<KatLaser> g_laser_output{"/tmp/katwalk", "laser"};
-uint32_t g_hudSeq = 0; // last framebuffer seq we uploaded
 uint32_t g_laserSeq = 0;
 
 void openLaserShm() {
@@ -1742,7 +1763,7 @@ bool refreshHudStaging(bool& needs_upload) {
     // positioned reads plus the seq_start/seq_end consistency check rather than
     // mmap so an overlay restart or file truncation cannot SIGBUS the render thread.
     // The reader keeps its descriptor and checks path identity periodically.
-    needs_upload = !g_h.uploaded;
+    needs_upload = !g_h.uploaded || g_h.pending_upload;
     if (g_h.stagingMap) {
         std::uint32_t sequence = 0;
         const std::span<std::byte> staging(reinterpret_cast<std::byte*>(g_h.stagingMap),
@@ -1757,7 +1778,7 @@ bool refreshHudStaging(bool& needs_upload) {
                 return false;
             }
 
-            g_hudSeq = sequence;
+            g_h.pending_upload = true;
             needs_upload = true;
         }
     }
@@ -1812,6 +1833,7 @@ bool updateHudImage() {
     }
 
     g_h.uploaded = true;
+    g_h.pending_upload = false;
 
     return true;
 }
@@ -2030,26 +2052,27 @@ bool locateHudPanel(XrSpace grip, XrTime displayTime, XrSpaceLocation& locW, boo
     return true;
 }
 
-// The returned quad is owned by g_h, as before; no stack-backed layer pointer.
-const XrCompositionLayerBaseHeader* makeHudQuad(const XrPosef& panelW) {
-    g_h.quad = XrCompositionLayerQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    g_h.quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-    g_h.quad.space = g_h.localSpace; // world space (see localSpace comment)
-    g_h.quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    g_h.quad.subImage.swapchain = g_h.swapchain;
-    g_h.quad.subImage.imageRect.offset = {0, 0};
-    g_h.quad.subImage.imageRect.extent = {KATWALK_HUD_W, KATWALK_HUD_H};
-    g_h.quad.subImage.imageArrayIndex = 0;
-    g_h.quad.pose = panelW; // world-space panel pose riding the grip
-    g_h.quad.size = {g_cfg.width, g_cfg.width * (float)KATWALK_HUD_H / (float)KATWALK_HUD_W};
+void makeHudQuad(const XrPosef& panelW, PreparedFrame& out) {
+    out.has_quad = true;
+    XrCompositionLayerQuad& quad = out.quad;
+    quad = XrCompositionLayerQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    quad.space = g_h.localSpace; // world space (see localSpace comment)
+    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad.subImage.swapchain = g_h.swapchain;
+    quad.subImage.imageRect.offset = {0, 0};
+    quad.subImage.imageRect.extent = {KATWALK_HUD_W, KATWALK_HUD_H};
+    quad.subImage.imageArrayIndex = 0;
+    quad.pose = panelW; // world-space panel pose riding the grip
+    quad.size = {g_cfg.width, g_cfg.width * (float)KATWALK_HUD_H / (float)KATWALK_HUD_W};
 
     static uint64_t submitted = 0;
     if (submitted == 0) {
         char m[160];
         std::snprintf(m, sizeof m,
                       "HUD: FIRST quad returned (space=LOCAL pos %.2f %.2f %.2f size %.2fx%.2f m)",
-                      g_h.quad.pose.position.x, g_h.quad.pose.position.y, g_h.quad.pose.position.z,
-                      g_h.quad.size.width, g_h.quad.size.height);
+                      quad.pose.position.x, quad.pose.position.y, quad.pose.position.z,
+                      quad.size.width, quad.size.height);
         layer_log(m);
     }
 
@@ -2060,54 +2083,10 @@ const XrCompositionLayerBaseHeader* makeHudQuad(const XrPosef& panelW) {
                       (unsigned long long)submitted);
         layer_log(m);
     }
-
-    return (const XrCompositionLayerBaseHeader*)&g_h.quad;
 }
 
-// Called from xrEndFrame: returns a quad layer to append this frame, or null to change nothing.
-const XrCompositionLayerBaseHeader* prepareFrame(XrSession s, XrTime displayTime) {
-    std::lock_guard<std::mutex> lk(g_hmtx);
-    if (!g_h.vkOk || g_h.failed || s != g_h.session)
-        return nullptr;
-
-    if (!g_h.inited && !init(s)) {
-        layer_log("HUD: partial initialization failed; releasing all acquired resources");
-        destroySessionState(true);
-        return nullptr;
-    }
-
-    if ((g_cfgPoll++ % config_poll_frames) == 0)
-        loadCfg(); // live placement tuning (~1 Hz check)
-
-    publishPoses(displayTime); // HMD pose/yaw for the daemon - even while the panel is hidden
-
-    // Determine wrist visibility from the hand pose relative to the head.
-    XrSpace grip = g_hand.gripSpace[anchor_hand_index()];
-    if (!g_hand.attached || grip == XR_NULL_HANDLE || !g.nextLocateSpace)
-        return nullptr;
-
-    if (!updateHudVisibility(grip, displayTime))
-        return nullptr;
-
-    XrSpaceLocation locW{XR_TYPE_SPACE_LOCATION};
-    bool anchorOk = false;
-    XrPosef panelW{};
-    if (!locateHudPanel(grip, displayTime, locW, anchorOk, panelW))
-        return nullptr;
-
-    if (!updateHudImage())
-        return nullptr;
-
-    updateLaser(s, displayTime, panelW, anchorOk, locW);
-
-    return makeHudQuad(panelW);
-}
-
-bool destroy() {
-    std::lock_guard<std::mutex> lk(g_hmtx);
-    if (!destroySessionState(false))
-        return false;
-
+void destroyLocked() {
+    destroySessionState(false);
     for (int hand = 0; hand < hand_count; ++hand) {
         if (g_hand.gripSpace[hand] && g.nextDestroySpace)
             (void)g.nextDestroySpace(g_hand.gripSpace[hand]);
@@ -2116,13 +2095,75 @@ bool destroy() {
         g_hand.gripSpace[hand] = XR_NULL_HANDLE;
         g_hand.aimSpace[hand] = XR_NULL_HANDLE;
     }
-    // grip spaces + attachment die with the session; the action set is instance-level and stays
-    g_hand.gripSpace[left_hand] = g_hand.gripSpace[right_hand] = XR_NULL_HANDLE;
     g_hand.attached = false;
     g_hand.visible = false;
     g_hand.holdCnt = 0;
+    g_hand.lastTrig = false;
+    g_hand.lastSqz = false;
+    g_hand.dragging = false;
+    g_hand.dragOff = {};
+}
 
-    return true;
+void destroy() {
+    std::lock_guard<std::mutex> lk(g_hmtx);
+    destroyLocked();
+}
+
+void destroyInstance() {
+    std::lock_guard<std::mutex> lk(g_hmtx);
+    destroyLocked();
+    if (g_hand.actionSet && g.nextDestroyActionSet)
+        (void)g.nextDestroyActionSet(g_hand.actionSet);
+    g_hand = HandState{};
+    g_hudReader.close();
+    g_laser_output.close();
+    g_poses_output.close();
+    g_pose_frame = {};
+    g_laser_write_failed = false;
+    g_pose_write_failed = false;
+}
+
+// Called from xrEndFrame: fills out with a quad layer to append this frame.
+void prepareFrame(XrSession s, XrTime displayTime, PreparedFrame& out) {
+    std::lock_guard<std::mutex> lk(g_hmtx);
+    if (s != g_h.session)
+        return;
+
+    (void)ensurePoseSpaces(s);
+    publishPoses(displayTime); // HMD pose/yaw for the daemon - even while the panel is hidden
+
+    if (!g_h.vkOk || g_h.failed)
+        return;
+
+    if (!g_h.inited && !init(s)) {
+        layer_log("HUD: partial initialization failed; releasing all acquired resources");
+        destroySessionState(true);
+        return;
+    }
+
+    if ((g_cfgPoll++ % config_poll_frames) == 0)
+        loadCfg(); // live placement tuning (~1 Hz check)
+
+    // Determine wrist visibility from the hand pose relative to the head.
+    XrSpace grip = g_hand.gripSpace[anchor_hand_index()];
+    if (!g_hand.attached || grip == XR_NULL_HANDLE || !g.nextLocateSpace)
+        return;
+
+    if (!updateHudVisibility(grip, displayTime))
+        return;
+
+    XrSpaceLocation locW{XR_TYPE_SPACE_LOCATION};
+    bool anchorOk = false;
+    XrPosef panelW{};
+    if (!locateHudPanel(grip, displayTime, locW, anchorOk, panelW))
+        return;
+
+    if (!updateHudImage())
+        return;
+
+    updateLaser(s, displayTime, panelW, anchorOk, locW);
+
+    makeHudQuad(panelW, out);
 }
 
 } // namespace hud
@@ -2141,8 +2182,11 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateSession(XrInstance instance,
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(XrSession session,
                                                   const XrFrameEndInfo* frameEndInfo) {
+    hud::PreparedFrame prepared{};
+    if (frameEndInfo)
+        hud::prepareFrame(session, frameEndInfo->displayTime, prepared);
     const XrCompositionLayerBaseHeader* quad =
-        frameEndInfo ? hud::prepareFrame(session, frameEndInfo->displayTime) : nullptr;
+        prepared.has_quad ? (const XrCompositionLayerBaseHeader*)&prepared.quad : nullptr;
     static uint32_t dbgN = 0;
     bool dbg = (dbgN++ % hud::diagnostic_interval_frames) ==
                0; // 1/s: what the app submits + whether we appended
@@ -2177,9 +2221,7 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(XrSession session,
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroySession(XrSession session) {
-    if (!hud::destroy())
-        return XR_ERROR_RUNTIME_FAILURE;
-
+    hud::destroy();
     invalidateMovementBindings();
     g_xrOutput.close();
 
@@ -2299,27 +2341,15 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyAction(XrAction action) {
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyInstance(XrInstance instance) {
     PFN_xrDestroyInstance n = g.nextDestroyInstance;
-    if (!hud::destroy())
-        return XR_ERROR_RUNTIME_FAILURE;
-
+    hud::destroyInstance();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_boundMovement.clear();
         g_suggestedMovement.clear();
         g_injected.clear();
     }
-
-    if (hud::g_hand.actionSet && g.nextDestroyActionSet)
-        (void)g.nextDestroyActionSet(hud::g_hand.actionSet);
-    hud::g_hand = hud::HandState{};
     walkInput().close();
     g_xrOutput.close();
-    hud::g_hudReader.close();
-    hud::g_laser_output.close();
-    hud::g_poses_output.close();
-    hud::g_pose_frame = {};
-    hud::g_laser_write_failed = false;
-    hud::g_pose_write_failed = false;
 
     return n ? n(instance) : XR_SUCCESS;
 }
@@ -2454,9 +2484,13 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateApiLayerInstance(
     load("xrLocateSpace", g.nextLocateSpace);
     load("xrGetActionStateBoolean", g.nextGetBool);
 
+    g.rightHand = XR_NULL_PATH;
+    g.leftHand = XR_NULL_PATH;
     if (g.nextStringToPath) {
-        g.nextStringToPath(*instance, "/user/hand/right", &g.rightHand);
-        g.nextStringToPath(*instance, "/user/hand/left", &g.leftHand);
+        if (XR_FAILED(g.nextStringToPath(*instance, "/user/hand/right", &g.rightHand)))
+            g.rightHand = XR_NULL_PATH;
+        if (XR_FAILED(g.nextStringToPath(*instance, "/user/hand/left", &g.leftHand)))
+            g.leftHand = XR_NULL_PATH;
     }
 
     g.instance = *instance;
@@ -2475,8 +2509,18 @@ KAT_EXPORT XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInterface(
     if (!loaderInfo || !apiLayerRequest)
         return XR_ERROR_INITIALIZATION_FAILED;
 
+    constexpr uint32_t loader_interface_version = 1;
     if (loaderInfo->structType != XR_LOADER_INTERFACE_STRUCT_LOADER_INFO ||
-        apiLayerRequest->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST)
+        apiLayerRequest->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST ||
+        loaderInfo->structVersion != loader_interface_version ||
+        apiLayerRequest->structVersion != loader_interface_version ||
+        loaderInfo->structSize < sizeof(XrNegotiateLoaderInfo) ||
+        apiLayerRequest->structSize < sizeof(XrNegotiateApiLayerRequest))
+        return XR_ERROR_INITIALIZATION_FAILED;
+
+    if (loaderInfo->minInterfaceVersion > XR_CURRENT_LOADER_API_LAYER_VERSION ||
+        loaderInfo->maxInterfaceVersion < XR_CURRENT_LOADER_API_LAYER_VERSION ||
+        loaderInfo->minApiVersion > XR_CURRENT_API_VERSION)
         return XR_ERROR_INITIALIZATION_FAILED;
 
     // Advertise an API version inside the loader's supported range. Proton ships an
@@ -2485,8 +2529,6 @@ KAT_EXPORT XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInterface(
     XrVersion api = XR_CURRENT_API_VERSION;
     if (api > loaderInfo->maxApiVersion)
         api = loaderInfo->maxApiVersion;
-    if (api < loaderInfo->minApiVersion)
-        api = loaderInfo->minApiVersion;
 
     apiLayerRequest->layerInterfaceVersion = XR_CURRENT_LOADER_API_LAYER_VERSION;
     apiLayerRequest->layerApiVersion = api;
