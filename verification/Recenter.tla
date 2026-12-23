@@ -49,4 +49,6 @@ Next == ApplyUi \/ ApplyFile \/ MutedRequestIgnored \/ PreserveUiWhileMuted \/ P
 
 \* Muting suppresses every recenter path; consumed requests always increment.
 Invariant == (muted => recenterSeq = 0) /\ (recenterSeq > 0 => (uiPending = FALSE \/ filePending = FALSE))
+
+Spec == Init /\ [][Next]_vars
 ====

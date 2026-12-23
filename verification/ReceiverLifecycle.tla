@@ -14,6 +14,32 @@ Init ==
   /\ freshShoes = FALSE
   /\ hasReceiver = FALSE
 
+OpenReceiver ==
+  /\ phase = "searching"
+  /\ phase' = "identifying"
+  /\ hasReceiver' = TRUE
+  /\ outputNeutral' = TRUE
+  /\ freshDirection' = FALSE
+  /\ freshShoes' = FALSE
+
+SampleFreshness ==
+  /\ phase \in {"identifying", "streaming", "waiting"}
+  /\ \E d, s \in BOOLEAN :
+       /\ freshDirection' = d
+       /\ freshShoes' = s
+       /\ hasReceiver' = hasReceiver
+       /\ IF phase = "streaming" /\ ~(d /\ s)
+          THEN phase' = "waiting" /\ outputNeutral' = TRUE
+          ELSE phase' = phase /\ outputNeutral' = outputNeutral
+
+ReassignChannels ==
+  /\ phase = "invalid"
+  /\ phase' = "identifying"
+  /\ freshDirection' = FALSE
+  /\ freshShoes' = FALSE
+  /\ outputNeutral' = TRUE
+  /\ hasReceiver' = hasReceiver
+
 Disconnect ==
   /\ phase \in {"streaming", "waiting", "identifying"}
   /\ phase' = "reconnecting"
@@ -57,8 +83,11 @@ Shutdown ==
   /\ outputNeutral' = TRUE
   /\ UNCHANGED <<freshDirection, freshShoes, hasReceiver>>
 
-Next == Disconnect \/ ReconnectAndInit \/ Stream \/ Wait \/ InvalidOrientation \/ Shutdown
+Next == OpenReceiver \/ SampleFreshness \/ ReassignChannels \/ Disconnect \/ ReconnectAndInit
+        \/ Stream \/ Wait \/ InvalidOrientation \/ Shutdown
 
 \* The output is never non-neutral unless both sensors are fresh and a receiver is open.
 SafeOutput == (outputNeutral = FALSE) => (phase = "streaming" /\ hasReceiver /\ freshDirection /\ freshShoes)
+
+Spec == Init /\ [][Next]_vars
 ====
