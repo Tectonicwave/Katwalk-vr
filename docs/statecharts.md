@@ -118,8 +118,6 @@ stateDiagram-v2
     InFlight --> Accepted: transport receipt
     InFlight --> Uncertain: ambiguous result or recovery after reopen
     Uncertain --> Reconciled: explicit reconciliation
-    Accepted --> Pending: reset after receipt
-    Reconciled --> Pending: reset after receipt
 ```
 
 ## Session journal and fitness observer

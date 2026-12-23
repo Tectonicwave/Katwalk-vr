@@ -833,6 +833,85 @@ mod tests {
         assert_eq!(m.calls, 1);
     }
     #[test]
+    fn model_transitions_keep_unique_receipts_and_one_unresolved_entry() {
+        let d = Temp::new();
+        let mut o = Outbox::open(&d.0).unwrap();
+        let first = entry(1000, 4000);
+        let first_key = first.digest.clone();
+        o.queue(first).unwrap();
+        assert!(
+            o.transition(
+                &first_key,
+                State::Pending,
+                State::Accepted,
+                Some("early-receipt".into())
+            )
+            .is_err()
+        );
+        assert!(o.claim().unwrap().is_some());
+        let second = entry(4000, 7000);
+        let second_key = second.digest.clone();
+        o.queue(second).unwrap();
+        assert!(o.claim().unwrap().is_none());
+        assert_eq!(o.snapshot.entries[&second_key].state, State::Pending);
+        assert!(
+            o.transition(&first_key, State::InFlight, State::Accepted, None)
+                .is_err()
+        );
+        assert!(
+            o.transition(
+                &first_key,
+                State::InFlight,
+                State::Accepted,
+                Some("first-receipt".into())
+            )
+            .is_ok()
+        );
+        assert!(
+            o.transition(
+                &first_key,
+                State::Accepted,
+                State::Reconciled,
+                Some("first-receipt".into())
+            )
+            .is_err()
+        );
+        assert!(
+            o.transition(&first_key, State::InFlight, State::Uncertain, None)
+                .is_err()
+        );
+        assert_eq!(o.claim().unwrap().unwrap().digest, second_key);
+        assert!(
+            o.transition(&second_key, State::InFlight, State::Uncertain, None)
+                .is_ok()
+        );
+        assert!(
+            o.transition(
+                &second_key,
+                State::Uncertain,
+                State::Reconciled,
+                Some("first-receipt".into())
+            )
+            .is_err()
+        );
+        assert!(
+            o.transition(
+                &second_key,
+                State::Uncertain,
+                State::Reconciled,
+                Some("second-receipt".into())
+            )
+            .is_ok()
+        );
+        let mut invalid = o.snapshot.clone();
+        for e in invalid.entries.values_mut() {
+            e.state = State::InFlight;
+            e.receipt = None;
+        }
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
     fn integrity_and_receipt_reuse() {
         let d = Temp::new();
         let mut o = Outbox::open(&d.0).unwrap();
