@@ -51,26 +51,81 @@ fn pose_reader_rejects_unsafe_and_incomplete_files() {
     use std::os::unix::fs::symlink;
 
     let dir = std::env::temp_dir().join(format!("katwalk-pose-files-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let path = dir.join("poses");
     let link = dir.join("link");
     let fifo = dir.join("fifo");
+    let now = Instant::now();
+    let mut frame = [0u8; POSE_FRAME_BYTES];
+    frame[0..4].copy_from_slice(&1u32.to_le_bytes());
+    frame[4..8].copy_from_slice(&1u32.to_le_bytes());
+    frame[160..164].copy_from_slice(&32f32.to_le_bytes());
 
-    fs::write(&path, [0; POSE_FRAME_BYTES - 1]).unwrap();
-    assert!(read_pose_frame(&path).is_err());
+    fs::write(&path, &frame[..POSE_FRAME_BYTES - 1]).unwrap();
+    let mut reader = HmdYaw::default();
+    assert_eq!(reader.poll_path(&path, now), None);
 
-    let frame = [1; POSE_FRAME_BYTES];
     fs::write(&path, frame).unwrap();
-    assert_eq!(read_pose_frame(&path).unwrap(), Some(frame));
+    assert_eq!(
+        reader.poll_path(&path, now + Duration::from_millis(300)),
+        None
+    );
+    frame[0..4].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&path, frame).unwrap();
+    assert_eq!(
+        reader.poll_path(&path, now + Duration::from_millis(600)),
+        Some(32.0)
+    );
 
     symlink(&path, &link).unwrap();
-    assert!(read_pose_frame(&link).is_err());
+    let mut linked = HmdYaw::default();
+    assert_eq!(linked.poll_path(&link, now), None);
+    assert_eq!(
+        linked.poll_path(&link, now + Duration::from_millis(300)),
+        None
+    );
 
     let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: mkfifo reads the NUL-terminated path supplied above.
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
-    assert!(read_pose_frame(&fifo).is_err());
+    let mut fifo_reader = HmdYaw::default();
+    assert_eq!(fifo_reader.poll_path(&fifo, now), None);
 
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pose_reader_follows_replaced_pose_file() {
+    let dir = std::env::temp_dir().join(format!("katwalk-pose-replace-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("poses");
+    let replacement = dir.join("replacement");
+    let now = Instant::now();
+    let write_frame = |target: &Path, seq: u32| {
+        let mut frame = [0u8; POSE_FRAME_BYTES];
+        frame[0..4].copy_from_slice(&seq.to_le_bytes());
+        frame[4..8].copy_from_slice(&1u32.to_le_bytes());
+        frame[160..164].copy_from_slice(&(seq as f32).to_le_bytes());
+        fs::write(target, frame).unwrap();
+    };
+    write_frame(&path, 1);
+    let mut reader = HmdYaw::default();
+    assert_eq!(reader.poll_path(&path, now), None);
+    write_frame(&path, 2);
+    assert_eq!(
+        reader.poll_path(&path, now + Duration::from_millis(100)),
+        Some(2.0)
+    );
+    write_frame(&replacement, 3);
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(
+        reader.poll_path(&path, now + Duration::from_millis(200)),
+        Some(2.0)
+    );
+    assert_eq!(
+        reader.poll_path(&path, now + Duration::from_millis(400)),
+        Some(3.0)
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
