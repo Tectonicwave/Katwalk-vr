@@ -56,7 +56,7 @@ ReconnectAndInit ==
   /\ UNCHANGED <<freshDirection, freshShoes>>
 
 Stream ==
-  /\ phase = "identifying"
+  /\ phase \in {"identifying", "waiting"}
   /\ freshDirection
   /\ freshShoes
   /\ phase' = "streaming"

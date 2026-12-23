@@ -4,7 +4,7 @@ These charts describe the state machines enforced by backend types. They are der
 
 ## Pose file reader
 
-`PoseConnection` in `native-ui/src/runtime.rs` makes the two invalid combinations (`Open` with a retry deadline, `Closed` with a file) unrepresentable.
+`PoseConnection` in `native-ui/src/runtime/pose.rs` makes the two invalid combinations (`Open` with a retry deadline, `Closed` with a file) unrepresentable.
 
 ```mermaid
 stateDiagram-v2
@@ -14,8 +14,8 @@ stateDiagram-v2
     Closed --> Closed: retry deadline not reached [no syscall]
     Open --> Open: identity check matches [every 250ms]
     Open --> Closed: identity check fails [unlink, rename, mode, owner, inode]
-    Open --> Closed: short read or torn snapshot [retry_at = now + 250ms]
-    Open --> Closed: read error [clear sequence state]
+    Open --> Open: torn snapshot [ignored]
+    Open --> Closed: short read or read error [clear sequence state, retry_at = now + 250ms]
 ```
 
 ## Receiver lifecycle

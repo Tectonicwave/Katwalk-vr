@@ -151,9 +151,11 @@ impl ReplayHarness {
             store.set_value(None, key, *value);
         }
         let initial_params = store.defaults();
+        let mut session = SensorSession::new();
+        session.replay_mode = true;
         Self {
             start: Instant::now(),
-            session: SensorSession::new(),
+            session,
             sink: Vec::new(),
             state: RwLock::new(LiveState {
                 params: initial_params,
@@ -294,14 +296,26 @@ fn trace_lines(scenario: &Path, params: &[(String, f32)]) -> Result<Vec<TraceLin
     Ok(trace)
 }
 
-pub(crate) fn cli(args: impl Iterator<Item = String>) -> i32 {
-    let args: Vec<String> = args.collect();
+pub(crate) fn cli(args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let args: Vec<std::ffi::OsString> = args.collect();
     let mut scenario = None;
     let mut golden = None;
     let mut params = Vec::new();
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        let argument = match args[index].to_str() {
+            Some(argument) => argument,
+            None if scenario.is_none() => {
+                scenario = Some(PathBuf::from(&args[index]));
+                index += 1;
+                continue;
+            }
+            None => {
+                eprintln!("invalid non-UTF-8 option argument");
+                return 2;
+            }
+        };
+        match argument {
             "--golden" => {
                 index += 1;
                 let Some(path) = args.get(index) else {
@@ -312,7 +326,7 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> i32 {
             }
             "--param" => {
                 index += 1;
-                let Some(pair) = args.get(index) else {
+                let Some(pair) = args.get(index).and_then(|value| value.to_str()) else {
                     eprintln!("--param requires key=value");
                     return 2;
                 };
@@ -327,6 +341,12 @@ pub(crate) fn cli(args: impl Iterator<Item = String>) -> i32 {
                         return 2;
                     }
                 };
+                let mut probe = Params::default();
+                probe.set(key, f32::NAN);
+                if probe == Params::default() {
+                    eprintln!("unknown --param key: {key}");
+                    return 2;
+                }
                 params.push((key.to_owned(), value));
             }
             value if scenario.is_none() => scenario = Some(PathBuf::from(value)),
