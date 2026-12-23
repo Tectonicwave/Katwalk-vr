@@ -7,6 +7,8 @@ cargo test --locked --release --manifest-path native-ui/Cargo.toml
 python3 scripts/check-backend-deps.py --self-test
 python3 scripts/check-backend-deps.py
 python3 scripts/check-no-workaround-markers.py
+python3 scripts/check-backend-comments.py --self-test
+python3 scripts/check-backend-comments.py
 bash scripts/check-public-boundary.sh --self-test
 bash scripts/check-public-boundary.sh
 python3 scripts/test-validate-fitness.py
