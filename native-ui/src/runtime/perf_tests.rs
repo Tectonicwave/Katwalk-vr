@@ -364,6 +364,33 @@ fn process_frame_allocations_are_zero() {
             &services,
         );
     });
-    assert_eq!(allocations, 0, "process_frame allocated: {allocations}");
+    assert_eq!(
+        allocations, 0,
+        "foot process_frame allocated: {allocations}"
+    );
+    let _ = session.process_frame(
+        &mut file,
+        Frame::Body {
+            quat: [1.0, 0.0, 0.0, 0.0],
+            recenter: false,
+        },
+        start + Duration::from_millis(22),
+        &services,
+    );
+    let (_, allocations) = crate::alloc_probe::count(|| {
+        let _ = session.process_frame(
+            &mut file,
+            Frame::Body {
+                quat: [1.0, 0.0, 0.0, 0.0],
+                recenter: false,
+            },
+            start + Duration::from_millis(33),
+            &services,
+        );
+    });
+    assert_eq!(
+        allocations, 0,
+        "body process_frame allocated: {allocations}"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
