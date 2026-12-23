@@ -108,22 +108,23 @@ fn pose_reader_follows_replaced_pose_file() {
         frame[160..164].copy_from_slice(&(seq as f32).to_le_bytes());
         fs::write(target, frame).unwrap();
     };
+    let missing = dir.join("missing");
     write_frame(&path, 1);
-    let mut reader = HmdYaw::default();
-    assert_eq!(reader.poll_path(&path, now), None);
+    let mut reader = VrPoseReaders::default();
+    assert_eq!(reader.poll_paths(&path, &missing, now), None);
     write_frame(&path, 2);
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(100)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(100)),
         Some(2.0)
     );
     write_frame(&replacement, 3);
     fs::rename(&replacement, &path).unwrap();
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(200)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(200)),
         Some(2.0)
     );
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(400)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(400)),
         Some(3.0)
     );
     fs::remove_dir_all(dir).unwrap();
@@ -228,32 +229,33 @@ fn pose_reader_detects_deleted_and_recreated_file() {
     create_shared_dir(&root).unwrap();
     let path = root.join("poses");
     let now = Instant::now();
+    let missing = root.join("missing");
     write_pose(&path, 1);
-    let mut reader = HmdYaw::default();
-    assert_eq!(reader.poll_path(&path, now), None);
+    let mut reader = VrPoseReaders::default();
+    assert_eq!(reader.poll_paths(&path, &missing, now), None);
     write_pose(&path, 2);
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(100)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(100)),
         Some(2.0)
     );
 
     fs::remove_file(&path).unwrap();
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(400)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(400)),
         None
     );
     write_pose(&path, 3);
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(450)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(450)),
         None
     );
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(700)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(700)),
         None
     );
     write_pose(&path, 4);
     assert_eq!(
-        reader.poll_path(&path, now + Duration::from_millis(800)),
+        reader.poll_paths(&path, &missing, now + Duration::from_millis(800)),
         Some(4.0)
     );
     fs::remove_dir_all(&root).unwrap();
