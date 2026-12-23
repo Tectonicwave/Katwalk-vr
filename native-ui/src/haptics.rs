@@ -52,15 +52,26 @@ fn write_report(writer: &mut impl Write, payload: &[u8; 10]) -> io::Result<()> {
 }
 
 #[derive(Default)]
+enum Motor {
+    #[default]
+    Off,
+    Active {
+        level: u8,
+        until: Instant,
+    },
+    Stopping {
+        level: u8,
+        retry_at: Instant,
+    },
+}
+
+#[derive(Default)]
 pub struct WalkingHaptics {
     supported: bool,
     feet: [bool; 2],
     last_foot: Option<usize>,
     last_pulse: Option<Instant>,
-    until: Option<Instant>,
-    active_level: u8,
-    stop_pending: bool,
-    next_retry: Option<Instant>,
+    motor: Motor,
     fault: Option<String>,
 }
 
@@ -72,9 +83,7 @@ impl WalkingHaptics {
         };
 
         if result.supported {
-            // Clear any previous motor state when claiming a known receiver.
-            result.stop_pending = true;
-            result.stop(writer, now);
+            result.write_stop(writer, now);
         }
 
         result
@@ -85,11 +94,18 @@ impl WalkingHaptics {
     }
 
     pub fn active_level(&self) -> u8 {
-        self.active_level
+        match self.motor {
+            Motor::Off => 0,
+            Motor::Active { level, .. } | Motor::Stopping { level, .. } => level,
+        }
     }
 
     pub fn fault(&self) -> Option<&str> {
         self.fault.as_deref()
+    }
+
+    fn stop_obligated(&self) -> bool {
+        !matches!(self.motor, Motor::Off)
     }
 
     fn fail(&mut self, action: &str, error: io::Error) {
@@ -103,30 +119,36 @@ impl WalkingHaptics {
         }
     }
 
-    fn stop(&mut self, writer: &mut impl Write, now: Instant) {
-        self.until = None;
+    fn write_stop(&mut self, writer: &mut impl Write, now: Instant) {
+        let level = self.active_level();
 
-        if !self.stop_pending {
-            return;
-        }
         match write_report(writer, &command(0)) {
-            Ok(()) => {
-                self.active_level = 0;
-                self.stop_pending = false;
-                self.next_retry = None;
-            }
+            Ok(()) => self.motor = Motor::Off,
             Err(e) => {
                 self.fail("stop", e);
-                self.next_retry = Some(now + RETRY);
+                self.motor = Motor::Stopping {
+                    level,
+                    retry_at: now + RETRY,
+                };
             }
         }
     }
 
+    fn stop_if_obligated(&mut self, writer: &mut impl Write, now: Instant) {
+        if self.stop_obligated() {
+            self.write_stop(writer, now);
+        }
+    }
+
     pub fn tick(&mut self, writer: &mut impl Write, now: Instant) {
-        if self.until.is_some_and(|t| now >= t)
-            || (self.stop_pending && self.next_retry.is_some_and(|t| now >= t))
-        {
-            self.stop(writer, now);
+        let due = match self.motor {
+            Motor::Active { until, .. } => now >= until,
+            Motor::Stopping { retry_at, .. } => now >= retry_at,
+            Motor::Off => false,
+        };
+
+        if due {
+            self.write_stop(writer, now);
         }
     }
 
@@ -139,22 +161,22 @@ impl WalkingHaptics {
     pub fn suspend(&mut self, writer: &mut impl Write, now: Instant) {
         self.clear_contact_history();
 
-        if self.next_retry.is_none_or(|t| now >= t) {
-            self.stop(writer, now);
+        let retry_blocked =
+            matches!(self.motor, Motor::Stopping { retry_at, .. } if now < retry_at);
+
+        if !retry_blocked {
+            self.stop_if_obligated(writer, now);
         }
     }
 
     pub fn disconnect(&mut self, writer: &mut impl Write, now: Instant) {
         self.clear_contact_history();
-        // The descriptor is about to close; no later tick can retry a pending motor-off.
-        self.stop(writer, now);
+        self.stop_if_obligated(writer, now);
     }
 
     pub fn shutdown(&mut self, writer: &mut impl Write, now: Instant) {
-        // Unconditionally attempt motor-off again on normal shutdown.
         if self.supported {
-            self.stop_pending = true;
-            self.stop(writer, now);
+            self.write_stop(writer, now);
         }
     }
 
@@ -186,17 +208,14 @@ impl WalkingHaptics {
 
             return;
         }
-        // Changes to intensity never leave the previous level running.
-        if self.active_level != 0 && self.active_level != selected {
-            self.stop(writer, now);
+        if self.active_level() != 0 && self.active_level() != selected {
+            self.stop_if_obligated(writer, now);
 
             if self.fault.is_some() {
                 return;
             }
         }
 
-        // Preserve the receiver's current enable state. The enable command
-        // is not a verified absolute setter and must not be sent automatically.
         let threshold = f64::from(deadzone).max(MIN_CONTACT_COUNTS);
         let mut new_contacts = [false; 2];
 
@@ -215,8 +234,6 @@ impl WalkingHaptics {
             new_contacts[i] = active && !self.feet[i];
             self.feet[i] = active;
         }
-        // Real grounded optical movement, not cruise or smoothed output.
-        // Alternation filters repeated fluctuations during a single slide.
         if self
             .last_pulse
             .is_some_and(|t| now.saturating_duration_since(t) > FOOT_ALTERNATION_RESET)
@@ -226,24 +243,22 @@ impl WalkingHaptics {
         let Some(foot) = (0..2).find(|&i| new_contacts[i] && self.last_foot != Some(i)) else {
             return;
         };
-        if self.until.is_some() || self.stop_pending {
+        if self.stop_obligated() {
             return;
         }
 
-        // A failed activation may nevertheless have reached the device.
-        // Mark the stop obligation before writing and retain it on failure.
-        self.stop_pending = true;
-
         match write_report(writer, &command(selected)) {
             Ok(()) => {
-                self.active_level = selected;
-                self.until = Some(now + PULSE);
+                self.motor = Motor::Active {
+                    level: selected,
+                    until: now + PULSE,
+                };
                 self.last_pulse = Some(now);
                 self.last_foot = Some(foot);
             }
             Err(e) => {
                 self.fail("activation", e);
-                self.stop(writer, now);
+                self.write_stop(writer, now);
             }
         }
     }
@@ -450,16 +465,16 @@ mod tests {
         haptics.observe(&mut reports, &sample(start, 300, 0), 5, 60., false);
         let stop_time = start + PULSE;
         haptics.tick(&mut FailedWrite, stop_time);
-        assert!(haptics.stop_pending);
+        assert!(haptics.stop_obligated());
 
         let disconnect_time = stop_time + Duration::from_millis(1);
         haptics.suspend(&mut reports, disconnect_time);
         assert_eq!(packets(&reports), [command(0), command(5)]);
-        assert!(haptics.stop_pending);
+        assert!(haptics.stop_obligated());
 
         haptics.disconnect(&mut reports, disconnect_time);
         assert_eq!(packets(&reports), [command(0), command(5), command(0)]);
-        assert!(!haptics.stop_pending);
+        assert!(!haptics.stop_obligated());
         assert_eq!(haptics.active_level(), 0);
         assert!(haptics.fault().is_some());
     }
@@ -489,7 +504,7 @@ mod tests {
         );
         haptics.tick(&mut Broken, start + Duration::from_millis(100) + PULSE);
 
-        assert!(haptics.stop_pending);
+        assert!(haptics.stop_obligated());
         assert!(haptics.fault().is_some());
 
         haptics.tick(
@@ -497,7 +512,7 @@ mod tests {
             start + Duration::from_millis(100) + PULSE + RETRY,
         );
 
-        assert!(!haptics.stop_pending);
+        assert!(!haptics.stop_obligated());
         assert_eq!(haptics.active_level(), 0);
 
         haptics.observe(
