@@ -67,6 +67,18 @@ constexpr const char* kHudStatePath = "/tmp/katwalk/state.json";
 
 std::atomic_bool g_stop{false};
 
+bool wait_unless_stopped(Clock::duration duration) {
+    const auto deadline = Clock::now() + duration;
+    while (Clock::now() < deadline) {
+        if (g_stop.load(std::memory_order_relaxed))
+            return false;
+        const auto remaining = deadline - Clock::now();
+        std::this_thread::sleep_for(std::min<Clock::duration>(remaining, 25ms));
+    }
+
+    return !g_stop.load(std::memory_order_relaxed);
+}
+
 using UniqueFd = safety::UniqueFd;
 
 class RuntimeLock {
@@ -552,10 +564,12 @@ class Receiver {
 
             for (const auto& command : init) {
                 checked_write_command(receiver_fd.get(), command, "initialize KATVR receiver");
-                std::this_thread::sleep_for(kInitCommandInterval);
+                if (!wait_unless_stopped(kInitCommandInterval))
+                    return;
             }
 
-            std::this_thread::sleep_for(kReceiverSettleTime);
+            if (!wait_unless_stopped(kReceiverSettleTime))
+                return;
             const auto verdict = assess(receiver_fd.get());
 
             if (verdict == "ok") {
@@ -570,11 +584,13 @@ class Receiver {
                           << recovery_attempts << ") - sleeping + re-waking\n";
                 checked_write_command(receiver_fd.get(), kSleep,
                                       "sleep KATVR receiver during recovery");
-                std::this_thread::sleep_for(kSleepToStopInterval);
+                (void)wait_unless_stopped(kSleepToStopInterval);
                 checked_write_command(receiver_fd.get(), kStop,
                                       "stop KATVR receiver during recovery");
-                std::this_thread::sleep_for(kReceiverQuietTime);
+                (void)wait_unless_stopped(kReceiverQuietTime);
                 receiver_fd.reset();
+                if (g_stop.load(std::memory_order_relaxed))
+                    return;
             } else {
                 std::cerr << "[init] WARNING: " << verdict << " after " << recovery_attempts
                           << " attempts - continuing; invalid shoe readings are ignored\n";
@@ -691,7 +707,9 @@ class Receiver {
                 const bool recent = !ec && age >= fs::file_time_type::duration::zero() &&
                                     age <= kRecenterRequestMaxAge;
 
-                if (fs::remove(flag, ec) && !ec && recent && inputs_ready)
+                // Keep a fresh request until locomotion is usable; discard only
+                // stale or consumed notifications.
+                if ((!recent || inputs_ready) && fs::remove(flag, ec) && !ec && recent)
                     recenter_pending_ = true;
             }
         }
@@ -892,10 +910,10 @@ class Receiver {
                 hmd_yaw_ = openvr_yaw;
         }
 
-        if (frame.recenter || (recenter_pending_ && hmd_yaw_))
+        if (frame.recenter || (recenter_pending_ && hmd_yaw_)) {
             recenter();
-
-        recenter_pending_ = false;
+            recenter_pending_ = false;
+        }
 
         const auto [stick_x, stick_y] = stick_for_game(
             state, model_.params(), hmd_yaw_, calibrated_heading_, calibrated_hmd_,
@@ -993,11 +1011,12 @@ class Receiver {
     }
 
     void invalidate_direction_epoch() {
-        // Neither shoe may carry position/contact into a new direction epoch.
         body_quat_.reset();
         last_body_.reset();
         left_shoe_.invalidate();
         right_shoe_.invalidate();
+        sensor_rates_ = {};
+        motion_rate_ = {};
     }
 
     void expire_inputs(Clock::time_point now) {

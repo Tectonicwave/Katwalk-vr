@@ -113,10 +113,19 @@ void test_device_resolution() {
     assert(resolve_device("receiver", devices, {{"receiver", {{"serial", "b"}}}})->path ==
            "/dev/hidraw1");
     assert(!resolve_device("receiver", devices, {{"receiver", {{"serial", "absent"}}}}));
-    assert(!resolve_device("receiver", devices, {{"receiver", "malformed"}}));
-    assert(!resolve_device("receiver", devices, {{"receiver", {{"serial", nullptr}}}}));
-    assert(!resolve_device("receiver", devices, {{"receiver", Json::object()}}));
-    assert(!resolve_device("receiver", devices, Json::array()));
+    const std::vector<Json> malformed_configs{
+        Json::parse(R"({"receiver": "malformed"})"),
+        Json::parse(R"({"receiver": {"serial": null}})"),
+        Json::parse(R"({"receiver": {}})"), Json::array()};
+    for (const auto& malformed : malformed_configs) {
+        bool rejected = false;
+        try {
+            (void)resolve_device("receiver", devices, malformed);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
 
     auto duplicate_serial = devices;
     duplicate_serial.push_back({"/dev/hidraw3", "3F12", "receiver duplicate", "b", "receiver"});
