@@ -485,15 +485,14 @@ mod tests {
             let mut expected_active = 0u64;
             for (gap, ready, moving, fresh_ms) in steps {
                 let freshness = Duration::from_millis(fresh_ms);
-                if let Some((previous_ready, previous_moving, previous_freshness)) = previous {
-                    if previous_ready
-                        && ready
-                        && previous_moving
-                        && moving
-                        && Duration::from_millis(gap) <= previous_freshness.min(freshness)
-                    {
-                        expected_active += gap;
-                    }
+                if let Some((previous_ready, previous_moving, previous_freshness)) = previous
+                    && previous_ready
+                    && ready
+                    && previous_moving
+                    && moving
+                    && Duration::from_millis(gap) <= previous_freshness.min(freshness)
+                {
+                    expected_active += gap;
                 }
                 epoch += gap;
                 observer.advance(
@@ -678,8 +677,10 @@ mod tests {
 
         let clock_sink = FitnessSink::detached();
         let base = Instant::now();
-        let mut clock_observer = FitnessObserver::default();
-        clock_observer.clock_start = base + Duration::from_secs(1);
+        let mut clock_observer = FitnessObserver {
+            clock_start: base + Duration::from_secs(1),
+            ..Default::default()
+        };
         clock_observer.observe(
             None,
             Observation {
