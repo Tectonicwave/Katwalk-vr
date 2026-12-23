@@ -30,6 +30,8 @@ const SHOE_Y_OFFSET: usize = 23;
 // Optical packet fields independently verified in the C2-family driver.
 const SHOE_QUALITY_OFFSET: usize = 26;
 const LEGACY_RECEIVER_PID: u16 = 0x3f12;
+pub const OPTICAL_MIN_QUALITY: u8 = 25;
+pub const OPTICAL_IDLE_METADATA: i16 = 0x4e20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -62,6 +64,18 @@ pub struct OpticalReading {
     pub displacement: (i16, i16),
     pub metadata: i16,
     pub quality: u8,
+}
+
+impl OpticalReading {
+    fn admitted(self) -> bool {
+        self.quality >= OPTICAL_MIN_QUALITY && self.metadata != OPTICAL_IDLE_METADATA
+    }
+}
+
+/// C2 receivers gate optical admission on quality and idle metadata. Other
+/// receiver families keep their pre-existing admission behaviour.
+pub fn optical_admitted(optical: Option<OpticalReading>, quality_supported: bool) -> bool {
+    !quality_supported || optical.is_some_and(OpticalReading::admitted)
 }
 
 #[derive(Debug, PartialEq)]

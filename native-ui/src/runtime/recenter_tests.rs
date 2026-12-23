@@ -72,3 +72,26 @@ fn pose_reader_rejects_unsafe_and_incomplete_files() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn xr_recenter_is_preserved_while_muted_or_without_hmd() {
+    let dir = std::env::temp_dir().join(format!(
+        "katwalk-recenter-preserve-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("recenter");
+    fs::write(&path, []).unwrap();
+    let mut session = SensorSession::new();
+    let ui = AtomicBool::new(false);
+
+    assert!(!session.apply_recenter(false, true, Some(15.0), &ui, &path));
+    assert!(path.exists());
+    assert!(!session.apply_recenter(false, false, None, &ui, &path));
+    assert!(path.exists());
+    assert!(session.apply_recenter(false, false, Some(15.0), &ui, &path));
+    assert!(!path.exists());
+    assert_eq!(session.model.recenter_seq, 1);
+
+    fs::remove_dir_all(dir).unwrap();
+}
