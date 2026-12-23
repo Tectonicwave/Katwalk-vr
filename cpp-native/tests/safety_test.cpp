@@ -153,30 +153,11 @@ void test_locked_file_releases_lock() {
     require(::unlink(path) == 0, "lock test file is removed");
 }
 
-void test_checked_arithmetic_and_spans() {
-    using kat::safety::checked_add;
-    using kat::safety::checked_byte_count;
+void test_checked_multiplication() {
     using kat::safety::checked_mul;
-    using kat::safety::checked_span_at;
-    using kat::safety::checked_span_range;
-    require(checked_add(4, 5) == 9, "checked_add computes valid sums");
     require(checked_mul(7, 9) == 63, "checked_mul computes valid products");
-    require(checked_byte_count<std::uint32_t>(3) == 12, "typed byte count uses element size");
-    require_throws<std::overflow_error>([] { (void)checked_add(SIZE_MAX, 1); },
-                                        "checked_add rejects overflow");
     require_throws<std::overflow_error>([] { (void)checked_mul(SIZE_MAX, 2); },
                                         "checked_mul rejects overflow");
-    require_throws<std::overflow_error>([] { (void)checked_byte_count(SIZE_MAX, 2); },
-                                        "checked_byte_count rejects overflow");
-
-    std::array<int, 4> values{10, 20, 30, 40};
-    const std::span<int> view(values);
-    require(checked_span_at(view, 2) == 30, "checked span access returns in-range element");
-    require(checked_span_range(view, 1, 2).size() == 2, "checked span range returns valid subspan");
-    require_throws<std::out_of_range>([&] { (void)checked_span_at(view, view.size()); },
-                                      "checked span access rejects end index");
-    require_throws<std::out_of_range>([&] { (void)checked_span_range(view, 3, 2); },
-                                      "checked span range rejects overflow past end");
 }
 
 void test_write_all_handles_short_writes_and_eintr() {
@@ -424,7 +405,7 @@ int main() {
         test_mapped_region_moves_and_invalid_size();
         test_unique_file_moves_and_close();
         test_locked_file_releases_lock();
-        test_checked_arithmetic_and_spans();
+        test_checked_multiplication();
         test_write_all_handles_short_writes_and_eintr();
         test_fixed_frame_writes_are_single_syscalls();
         test_positioned_frame_writes_are_single_syscalls();

@@ -393,43 +393,11 @@ class LockedFile {
     bool locked_ = false;
 };
 
-constexpr std::size_t checked_add(std::size_t left, std::size_t right) {
-    if (right > std::numeric_limits<std::size_t>::max() - left)
-        throw std::overflow_error("size addition overflow");
-
-    return left + right;
-}
-
 constexpr std::size_t checked_mul(std::size_t left, std::size_t right) {
     if (left != 0 && right > std::numeric_limits<std::size_t>::max() / left)
         throw std::overflow_error("size multiplication overflow");
 
     return left * right;
-}
-
-constexpr std::size_t checked_byte_count(std::size_t count, std::size_t element_size) {
-    return checked_mul(count, element_size);
-}
-
-template <class T> constexpr std::size_t checked_byte_count(std::size_t count) {
-    return checked_mul(count, sizeof(T));
-}
-
-template <class T, std::size_t Extent>
-std::span<T> checked_span_range(std::span<T, Extent> values, std::size_t offset,
-                                std::size_t count) {
-    if (offset > values.size() || count > values.size() - offset)
-        throw std::out_of_range("span range out of bounds");
-
-    return values.subspan(offset, count);
-}
-
-template <class T, std::size_t Extent>
-T& checked_span_at(std::span<T, Extent> values, std::size_t index) {
-    if (index >= values.size())
-        throw std::out_of_range("span index out of bounds");
-
-    return values[index];
 }
 
 template <class Writer> void write_all(int fd, std::span<const std::byte> bytes, Writer&& writer) {
