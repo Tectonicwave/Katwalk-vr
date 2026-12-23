@@ -573,7 +573,18 @@ impl ReceiverConnection {
         }
 
         let devices = scan_devices();
-        let receiver = resolve(&devices, "receiver");
+        let receiver = match resolve(&devices, "receiver") {
+            Ok(device) => device,
+            Err(error) => {
+                if let Ok(mut live) = services.state.write() {
+                    live.connected = false;
+                    live.status = format!("Device configuration error · {error}");
+                    services.publisher.submit(&live, true);
+                }
+
+                return ControlFlow::Continue(());
+            }
+        };
 
         if let Some(device) = receiver {
             let Some(pid) = u16::from_str_radix(&device.pid, 16).ok() else {
@@ -618,7 +629,10 @@ impl ReceiverConnection {
                     }
                     let devices = scan_devices();
 
-                    if let Some(seat_device) = resolve(&devices, "seat") {
+                    if let Some(seat_device) = resolve(&devices, "seat")
+                        .map_err(|error| eprintln!("Seat configuration error: {error}"))
+                        .unwrap_or(None)
+                    {
                         if seat_device.path != device.path && seat_device.pid == "BF12" {
                             match open_verified_hid(&seat_device) {
                                 Ok(file) => self.seat = Some(file),
@@ -1922,37 +1936,31 @@ fn resolve_from_config(
     Ok(first.cloned())
 }
 
-fn resolve(devices: &[HidDevice], role: &str) -> Option<HidDevice> {
+fn resolve(devices: &[HidDevice], role: &str) -> Result<Option<HidDevice>, String> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("katwalk/device.json");
-    let root = match fs::read(config) {
-        Ok(data) => match serde_json::from_slice::<serde_json::Value>(&data) {
-            Ok(root) => root,
-            Err(error) => {
-                eprintln!("Invalid device configuration: {error}");
 
-                return None;
-            }
-        },
+    resolve_at(devices, role, &config)
+}
+
+fn resolve_at(
+    devices: &[HidDevice],
+    role: &str,
+    config: &Path,
+) -> Result<Option<HidDevice>, String> {
+    let root = match fs::read(config) {
+        Ok(data) => serde_json::from_slice::<serde_json::Value>(&data)
+            .map_err(|error| format!("{} is not valid JSON: {error}", config.display()))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(error) => {
-            eprintln!("Cannot read device configuration: {error}");
-
-            return None;
+            return Err(format!("cannot read {}: {error}", config.display()));
         }
     };
 
-    match resolve_from_config(devices, role, &root) {
-        Ok(device) => device,
-        Err(error) => {
-            eprintln!("Invalid device configuration: {error}");
-
-            None
-        }
-    }
+    resolve_from_config(devices, role, &root)
 }
 
 // Linux hidraw_devinfo and HIDIOCGRAWINFO/HIDIOCGRAWNAME/HIDIOCGRAWUNIQ
