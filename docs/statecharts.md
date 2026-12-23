@@ -68,3 +68,41 @@ stateDiagram-v2
     Target --> Neutral: stop [write neutral before exit]
     Neutral --> [*]: worker stop
 ```
+
+## Calibration capture
+
+`Capture` in `native-ui/src/calibration.rs` owns the active `Run`. `ReceiverPhase` and `calibration_muted` keep game output neutral while a capture runs. `CalibrationLifecycle.tla` models the same phases.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Recording: begin preparation capture
+    Recording --> Recording: motion sample [mute output and swallow recenter]
+    Recording --> Recording: valid sample collected
+    Recording --> Recording: invalid sample rejected
+    Recording --> Cancelled: cancel [fault latched]
+    Recording --> Reviewing: UI takes run
+    Reviewing --> Rejected: fault, no valid samples, or stale baseline
+    Reviewing --> Ready: fault-free capture with valid samples
+    Ready --> Applied: apply settings [baseline unchanged]
+    Ready --> Rejected: baseline changed
+    Rejected --> Idle: reset
+    Cancelled --> Idle: reset
+    Applied --> Idle: reset
+```
+
+## Walking haptics
+
+`WalkingHaptics` in `native-ui/src/haptics.rs` owns vibration pulses and the motor-off obligation. `Haptics.tla` models the stop and fault invariants.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inactive
+    Inactive --> Active: alternate real foot contact [activation write succeeds]
+    Active --> Stopping: self-stop, intensity change, disconnect, or shutdown
+    Inactive --> Stopping: activation write fails
+    Stopping --> Inactive: motor-off write succeeds
+    Stopping --> Faulted: motor-off write fails [fault latched]
+    Faulted --> Inactive: retry reaches motor-off write
+    Inactive --> [*]: unsupported receiver or close
+```
