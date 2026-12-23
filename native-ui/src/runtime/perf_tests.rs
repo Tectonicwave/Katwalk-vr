@@ -1,5 +1,7 @@
+use super::pose::{HmdYaw, POSE_FRAME_BYTES, PoseFrame, VrPoseReaders};
 use super::*;
 use std::hint::black_box;
+use std::os::unix::fs::FileExt;
 
 fn cpu_time_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -83,15 +85,24 @@ fn perf_report() {
     fs::remove_dir_all(&dir).unwrap();
 
     let mut hmd_reader = HmdYaw::default();
-    let mut pose_frame = [0u8; POSE_FRAME_BYTES];
-    pose_frame[4..8].copy_from_slice(&1u32.to_le_bytes());
-    pose_frame[160..164].copy_from_slice(&32f32.to_le_bytes());
-    let mut pose_seq = 0u32;
+    let mut pose_frame = PoseFrame {
+        seq: 1,
+        hmd_valid: true,
+        yaw: 32.0,
+        recenter_seq: 0,
+    }
+    .encode();
+    let mut pose_seq = 1u32;
     let mut pose_time = Instant::now();
+    assert_eq!(hmd_reader.observe(&pose_frame, pose_time).yaw, None);
+    PoseFrame::update_progress(&mut pose_frame, 2, 1);
+    let check = hmd_reader.observe(&pose_frame, pose_time + Duration::from_millis(11));
+    assert_eq!(check.yaw, Some(32.0));
+    assert!(check.recenter);
+    let mut hmd_reader = HmdYaw::default();
     bench("pose_observe_recenter_scan", 200_000, || {
         pose_seq = pose_seq.wrapping_add(1);
-        pose_frame[0..4].copy_from_slice(&pose_seq.to_le_bytes());
-        pose_frame[164..168].copy_from_slice(&pose_seq.to_le_bytes());
+        PoseFrame::update_progress(&mut pose_frame, pose_seq, pose_seq);
         pose_time += Duration::from_millis(11);
         black_box(hmd_reader.observe(black_box(&pose_frame), pose_time));
     });
@@ -264,8 +275,7 @@ fn perf_report() {
     fs::remove_dir_all(raw_dir).unwrap();
 
     let mut observer = fitness_observer::FitnessObserver::default();
-    observer.set_supported(true);
-    observer.set_identity(0x2f37, "serial");
+    observer.begin_receiver(0x2f37, "serial");
     let reading = crate::sensors::OpticalReading {
         displacement: (10, 20),
         metadata: 0,
@@ -427,12 +437,21 @@ fn process_frame_allocations_are_zero() {
 
 #[test]
 fn state_publisher_reuses_live_snapshot_buffers() {
-    let source = LiveState::default();
+    let source = LiveState {
+        status: "x".repeat(5000),
+        game_appid: Some("123456".into()),
+        game_name: Some("A game".into()),
+        haptics_error: Some("error".into()),
+        ..LiveState::default()
+    };
     let mut dest = LiveState::default();
-    dest.assign_from(&source);
-    let (_, allocations) = crate::alloc_probe::count(|| dest.assign_from(&source));
+    dest.clone_from(&source);
+    let (_, allocations) = crate::alloc_probe::count(|| dest.clone_from(&source));
     assert_eq!(allocations, 0, "reused snapshot allocation: {allocations}");
     assert_eq!(dest.status, source.status);
+    assert_eq!(dest.game_appid, source.game_appid);
+    assert_eq!(dest.game_name, source.game_name);
+    assert_eq!(dest.haptics_error, source.haptics_error);
 }
 
 #[test]

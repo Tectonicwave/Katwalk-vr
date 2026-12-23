@@ -164,16 +164,20 @@ impl VerifiedHidFrame {
         }
     }
 }
-pub(super) struct FitnessObserver {
+struct ReceiverSession {
     shoes: [Shoe; 2],
     history: VecDeque<bool>,
-    telemetry: FitnessTelemetry,
-    clock_start: Instant,
     point: Option<Point>,
-    identity: Option<DeviceIdentity>,
+    identity: DeviceIdentity,
     hardware_identity: Option<Arc<HardwareIdentity>>,
     optical_quality_supported: bool,
     stopped: bool,
+}
+
+pub(super) struct FitnessObserver {
+    session: Option<ReceiverSession>,
+    telemetry: FitnessTelemetry,
+    clock_start: Instant,
 }
 
 impl Default for FitnessObserver {
@@ -185,78 +189,82 @@ impl Default for FitnessObserver {
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
         Self {
-            shoes: Default::default(),
-            history: VecDeque::with_capacity(15),
+            session: None,
             telemetry: FitnessTelemetry {
                 fitness_reader_epoch_ms: epoch,
                 ..Default::default()
             },
             clock_start,
-            point: None,
-            identity: None,
-            hardware_identity: None,
-            optical_quality_supported: false,
-            stopped: false,
         }
     }
 }
 
 impl FitnessObserver {
-    pub(super) fn set_supported(&mut self, supported: bool) {
+    /// Start a new receiver session and replace any previous tracking state.
+    pub(super) fn begin_receiver(&mut self, pid: u16, serial: &str) {
+        let fitness_supported = matches!(pid, 0x2f37 | 0x3f37 | 0x3f12);
+        let optical_quality_supported = pid == 0x2f37;
         self.reset_observations();
-        self.telemetry.fitness_supported = supported;
-        if !supported {
-            self.identity = None;
-            self.hardware_identity = None;
-            self.optical_quality_supported = false;
-            self.point = None;
-        }
-    }
-
-    pub(super) fn set_optical_quality_supported(&mut self, supported: bool) {
-        self.optical_quality_supported = supported;
-    }
-
-    pub(super) fn set_identity(&mut self, pid: u16, serial: &str) {
-        // A new receiver session replaces a faulted observer.
-        self.stopped = false;
-        // Do not attribute a delayed point to a newly opened receiver.
-        self.point = None;
-        let identity = DeviceIdentity::from_receiver(pid, serial);
-        self.hardware_identity = match identity.snapshot() {
-            Ok(snapshot) => Some(Arc::new(snapshot)),
-            Err(error) => {
-                eprintln!("Hardware identity unavailable: {error}");
-                None
+        self.telemetry.fitness_supported = fitness_supported;
+        self.session = fitness_supported.then(|| {
+            let identity = DeviceIdentity::from_receiver(pid, serial);
+            let hardware_identity = match identity.snapshot() {
+                Ok(snapshot) => Some(Arc::new(snapshot)),
+                Err(error) => {
+                    eprintln!("Hardware identity unavailable: {error}");
+                    None
+                }
+            };
+            ReceiverSession {
+                shoes: Default::default(),
+                history: VecDeque::with_capacity(15),
+                point: None,
+                identity,
+                hardware_identity,
+                optical_quality_supported,
+                stopped: false,
             }
-        };
-        self.identity = Some(identity);
+        });
     }
 
-    pub(super) fn reset_observations(&mut self) {
-        self.shoes = Default::default();
-        self.history.clear();
+    pub(super) fn end_receiver(&mut self, sink: Option<&FitnessSink>) {
+        self.finish(sink);
+        self.telemetry.fitness_supported = false;
+        self.session = None;
+    }
+
+    pub(super) fn optical_quality_supported(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.optical_quality_supported)
+    }
+
+    fn reset_observations(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.shoes = Default::default();
+            session.history.clear();
+            if let Some(point) = &mut session.point {
+                point.ready = false;
+                point.moving = false;
+            }
+        }
         self.telemetry.fitness_ready = false;
         self.telemetry.fitness_grounded = [false; 2];
         self.telemetry.fitness_static = [false; 2];
         self.telemetry.fitness_generation = self.telemetry.fitness_generation.saturating_add(1);
-        if let Some(point) = &mut self.point {
-            point.ready = false;
-            point.moving = false;
-        }
     }
 
     pub(super) fn telemetry(&self) -> FitnessTelemetry {
         let mut result = self.telemetry.clone();
-        result.identity = self.identity;
+        result.identity = self.session.as_ref().map(|session| session.identity);
         result
     }
 
     // The producer clock is monotonic, anchored to wall time at reader start.
     // No elapsed time is manufactured across a stale/missing observation.
-    fn stop(&mut self, sink: Option<&FitnessSink>, message: &str) {
-        self.stopped = true;
-        self.point = None;
+    fn stop_session(session: &mut ReceiverSession, sink: Option<&FitnessSink>, message: &str) {
+        session.stopped = true;
+        session.point = None;
         if let Some(sink) = sink {
             sink.fail(message);
         }
@@ -268,22 +276,22 @@ impl FitnessObserver {
         observation: Observation,
         sink: Option<&FitnessSink>,
     ) {
-        if self.stopped {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.stopped {
             return;
         }
         let at = observation.at;
         let Some(elapsed) = at.checked_duration_since(self.clock_start) else {
-            self.stop(sink, "Retrograde observer clock");
+            Self::stop_session(session, sink, "Retrograde observer clock");
             return;
         };
         let Ok(monotonic_ns) = u64::try_from(elapsed.as_nanos()) else {
-            self.stop(sink, "Observer clock overflow");
+            Self::stop_session(session, sink, "Observer clock overflow");
             return;
         };
-        if !self.telemetry.fitness_supported
-            || self.identity.is_none()
-            || self.telemetry.fitness_reader_epoch_ms == 0
-        {
+        if self.telemetry.fitness_reader_epoch_ms == 0 {
             return;
         }
         let epoch_ms = self.telemetry.fitness_reader_epoch_ms.saturating_add(
@@ -297,24 +305,24 @@ impl FitnessObserver {
                 Role::Right => 1,
                 Role::Direction => return,
             };
-            if self.shoes[index].observe(
+            if session.shoes[index].observe(
                 reading,
                 at,
                 observation.shoe_freshness[index],
-                self.optical_quality_supported,
+                session.optical_quality_supported,
             ) {
                 landing = Some(index);
             }
         }
-        for (shoe, freshness) in self.shoes.iter_mut().zip(observation.shoe_freshness) {
+        for (shoe, freshness) in session.shoes.iter_mut().zip(observation.shoe_freshness) {
             if !shoe.fresh(at, freshness) {
                 *shoe = Shoe::default();
             }
         }
         let ready = observation.body_ready
             && observation.charges == [Some(false); 2]
-            && self.shoes.iter().all(|shoe| shoe.last.is_some());
-        let speed = self
+            && session.shoes.iter().all(|shoe| shoe.last.is_some());
+        let speed = session
             .shoes
             .iter()
             .map(|shoe| shoe.speed)
@@ -323,33 +331,34 @@ impl FitnessObserver {
         let moving = ready && speed > 0.0;
         if ready {
             if foot.is_some() {
-                if self.history.len() == 15 {
-                    self.history.pop_front();
+                if session.history.len() == 15 {
+                    session.history.pop_front();
                 }
-                self.history.push_back(speed > STEP_SPEED_PROXY);
+                session.history.push_back(speed > STEP_SPEED_PROXY);
             }
         } else {
-            self.history.clear();
+            session.history.clear();
             if observation.charges.contains(&Some(true)) {
-                self.shoes = Default::default();
+                session.shoes = Default::default();
             }
         }
         let accepted = landing
-            .filter(|_| ready && (speed > STEP_SPEED_PROXY || self.history.iter().any(|&v| v)));
+            .filter(|_| ready && (speed > STEP_SPEED_PROXY || session.history.iter().any(|&v| v)));
         if let Some(index) = accepted {
             self.telemetry.fitness_candidate_transitions[index] =
                 self.telemetry.fitness_candidate_transitions[index].saturating_add(1);
         }
         self.telemetry.fitness_ready = ready;
         self.telemetry.fitness_sample_epoch_ms = epoch_ms;
-        self.telemetry.fitness_grounded = std::array::from_fn(|i| self.shoes[i].grounded);
-        self.telemetry.fitness_static = std::array::from_fn(|i| self.shoes[i].stationary);
+        self.telemetry.fitness_grounded = std::array::from_fn(|i| session.shoes[i].grounded);
+        self.telemetry.fitness_static = std::array::from_fn(|i| session.shoes[i].stationary);
         let next = Point {
             epoch_ms,
             counts: std::array::from_fn(|i| u32::from(accepted == Some(i))),
             monotonic_ns,
             heading: observation.heading,
-            ground: u32::from(self.shoes[0].grounded) | (u32::from(self.shoes[1].grounded) << 1),
+            ground: u32::from(session.shoes[0].grounded)
+                | (u32::from(session.shoes[1].grounded) << 1),
             ready,
             moving,
             freshness: observation
@@ -358,25 +367,27 @@ impl FitnessObserver {
                 .min()
                 .unwrap_or_default(),
         };
-        if let Some(identity) = &mut self.identity {
-            identity.connections(
-                u32::from(self.shoes[0].last.is_some())
-                    | (u32::from(self.shoes[1].last.is_some()) << 1)
-                    | (u32::from(observation.body_ready) << 2),
-            );
-        }
+        session.identity.connections(
+            u32::from(session.shoes[0].last.is_some())
+                | (u32::from(session.shoes[1].last.is_some()) << 1)
+                | (u32::from(observation.body_ready) << 2),
+        );
         self.advance(next, sink);
     }
 
     fn advance(&mut self, mut next: Point, sink: Option<&FitnessSink>) {
-        if self.stopped {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.stopped {
             return;
         }
-        if let Some(previous) = self.point.take() {
+        let mut emit = None;
+        if let Some(previous) = session.point.take() {
             if previous.epoch_ms == next.epoch_ms {
                 for i in 0..2 {
                     let Some(count) = next.counts[i].checked_add(previous.counts[i]) else {
-                        self.stop(sink, "Observer step overflow");
+                        Self::stop_session(session, sink, "Observer step overflow");
                         return;
                     };
                     next.counts[i] = count;
@@ -393,16 +404,20 @@ impl FitnessObserver {
                 } else {
                     0
                 };
-                self.emit(previous, active, sink);
+                emit = Some((previous, active));
             } else {
-                self.stop(
+                Self::stop_session(
+                    session,
                     sink,
                     "Fitness timestamps moved backwards; tracking stopped.",
                 );
                 return;
             }
         }
-        self.point = Some(next);
+        session.point = Some(next);
+        if let Some((previous, active)) = emit {
+            self.emit(previous, active, sink);
+        }
     }
 
     fn emit(&mut self, point: Point, active_ms: u64, sink: Option<&FitnessSink>) {
@@ -412,7 +427,11 @@ impl FitnessObserver {
         self.telemetry.fitness_active_ms =
             self.telemetry.fitness_active_ms.saturating_add(active_ms);
         if let Some(sink) = sink {
-            let Some(identity) = &self.hardware_identity else {
+            let Some(identity) = self
+                .session
+                .as_ref()
+                .and_then(|session| session.hardware_identity.as_ref())
+            else {
                 sink.fail("Fitness observation has no verified USB identity");
                 return;
             };
@@ -438,9 +457,11 @@ impl FitnessObserver {
     }
 
     pub(super) fn finish(&mut self, sink: Option<&FitnessSink>) {
-        if let Some(point) = self.point.take()
-            && !self.stopped
-        {
+        let point = self.session.as_mut().and_then(|session| {
+            let point = session.point.take();
+            if session.stopped { None } else { point }
+        });
+        if let Some(point) = point {
             self.emit(point, 0, sink);
         }
         if let Some(sink) = sink {
@@ -498,6 +519,7 @@ mod tests {
             ),
         ) {
             let mut observer = FitnessObserver::default();
+            observer.begin_receiver(0x2f37, "test-only");
             let mut epoch = 1000u64;
             let mut previous: Option<(bool, bool, Duration)> = None;
             let mut expected_active = 0u64;
@@ -649,6 +671,7 @@ mod tests {
             true
         ));
         let mut observer = FitnessObserver::default();
+        observer.begin_receiver(0x2f37, "test-only");
         let point = |ms, count, moving| Point {
             epoch_ms: ms,
             counts: [count, 0],
@@ -661,7 +684,10 @@ mod tests {
         };
         observer.advance(point(1000, 1, true), None);
         observer.advance(point(1000, 1, true), None);
-        assert_eq!(observer.point.unwrap().counts, [2, 0]);
+        assert_eq!(
+            observer.session.as_ref().unwrap().point.unwrap().counts,
+            [2, 0]
+        );
         observer.advance(point(1010, 0, true), None);
         assert_eq!(observer.telemetry.fitness_active_ms, 10);
         observer.advance(point(2000, 0, true), None);
@@ -674,7 +700,7 @@ mod tests {
     fn backwards_epoch_and_retrograde_clock_latch_fault_and_stop_tracking() {
         let sink = FitnessSink::detached();
         let mut observer = FitnessObserver::default();
-        observer.set_identity(0x2f37, "test-only");
+        observer.begin_receiver(0x2f37, "test-only");
         let point = |ms| Point {
             epoch_ms: ms,
             counts: [0; 2],
@@ -695,19 +721,20 @@ mod tests {
                 .unwrap_or_default()
                 .contains("backwards")
         );
-        assert!(observer.stopped);
-        assert!(observer.point.is_none());
+        let stopped = observer.session.as_ref().unwrap();
+        assert!(stopped.stopped);
+        assert!(stopped.point.is_none());
         let queued = sink.queued_events();
         observer.advance(point(1020), Some(&sink));
         observer.advance(point(1030), Some(&sink));
         observer.finish(Some(&sink));
         assert_eq!(observer.telemetry.fitness_active_ms, active_before);
-        assert!(observer.point.is_none());
+        assert!(observer.session.as_ref().unwrap().point.is_none());
         assert_eq!(sink.queued_events(), queued);
 
         // A new receiver session replaces the faulted observer.
-        observer.set_identity(0x2f37, "replacement");
-        assert!(!observer.stopped);
+        observer.begin_receiver(0x2f37, "replacement");
+        assert!(!observer.session.as_ref().unwrap().stopped);
         observer.advance(point(1040), Some(&sink));
         observer.advance(point(1050), Some(&sink));
         assert_eq!(observer.telemetry.fitness_active_ms, active_before + 10);
@@ -718,6 +745,7 @@ mod tests {
             clock_start: base + Duration::from_secs(1),
             ..Default::default()
         };
+        clock_observer.begin_receiver(0x2f37, "test-only");
         clock_observer.observe(
             None,
             Observation {
@@ -736,7 +764,7 @@ mod tests {
                 .unwrap_or_default()
                 .contains("Retrograde")
         );
-        assert!(clock_observer.stopped);
+        assert!(clock_observer.session.as_ref().unwrap().stopped);
         clock_observer.observe(
             None,
             Observation {
