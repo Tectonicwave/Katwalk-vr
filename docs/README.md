@@ -193,19 +193,30 @@ neutral rather than guessing. Configured non-Steam games use the executable or,
 for known script/Wine loaders, the executable argument rather than arbitrary
 command-line text.
 
-The deterministic analyser prefers an unambiguous `vector2` movement action and
-falls back to a strongly named `vector1` scalar action only when no vector2
-movement candidate exists. It evaluates action set/name tokens and localization
-labels across languages, rejects hidden action sets, rotation/UI/teleport/raw
-input/steering actions, near-tied confidence candidates and multiple manifests,
-and treats a left or primary stick as a locomotion candidate while a right
-stick alone stays unbound. Manifest `minimum_required_version` is copied into
-the generated `action_manifest_version`. It writes an isolated
+The deterministic analyser prefers an unambiguous `vector2` movement action.
+When no vector2 exists, it accepts a complementary positive-X/positive-Y
+`vector1` pair such as Unreal's `MoveRight axis` and `MoveForward axis`: both
+actions must use the same action set and movement verb, and actions named
+left/backward/back are never paired. The pair is written as two joystick
+sources with SteamVR's runtime-supported `position_x` and `position_y` inputs.
+Only when neither a vector2 action nor a safe scalar pair exists does it fall
+back to one strongly named scalar action. It evaluates action set/name tokens
+and localization labels across languages, rejects hidden action sets,
+rotation/UI/teleport/raw input/steering actions, near-tied confidence candidates
+and multiple manifests, and treats a left or primary stick as a locomotion
+candidate while a right stick alone stays unbound. Action names with spaces
+(such as Unreal's `MoveForward axis`) are accepted. Manifest
+`minimum_required_version` is copied into the generated
+`action_manifest_version`. It writes an isolated
 binding such as `input/auto_steam_app_<appid>.json` and atomically updates a
 missing generator-owned `default_bindings` entry in
 `katwalk_treadmill_profile.json`. Existing default URLs, unrelated profile
-fields and user `steamvr.vrsettings` are never replaced; a leftover generated
-entry beside a user binding is removed. Unchanged content is
+fields and user `steamvr.vrsettings` are never replaced. An existing treadmill
+binding is preserved and a leftover generated entry is removed. A binding for
+another controller type is preserved unchanged and the automatic treadmill
+binding is added beside it; SteamVR selects bindings per controller type and
+uses the input with the greatest absolute value when two controllers drive one
+action. Unchanged content is
 not rewritten. When an installed game no longer qualifies, or a previously
 installed game disappears from the discovered libraries, only exact
 `auto_steam_app_<appid>.json` registrations and owned regular files are removed.
@@ -221,7 +232,9 @@ checks the usual Steam roots, including `~/.steam/root`, Flatpak and
 `$XDG_DATA_HOME/Steam`, so games in secondary libraries are found. Each game
 status starts with a compatibility tier such as `Automatically compatible`,
 `Profile compatible`, `Detected, unresolved`, `Unverified legacy fallback`
-or `Gamepad compatible`.
+or `Gamepad compatible`. The Game Library shows each game's compact tier in
+its row and the full tier on hover, and the Movement output card shows the
+active game's full tier and status detail.
 
 SteamVR reads driver bindings when it starts; this tool does not restart it or
 alter its input cache. Registration can therefore be verified offline, while
