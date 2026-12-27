@@ -216,7 +216,7 @@ binding is preserved and a leftover generated entry is removed. A binding for
 another controller type is preserved unchanged and the automatic treadmill
 binding is added beside it; SteamVR selects bindings per controller type and
 uses the input with the greatest absolute value when two controllers drive one
-action. Unchanged content is
+action. Values are not added together. Unchanged content is
 not rewritten. When an installed game no longer qualifies, or a previously
 installed game disappears from the discovered libraries, only exact
 `auto_steam_app_<appid>.json` registrations and owned regular files are removed.

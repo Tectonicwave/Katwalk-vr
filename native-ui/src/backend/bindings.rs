@@ -2120,8 +2120,7 @@ mod tests {
         }"#;
         assert_eq!(analyze_actions_json(raw).unwrap(), None);
 
-        // Unreal Engine emits a scalar pair (MoveForward + MoveRight); without a
-        // verified axis binding the pair is reported as ambiguous, not guessed.
+        // Unreal Engine emits a complementary scalar pair (MoveForward + MoveRight).
         let unreal = r#"{
             "actions": [
                 { "name": "/actions/main/in/MoveForward axis", "type": "vector1" },
@@ -2130,7 +2129,13 @@ mod tests {
             ],
             "action_sets": [{ "name": "/actions/main", "usage": "leftright" }]
         }"#;
-        assert_eq!(analyze_actions_json(unreal).unwrap(), None);
+        match analyze_actions_binding(unreal).unwrap() {
+            Some(MovementBinding::ScalarPair(pair)) => {
+                assert_eq!(pair.x_action, "/actions/main/in/MoveRight axis");
+                assert_eq!(pair.y_action, "/actions/main/in/MoveForward axis");
+            }
+            other => panic!("expected Unreal scalar pair, got {other:?}"),
+        }
 
         // Localization metadata (language_tag, action-set labels) is not an action.
         let localized = r#"{
@@ -2335,11 +2340,27 @@ mod tests {
         write_profile(
             &resources,
             json!([
-                { "app_key": "steam.app.12345", "binding_url": "custom_index.json" }
+                { "app_key": "steam.app.12345", "binding_url": "custom_oculus_touch.json" },
+                { "app_key": "steam.app.12345", "binding_url": "custom_knuckles.json" },
+                { "app_key": "steam.app.12345", "binding_url": "custom_vive.json" }
             ]),
         );
-        let custom_bytes = br#"{ "controller_type": "knuckles", "custom": [1, 2, 3] }"#;
-        fs::write(resources.join("custom_index.json"), custom_bytes).unwrap();
+        let custom_files = [
+            ("custom_oculus_touch.json", "oculus_touch"),
+            ("custom_knuckles.json", "knuckles"),
+            ("custom_vive.json", "vive_controller"),
+        ];
+        let mut original_bytes = Vec::new();
+        for (name, controller_type) in custom_files {
+            let bytes = serde_json::to_vec_pretty(&json!({
+                "controller_type": controller_type,
+                "name": name,
+                "bindings": { "/actions/Global": { "sources": [] } },
+            }))
+            .unwrap();
+            fs::write(resources.join(name), &bytes).unwrap();
+            original_bytes.push(bytes);
+        }
         fs::create_dir_all(root.join("Game/cfg")).unwrap();
         fs::write(root.join("Game/cfg/actions.json"), vrchat_manifest()).unwrap();
         let games = vec![game("12345", "Game", "Game", &root)];
@@ -2353,10 +2374,9 @@ mod tests {
         let status = report.status_for(Some("12345"));
         assert!(status.contains("existing"), "{status}");
         assert!(status.contains("preserved"), "{status}");
-        assert_eq!(
-            fs::read(resources.join("custom_index.json")).unwrap(),
-            custom_bytes
-        );
+        for ((name, _), bytes) in custom_files.iter().zip(original_bytes.iter()) {
+            assert_eq!(fs::read(resources.join(name)).unwrap(), *bytes);
+        }
         let generated: Value =
             serde_json::from_slice(&fs::read(resources.join("auto_steam_app_12345.json")).unwrap())
                 .unwrap();
@@ -2375,7 +2395,15 @@ mod tests {
             .filter(|entry| entry["app_key"] == "steam.app.12345")
             .filter_map(|entry| entry["binding_url"].as_str())
             .collect();
-        assert_eq!(urls, ["custom_index.json", "auto_steam_app_12345.json"]);
+        assert_eq!(
+            urls,
+            [
+                "custom_oculus_touch.json",
+                "custom_knuckles.json",
+                "custom_vive.json",
+                "auto_steam_app_12345.json"
+            ]
+        );
 
         let second = sync_in_dir(&resources, &games);
         assert!(second.errors().is_empty(), "{:?}", second.errors());
@@ -2383,10 +2411,9 @@ mod tests {
         let profile_again: Value =
             serde_json::from_slice(&fs::read(resources.join(PROFILE_FILE)).unwrap()).unwrap();
         assert_eq!(profile_again, profile);
-        assert_eq!(
-            fs::read(resources.join("custom_index.json")).unwrap(),
-            custom_bytes
-        );
+        for ((name, _), bytes) in custom_files.iter().zip(original_bytes.iter()) {
+            assert_eq!(fs::read(resources.join(name)).unwrap(), *bytes);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
