@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod backend;
 pub mod battery;
 pub mod calibration;
 pub mod haptics;
