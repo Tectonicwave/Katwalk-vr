@@ -1,0 +1,33 @@
+{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "steam.app.438100",
+  "bindings": {
+    "/actions/Global": {
+      "chords": [],
+      "eyetracking": [],
+      "haptics": [],
+      "poses": [],
+      "skeleton": [],
+      "sources": [
+        {
+          "path": "/user/treadmill/input/joystick",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/Global/in/Move"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "category": "steamvr_input",
+  "controller_type": "katwalk_treadmill",
+  "description": "Treadmill movement for VRChat",
+  "name": "KAT Walk default movement for VRChat",
+  "options": {
+    "returnBindingsWithLeftHand": true
+  },
+  "simulated_actions": []
+}

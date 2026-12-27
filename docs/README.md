@@ -13,7 +13,9 @@ Start with the [project README](../README.md) for installation and supported har
 
 ## Native architecture
 
-Start the application with [run](../run) in the repository root. It starts the Rust desktop controller (`native-ui/target/release/katwalk-ui`) and C++ HUD producer (`cpp-native/bin/katwalk-overlay`). With `--gamepad` it also starts `katwalk-gamepad`. The launcher checks the ownership lock before spawning, sets KATWALK_OUTPUT_MODE to vr or gamepad, and stops the other children when one exits. On Ctrl+C it signals the desktop app with SIGINT and the other children with SIGTERM, then waits for shutdown. It does not start the standalone C++ daemon.
+Start the application with [run](../run) in the repository root. It starts the Rust desktop controller (`native-ui/target/release/katwalk-ui`), C++ HUD producer (`cpp-native/bin/katwalk-overlay`) and virtual gamepad adapter `katwalk-gamepad`. The launcher checks the ownership lock before spawning, sets `KATWALK_OUTPUT_MODE` to `auto` by default (or the explicit `vr`/`gamepad` override), and stops the other children when one exits. On Ctrl+C it signals the desktop app with SIGINT and the other children with SIGTERM, then waits for shutdown. It does not start the standalone C++ daemon.
+
+In automatic mode the Rust backend observes the identified game process. A game that maps OpenXR or OpenVR input selects VR. An identified title selects the virtual gamepad only when it is present in the gamepad compatibility catalogue (for example Overwatch 2 and Spyro Reignited Trilogy). A known VR title or an unverified unknown game keeps movement neutral on the VR route until it maps a VR input API; this prevents injected movement into arbitrary applications. Explicit `--vr` and `--gamepad` launcher overrides still force either route. With no game running, output stays on the neutral VR route. Switching routes publishes a neutral frame on the new route before motion resumes. The Game Library shows the active backend, selection reason and automatic binding status.
 
 ### Components
 
@@ -176,15 +178,120 @@ To register only this driver, run `./openvr-driver/install.sh`. To remove it, ru
 The root `./install-vr` installs both integrations and also requires the OpenXR
 layer to have been built.
 Registration does not load the driver into a running SteamVR instance. Restart
-SteamVR after saving/exiting games. The legacy binding maps joystick position
-and touch to the legacy left axis; a modern SteamVR Input title may require
-binding the treadmill joystick to its movement action once. SteamVR input
-merging depends on the game and its bindings. No private SteamVR binary hooks
-or controller replacement are used.
+SteamVR after saving/exiting games.
+
+### Automatic bindings and compatibility
+
+At desktop startup, while Steam library manifests change, and when a game
+starts, [automatic bindings](../native-ui/src/backend/bindings.rs) scan installed
+Steam game directories for SteamVR `actions.json` manifests and `.vrmanifest`
+action-manifest references. The process detector prioritizes a game's own
+executable, accepts Steam environment identity corroborated by its install path
+or Proton memory mappings, and rejects wrapper/helper processes. Equally strong
+candidates from multiple games intentionally select no game so routing stays
+neutral rather than guessing. Configured non-Steam games use the executable or,
+for known script/Wine loaders, the executable argument rather than arbitrary
+command-line text.
+
+The deterministic analyser prefers an unambiguous `vector2` movement action and
+falls back to a strongly named `vector1` scalar action only when no vector2
+movement candidate exists. It evaluates action set/name tokens and localization
+labels across languages, rejects hidden action sets, rotation/UI/teleport/raw
+input/steering actions, near-tied confidence candidates and multiple manifests,
+and treats a left or primary stick as a locomotion candidate while a right
+stick alone stays unbound. Manifest `minimum_required_version` is copied into
+the generated `action_manifest_version`. It writes an isolated
+binding such as `input/auto_steam_app_<appid>.json` and atomically updates a
+missing generator-owned `default_bindings` entry in
+`katwalk_treadmill_profile.json`. Existing default URLs, unrelated profile
+fields and user `steamvr.vrsettings` are never replaced; a leftover generated
+entry beside a user binding is removed. Unchanged content is
+not rewritten. When an installed game no longer qualifies, or a previously
+installed game disappears from the discovered libraries, only exact
+`auto_steam_app_<appid>.json` registrations and owned regular files are removed.
+Symlinks or non-owned files are left untouched and reported. Per-game write
+errors do not discard other game updates. The resource directory comes from
+`KATWALK_OPENVR_INPUT_DIR`, the source tree, or the external driver registered
+in `openvrpaths.vrpath` (which also covers packaged builds that do not contain
+the driver sources). Set `KATWALK_OPENVR_INPUT_DIR` to test against an isolated
+resource directory.
+
+Steam library discovery parses both legacy and modern `libraryfolders.vdf` and
+checks the usual Steam roots, including `~/.steam/root`, Flatpak and
+`$XDG_DATA_HOME/Steam`, so games in secondary libraries are found. Each game
+status starts with a compatibility tier such as `Automatically compatible`,
+`Profile compatible`, `Detected, unresolved`, `Unverified legacy fallback`
+or `Gamepad compatible`.
+
+SteamVR reads driver bindings when it starts; this tool does not restart it or
+alter its input cache. Registration can therefore be verified offline, while
+actual binding loading and movement still require a SteamVR restart and an
+in-game check.
+
+The built-in [compatibility catalogue](../native-ui/src/backend/compatibility.rs)
+provides gamepad support and known VR action mappings. VRChat uses
+`/actions/Global/in/Move` and Skyrim VR uses legacy left-axis movement. The
+Half-Life: Alyx entry targets `/actions/move/in/teleportturn` from Valve's
+frame-controller binding evidence; it has not been live-verified here. DOOM VFR
+uses the legacy mapping. Unknown games with an action manifest but no safe
+movement action receive no generated binding. Unknown games without a manifest
+receive an unverified legacy fallback and must be tested in game.
+
+To add compatibility data without code, place schema-versioned JSON in
+`~/.config/katwalk/compatibility/` or the packaged
+`input/compatibility/` resource directory. Later-loaded user files override
+earlier entries by appid. `KATWALK_COMPATIBILITY_DIR` selects one directory for
+development. Unknown fields, unsupported schema versions and invalid paths are
+rejected and logged; files must be non-writable owned regular files (or
+root-owned packaged files).
+
+```json
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "appid": "12345",
+      "name": "Community VR Game",
+      "gamepad": "unsupported",
+      "binding": {
+        "type": "explicit",
+        "action_set": "/actions/gameplay",
+        "action": "/actions/gameplay/in/Move"
+      },
+      "note": "Community-verified manifest action.",
+      "profile_revision": "2026-01",
+      "tested_build": "build 42"
+    }
+  ]
+}
+```
+
+`gamepad` is `supported`, `unsupported` or `unknown`. `binding.type` is
+`manifest`, `legacy`, `none` or `explicit` with `action_set` and `action`.
+`profile_revision` and `tested_build` are optional metadata. Community profiles
+are analyzed and validated, but remain unverified claims until the title is
+tested with the chosen runtime and build. No generated or community binding is
+a guarantee of compatibility; registration, SteamVR loading and actual in-game
+movement are separate checks.
+
+The compatibility layer does not identify game-specific action semantics through
+OpenXR (the API does not expose action names to the layer). Its heuristic accepts
+exact bound left-hand `thumbstick`, `trackpad` and `joystick` vector sources, or
+single-axis/scalar sources when the action is scalar, and rejects right-hand,
+conflicting or ambiguous paths. This preserves normal right-hand rotation and
+other controllers. If the same action is already driven through another
+integration, movement uses the longer vector rather than adding magnitudes, so
+duplicate delivery does not double movement or reverse on an equal-length tie.
+The remaining limitation is a title that intentionally binds locomotion to a
+different hand or an indistinguishable left-hand source; such a title needs
+game-specific testing and is not guaranteed by path detection.
 
 OpenXR games use the API layer, including OpenVR applications translated to
-OpenXR by compatible bridges. Use `./run --gamepad` for games that accept
-ordinary controller input; do not run a second sensor daemon.
+OpenXR by compatible bridges. The layer resolves bound interaction-profile
+paths rather than action names and accepts left-hand `thumbstick`, `trackpad`
+and `joystick` vector or scalar sources. Right-hand or ambiguous/conflicting
+sources are rejected, preserving the other hand's bindings. `./run --gamepad`
+or `./run --vr` forces a path. Do not run a second sensor daemon.
 
 Diagnostics: the Device page reports fresh acknowledgements from the runtime
 or virtual controller, not a guarantee of in-game avatar motion. The mock

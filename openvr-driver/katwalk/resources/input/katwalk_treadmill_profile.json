@@ -4,10 +4,32 @@
   "device_class": "TrackedDeviceClass_Controller",
   "resource_root": "katwalk",
   "driver_name": "katwalk",
-  "input_bindingui_mode": "controller_handed",
+  "input_bindingui_mode": "single_device",
+  "input_bindingui_right": {
+    "image": "{katwalk}/icons/treadmill.svg"
+  },
   "should_show_binding_errors": true,
   "legacy_binding": "{katwalk}/input/katwalk_legacy_bindings.json",
   "input_source": {
-    "/input/joystick": { "type": "joystick", "click": true, "touch": true, "order": 1 }
-  }
+    "/input/joystick": {
+      "type": "joystick",
+      "binding_image_point": [
+        196,
+        126
+      ],
+      "click": true,
+      "touch": true,
+      "order": 1
+    }
+  },
+  "default_bindings": [
+    {
+      "app_key": "steam.app.438100",
+      "binding_url": "vrchat_bindings.json"
+    },
+    {
+      "app_key": "steam.app.611670",
+      "binding_url": "skyrimvr_bindings.json"
+    }
+  ]
 }

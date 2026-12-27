@@ -1,0 +1,36 @@
+{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "steam.app.611670",
+  "bindings": {
+    "/actions/legacy": {
+      "chords": [],
+      "eyetracking": [],
+      "haptics": [],
+      "poses": [],
+      "skeleton": [],
+      "sources": [
+        {
+          "path": "/user/treadmill/input/joystick",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/legacy/in/left_axis0_value"
+            },
+            "touch": {
+              "output": "/actions/legacy/in/left_axis0_touch"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "category": "steamvr_input",
+  "controller_type": "katwalk_treadmill",
+  "description": "Treadmill movement for Skyrim VR",
+  "name": "KAT Walk default movement for Skyrim VR",
+  "options": {
+    "returnBindingsWithLeftHand": true
+  },
+  "simulated_actions": []
+}
