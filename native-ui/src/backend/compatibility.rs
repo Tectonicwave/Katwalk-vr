@@ -489,6 +489,24 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_tiers_have_clear_short_and_full_labels() {
+        for tier in CompatibilityTier::ALL {
+            assert!(!tier.label().is_empty());
+            assert!(!tier.short_label().is_empty());
+        }
+        assert!(
+            !CompatibilityTier::DetectedUnresolved
+                .label()
+                .contains("compatible")
+        );
+        assert!(
+            !CompatibilityTier::LegacyFallback
+                .label()
+                .contains("compatible")
+        );
+    }
+
+    #[test]
     fn parses_versioned_community_profile() {
         let profiles = parse_profile_file(valid_file()).unwrap();
         assert_eq!(profiles.len(), 1);
