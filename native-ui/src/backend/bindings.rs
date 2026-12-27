@@ -42,6 +42,24 @@ pub struct DiscoveredMovement {
     pub minimum_manifest_version: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredScalarPair {
+    pub action_set: String,
+    pub x_action: String,
+    pub y_action: String,
+    pub x_label: Option<String>,
+    pub y_label: Option<String>,
+    pub score: u32,
+    pub minimum_manifest_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MovementBinding {
+    Vector2(DiscoveredMovement),
+    Scalar(DiscoveredMovement),
+    ScalarPair(DiscoveredScalarPair),
+}
+
 #[derive(Clone, Debug)]
 pub struct BindingReport {
     input_dir: Option<PathBuf>,
@@ -49,9 +67,15 @@ pub struct BindingReport {
     tiers: HashMap<String, CompatibilityTier>,
     summary: Arc<str>,
     errors: Vec<String>,
+    generation: u64,
 }
 
 impl BindingReport {
+    fn next_generation() -> u64 {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn disabled(summary: impl Into<String>) -> Self {
         Self {
             input_dir: None,
@@ -59,7 +83,18 @@ impl BindingReport {
             tiers: HashMap::new(),
             summary: summary.into().into(),
             errors: Vec::new(),
+            generation: Self::next_generation(),
         }
+    }
+
+    /// Changes whenever a new binding scan replaces this report.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Compatibility tier per appid for the Game Library badges.
+    pub fn tiers(&self) -> HashMap<String, CompatibilityTier> {
+        self.tiers.clone()
     }
 
     fn set_status(&mut self, appid: String, tier: CompatibilityTier, detail: String) {
@@ -100,6 +135,7 @@ pub fn sync_installed(games: &[Game]) -> BindingReport {
             summary: "Automatic bindings unavailable: OpenVR input resource directory not found."
                 .into(),
             errors: vec!["OpenVR input resource directory was not found".into()],
+            generation: BindingReport::next_generation(),
         };
     };
 
@@ -197,6 +233,7 @@ pub fn sync_in_dir(input_dir: &Path, games: &[Game]) -> BindingReport {
         tiers: HashMap::new(),
         summary: Arc::from(""),
         errors: Vec::new(),
+        generation: BindingReport::next_generation(),
     };
     let lock_path = std::env::temp_dir().join(format!(
         "katwalk-automatic-bindings-{}.lock",
@@ -283,28 +320,40 @@ fn synchronize_locked(
         let generated_name = format!("auto_steam_app_{}.json", game.appid);
         let existing_urls = existing.get(&app_key).map(Vec::as_slice).unwrap_or(&[]);
         let has_generated_entry = existing_urls.iter().any(|url| url == &generated_name);
-        if existing_urls.iter().any(|url| url != &generated_name) {
+        let other_urls: Vec<&str> = existing_urls
+            .iter()
+            .filter(|url| *url != &generated_name)
+            .map(String::as_str)
+            .collect();
+        let has_other_entry = !other_urls.is_empty();
+        if let Some(user_url) = other_urls
+            .iter()
+            .find(|url| binding_is_treadmill(input_dir, url))
+        {
             preserved += 1;
             if has_generated_entry {
-                // A user binding wins, but a leftover generator-owned entry/file is stale.
+                // A user treadmill binding wins; a leftover generated entry/file is stale.
                 removable_entries.push((app_key.clone(), generated_name.clone()));
                 pending_file_removals.push((game.appid.clone(), generated_name.clone()));
                 removed += 1;
             }
             let detail = format!(
-                "{}: existing actions binding preserved ({}); user overrides still take priority.",
-                game.name,
-                existing_urls
-                    .iter()
-                    .find(|url| *url != &generated_name)
-                    .map_or("existing file", String::as_str)
+                "{}: existing treadmill binding preserved ({user_url}); user overrides still take priority.",
+                game.name
             );
             report.set_status(game.appid.clone(), CompatibilityTier::Profile, detail);
             continue;
         }
+        // Bindings for other controller types stay registered. The treadmill
+        // binding is added alongside them. SteamVR chooses bindings per
+        // controller type and uses the input with the greatest absolute value
+        // when the treadmill and a hand controller drive the same action.
+        if has_other_entry {
+            preserved += 1;
+        }
 
         let intent = binding_intent(game);
-        let (target, action_set, outputs, description, tier, manifest_version) = match intent {
+        let (target, action_set, sources, description, tier, manifest_version) = match intent {
             BindingIntent::Skip { status, tier } => {
                 unsupported += 1;
                 if has_generated_entry {
@@ -330,16 +379,11 @@ fn synchronize_locked(
                 }
                 continue;
             }
-            BindingIntent::Modern(movement) => {
-                let outputs = vec![("position".to_owned(), json!({ "output": movement.action }))];
-                (
-                    if movement.axis == MovementAxis::Vector1 {
-                        "automatic scalar SteamVR action binding"
-                    } else {
-                        "automatic SteamVR action binding"
-                    },
+            BindingIntent::Modern(binding) => match binding {
+                MovementBinding::Vector2(movement) => (
+                    "automatic SteamVR action binding",
                     movement.action_set,
-                    outputs,
+                    vec![BindingSource::single("position", movement.action)],
                     format!(
                         "Automatic treadmill {} movement for {}",
                         movement.axis.label(),
@@ -347,24 +391,47 @@ fn synchronize_locked(
                     ),
                     CompatibilityTier::Automatic,
                     movement.minimum_manifest_version,
-                )
-            }
+                ),
+                MovementBinding::Scalar(movement) => (
+                    "automatic scalar SteamVR action binding",
+                    movement.action_set,
+                    vec![BindingSource::single("position", movement.action)],
+                    format!(
+                        "Automatic treadmill {} movement for {}",
+                        movement.axis.label(),
+                        game.name
+                    ),
+                    CompatibilityTier::Automatic,
+                    movement.minimum_manifest_version,
+                ),
+                MovementBinding::ScalarPair(pair) => (
+                    "automatic paired scalar SteamVR action binding",
+                    pair.action_set,
+                    vec![
+                        BindingSource::single("position_x", pair.x_action),
+                        BindingSource::single("position_y", pair.y_action),
+                    ],
+                    format!(
+                        "Automatic treadmill paired scalar movement for {}",
+                        game.name
+                    ),
+                    CompatibilityTier::Automatic,
+                    pair.minimum_manifest_version,
+                ),
+            },
             BindingIntent::Explicit {
                 action_set,
                 action,
                 label,
                 minimum_manifest_version,
-            } => {
-                let outputs = vec![("position".to_owned(), json!({ "output": action }))];
-                (
-                    "catalogued SteamVR action binding",
-                    action_set,
-                    outputs,
-                    format!("Catalogued treadmill movement for {} ({label})", game.name),
-                    CompatibilityTier::Profile,
-                    minimum_manifest_version,
-                )
-            }
+            } => (
+                "catalogued SteamVR action binding",
+                action_set,
+                vec![BindingSource::single("position", action)],
+                format!("Catalogued treadmill movement for {} ({label})", game.name),
+                CompatibilityTier::Profile,
+                minimum_manifest_version,
+            ),
             BindingIntent::Legacy { catalogued } => {
                 let action = if catalogued {
                     "catalogued legacy left-axis SteamVR binding"
@@ -379,16 +446,18 @@ fn synchronize_locked(
                 (
                     action,
                     "/actions/legacy".to_owned(),
-                    vec![
-                        (
-                            "position".to_owned(),
-                            json!({ "output": "/actions/legacy/in/left_axis0_value" }),
-                        ),
-                        (
-                            "touch".to_owned(),
-                            json!({ "output": "/actions/legacy/in/left_axis0_touch" }),
-                        ),
-                    ],
+                    vec![BindingSource {
+                        inputs: vec![
+                            (
+                                "position".to_owned(),
+                                "/actions/legacy/in/left_axis0_value".to_owned(),
+                            ),
+                            (
+                                "touch".to_owned(),
+                                "/actions/legacy/in/left_axis0_touch".to_owned(),
+                            ),
+                        ],
+                    }],
                     description,
                     if catalogued {
                         CompatibilityTier::Profile
@@ -404,12 +473,12 @@ fn synchronize_locked(
         let document = binding_document(
             &app_key,
             &action_set,
-            &outputs,
+            &sources,
             &description,
             game.name.as_str(),
             manifest_version,
         );
-        let written = validate_binding_document(&document, &action_set, &outputs)
+        let written = validate_binding_document(&document, &action_set, &sources)
             .map_err(str::to_owned)
             .and_then(|()| serde_json::to_vec_pretty(&document).map_err(|error| error.to_string()))
             .and_then(|mut bytes| {
@@ -440,14 +509,21 @@ fn synchronize_locked(
                 "binding_url": generated_name,
             }));
         }
-        report.set_status(
-            game.appid.clone(),
-            tier,
+        let detail = if has_other_entry {
+            format!(
+                "{}: {} ({}) generated alongside existing binding(s) ({}); existing bindings were preserved.",
+                game.name,
+                target,
+                generated_name,
+                other_urls.join(", ")
+            )
+        } else {
             format!(
                 "{}: {} ({}) generated; existing user bindings still take priority.",
                 game.name, target, generated_name
-            ),
-        );
+            )
+        };
+        report.set_status(game.appid.clone(), tier, detail);
     }
 
     // Remove generator-owned registrations/files for games no longer present
@@ -536,8 +612,21 @@ fn synchronize_locked(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BindingSource {
+    inputs: Vec<(String, String)>,
+}
+
+impl BindingSource {
+    fn single(input: &str, action: String) -> Self {
+        Self {
+            inputs: vec![(input.to_owned(), action)],
+        }
+    }
+}
+
 enum BindingIntent {
-    Modern(DiscoveredMovement),
+    Modern(MovementBinding),
     Explicit {
         action_set: String,
         action: String,
@@ -596,11 +685,11 @@ fn binding_intent(game: &Game) -> BindingIntent {
     }
 
     match discover_manifest(game) {
-        ManifestLookup::Found(path) => match read_manifest_movement(&path) {
+        ManifestLookup::Found(path) => match read_manifest_binding(&path) {
             Ok(Some(movement)) => BindingIntent::Modern(movement),
             Ok(None) => BindingIntent::Skip {
                 status: format!(
-                    "{}: action manifest has no unambiguous movement vector2 or strong scalar action; no binding generated.",
+                    "{}: action manifest has no unambiguous movement vector2, scalar pair or strong scalar action; no binding generated.",
                     game.name
                 ),
                 tier: CompatibilityTier::DetectedUnresolved,
@@ -754,10 +843,20 @@ fn manifest_from_vrmanifest(path: &Path) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn read_manifest_movement(path: &Path) -> Result<Option<DiscoveredMovement>, String> {
+fn read_manifest_binding(path: &Path) -> Result<Option<MovementBinding>, String> {
     let bytes = read_regular(path, MAX_MANIFEST_BYTES).map_err(|error| error.to_string())?;
     let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-    analyze_actions_json(text).map_err(str::to_owned)
+    analyze_actions_binding(text).map_err(str::to_owned)
+}
+
+fn binding_is_treadmill(input_dir: &Path, url: &str) -> bool {
+    let Ok(bytes) = read_regular(&input_dir.join(url), MAX_PROFILE_BYTES) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    value.get("controller_type").and_then(Value::as_str) == Some("katwalk_treadmill")
 }
 
 fn read_manifest_minimum_version(path: &Path) -> Result<u32, String> {
@@ -810,7 +909,7 @@ struct Localization {
     labels: HashMap<String, Value>,
 }
 
-pub fn analyze_actions_json(text: &str) -> Result<Option<DiscoveredMovement>, &'static str> {
+pub fn analyze_actions_binding(text: &str) -> Result<Option<MovementBinding>, &'static str> {
     let manifest: ActionManifest =
         serde_json::from_str(text).map_err(|_| "invalid actions.json")?;
     let minimum_manifest_version =
@@ -891,12 +990,26 @@ pub fn analyze_actions_json(text: &str) -> Result<Option<DiscoveredMovement>, &'
         }
     }
 
-    // Prefer a genuine 2D stick. Only use a scalar action when there is no
-    // vector2 movement action and the scalar candidate is strongly named.
+    // Prefer a genuine 2D stick. Then use a complementary positive-X/positive-Y
+    // scalar pair such as Unreal's MoveRight/MoveForward axes. Only fall back
+    // to one scalar action when neither a vector2 action nor a pair exists.
     if let Some(movement) = select_movement(vector2, 70, 12) {
-        return Ok(Some(movement));
+        return Ok(Some(MovementBinding::Vector2(movement)));
     }
-    Ok(select_movement(vector1, 85, 12))
+    if let Some(pair) = select_scalar_pair(&vector1) {
+        return Ok(Some(MovementBinding::ScalarPair(pair)));
+    }
+    Ok(select_movement(vector1, 85, 12).map(MovementBinding::Scalar))
+}
+
+/// Single-action view kept for callers that only handle one movement action.
+pub fn analyze_actions_json(text: &str) -> Result<Option<DiscoveredMovement>, &'static str> {
+    Ok(match analyze_actions_binding(text)? {
+        Some(MovementBinding::Vector2(movement)) | Some(MovementBinding::Scalar(movement)) => {
+            Some(movement)
+        }
+        _ => None,
+    })
 }
 
 fn select_movement(
@@ -923,6 +1036,112 @@ fn select_movement(
     // Similar-scoring alternatives are ambiguous even when one is nominally
     // highest; reject them instead of guessing.
     (runner_up == 0 || best.score - runner_up >= margin).then_some(best)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairAxis {
+    Horizontal,
+    Vertical,
+}
+
+fn pair_axis(candidate: &DiscoveredMovement) -> Option<PairAxis> {
+    let mut words = tokens(
+        candidate
+            .action
+            .rsplit('/')
+            .next()
+            .unwrap_or(&candidate.action),
+    );
+    if let Some(label) = candidate.label.as_deref() {
+        words.extend(tokens(label));
+    }
+    // Left/backward names can invert positive stick axes, so do not pair them.
+    if words
+        .iter()
+        .any(|token| matches!(token.as_str(), "left" | "back" | "backward" | "backwards"))
+    {
+        return None;
+    }
+    let horizontal = words
+        .iter()
+        .any(|token| matches!(token.as_str(), "x" | "right"));
+    let vertical = words
+        .iter()
+        .any(|token| matches!(token.as_str(), "y" | "forward" | "fwd"));
+    match (horizontal, vertical) {
+        (true, false) => Some(PairAxis::Horizontal),
+        (false, true) => Some(PairAxis::Vertical),
+        _ => None,
+    }
+}
+
+fn pair_verb(candidate: &DiscoveredMovement) -> Option<String> {
+    let mut words = tokens(
+        candidate
+            .action
+            .rsplit('/')
+            .next()
+            .unwrap_or(&candidate.action),
+    );
+    if let Some(label) = candidate.label.as_deref() {
+        words.extend(tokens(label));
+    }
+    words
+        .into_iter()
+        .find(|token| movement_word(token) != (0, 0))
+}
+
+/// SteamVR supports scalar joystick inputs through `position_x` and `position_y`
+/// (as used by SteamVR's own OpenXR legacy bindings). A pair is accepted only
+/// when both names describe the same movement verb and positive X/Y directions
+/// in one action set, with a clear confidence margin over other pairs.
+fn select_scalar_pair(candidates: &[DiscoveredMovement]) -> Option<DiscoveredScalarPair> {
+    let mut pairs: Vec<(u32, &DiscoveredMovement, &DiscoveredMovement)> = Vec::new();
+    for x in candidates {
+        if pair_axis(x) != Some(PairAxis::Horizontal) {
+            continue;
+        }
+        let Some(x_verb) = pair_verb(x) else {
+            continue;
+        };
+        for y in candidates {
+            if x.action_set != y.action_set || x.action == y.action {
+                continue;
+            }
+            if pair_axis(y) != Some(PairAxis::Vertical) {
+                continue;
+            }
+            if pair_verb(y).as_deref() != Some(x_verb.as_str()) {
+                continue;
+            }
+            pairs.push((x.score.min(y.score), x, y));
+        }
+    }
+    let mut best: Option<(u32, &DiscoveredMovement, &DiscoveredMovement)> = None;
+    let mut runner_up = 0u32;
+    for pair in pairs {
+        match best {
+            Some(previous) if pair.0 > previous.0 => {
+                runner_up = runner_up.max(previous.0);
+                best = Some(pair);
+            }
+            Some(_) => runner_up = runner_up.max(pair.0),
+            None => best = Some(pair),
+        }
+    }
+    let (score, x, y) = best?;
+    if runner_up != 0 && score - runner_up < 12 {
+        return None;
+    }
+    Some(DiscoveredScalarPair {
+        action_set: x.action_set.clone(),
+        x_action: x.action.clone(),
+        y_action: y.action.clone(),
+        x_label: x.label.clone(),
+        y_label: y.label.clone(),
+        score,
+        minimum_manifest_version: x.minimum_manifest_version.max(y.minimum_manifest_version),
+    })
 }
 
 fn split_action_name(path: &str) -> Option<(&str, &str)> {
@@ -1121,12 +1340,26 @@ fn tokens(value: &str) -> Vec<String> {
 fn binding_document(
     app_key: &str,
     action_set: &str,
-    outputs: &[(String, Value)],
+    sources: &[BindingSource],
     description: &str,
     game_name: &str,
     action_manifest_version: u32,
 ) -> Value {
-    let inputs: serde_json::Map<String, Value> = outputs.iter().cloned().collect();
+    let sources: Vec<Value> = sources
+        .iter()
+        .map(|source| {
+            let inputs: serde_json::Map<String, Value> = source
+                .inputs
+                .iter()
+                .map(|(input, action)| (input.clone(), json!({ "output": action })))
+                .collect();
+            json!({
+                "path": "/user/treadmill/input/joystick",
+                "mode": "joystick",
+                "inputs": inputs,
+            })
+        })
+        .collect();
     let mut bindings = serde_json::Map::new();
     bindings.insert(
         action_set.to_owned(),
@@ -1136,11 +1369,7 @@ fn binding_document(
             "haptics": [],
             "poses": [],
             "skeleton": [],
-            "sources": [{
-                "path": "/user/treadmill/input/joystick",
-                "mode": "joystick",
-                "inputs": inputs,
-            }],
+            "sources": sources,
         }),
     );
     json!({
@@ -1157,10 +1386,22 @@ fn binding_document(
     })
 }
 
+/// Action names can contain spaces (Unreal emits names like `MoveForward axis`).
+fn valid_action_output_path(path: &str) -> bool {
+    !path.chars().any(char::is_control)
+        && path.len() <= 512
+        && path
+            .strip_prefix("/actions/")
+            .and_then(|tail| tail.split_once("/in/"))
+            .is_some_and(|(set, action)| {
+                !set.is_empty() && !set.contains(char::is_whitespace) && !action.trim().is_empty()
+            })
+}
+
 fn validate_binding_document(
     document: &Value,
     action_set: &str,
-    outputs: &[(String, Value)],
+    expected_sources: &[BindingSource],
 ) -> Result<(), &'static str> {
     if document
         .get("action_manifest_version")
@@ -1192,31 +1433,53 @@ fn validate_binding_document(
         ))
         .and_then(Value::as_array)
         .ok_or("missing input source")?;
-    let [source] = sources.as_slice() else {
-        return Err("expected exactly one treadmill input source");
-    };
-    if source.get("path").and_then(Value::as_str) != Some("/user/treadmill/input/joystick")
-        || source.get("mode").and_then(Value::as_str) != Some("joystick")
+    if sources.is_empty() {
+        return Err("missing input source");
+    }
+    let mut seen_inputs = HashSet::new();
+    let mut actual: Vec<(&str, &str)> = Vec::new();
+    for source in sources {
+        if source.get("path").and_then(Value::as_str) != Some("/user/treadmill/input/joystick")
+            || source.get("mode").and_then(Value::as_str) != Some("joystick")
+        {
+            return Err("wrong treadmill source path or mode");
+        }
+        let inputs = source
+            .get("inputs")
+            .and_then(Value::as_object)
+            .ok_or("missing source inputs")?;
+        if inputs.is_empty() {
+            return Err("empty source inputs");
+        }
+        for (name, binding) in inputs {
+            if !seen_inputs.insert(name.as_str()) {
+                return Err("duplicate source input");
+            }
+            let output = binding.get("output").and_then(Value::as_str);
+            if !output.is_some_and(valid_action_output_path) {
+                return Err("invalid action output path");
+            }
+            actual.push((name.as_str(), output.unwrap_or_default()));
+        }
+    }
+    let expected: Vec<(&str, &str)> = expected_sources
+        .iter()
+        .flat_map(|source| {
+            source
+                .inputs
+                .iter()
+                .map(|(input, action)| (input.as_str(), action.as_str()))
+        })
+        .collect();
+    let mut expected_inputs = HashSet::new();
+    if expected
+        .iter()
+        .any(|(input, _)| !expected_inputs.insert(*input))
     {
-        return Err("wrong treadmill source path or mode");
+        return Err("duplicate expected input");
     }
-    let inputs = source
-        .get("inputs")
-        .and_then(Value::as_object)
-        .ok_or("missing source inputs")?;
-    if inputs.len() != outputs.len() {
-        return Err("source input count mismatch");
-    }
-    for (name, binding) in outputs {
-        let output = binding.get("output").and_then(Value::as_str);
-        if !output.is_some_and(|path| {
-            path.starts_with("/actions/") && !path.contains(char::is_whitespace)
-        }) {
-            return Err("invalid action output path");
-        }
-        if inputs.get(name) != Some(binding) {
-            return Err("source input mapping mismatch");
-        }
+    if actual.len() != expected.len() || !expected.iter().all(|pair| actual.contains(pair)) {
+        return Err("source input mapping mismatch");
     }
     Ok(())
 }
@@ -1313,6 +1576,23 @@ mod tests {
         .unwrap();
     }
 
+    fn write_binding(directory: &Path, name: &str, controller_type: &str) {
+        fs::write(
+            directory.join(name),
+            serde_json::to_vec_pretty(&json!({
+                "action_manifest_version": 0,
+                "app_key": "steam.app.0",
+                "bindings": {},
+                "category": "steamvr_input",
+                "controller_type": controller_type,
+                "description": "test fixture",
+                "name": name,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     fn vrchat_manifest() -> &'static str {
         r#"{
             "actions": [
@@ -1402,6 +1682,14 @@ mod tests {
                 { "app_key": "steam.app.12345", "binding_url": "my_custom_binding.json" },
                 { "app_key": "steam.app.777", "binding_url": "uninstalled_user_binding.json" }
             ]),
+        );
+        write_binding(&resources, "vrchat_bindings.json", "katwalk_treadmill");
+        write_binding(&resources, "skyrimvr_bindings.json", "katwalk_treadmill");
+        write_binding(&resources, "my_custom_binding.json", "katwalk_treadmill");
+        write_binding(
+            &resources,
+            "uninstalled_user_binding.json",
+            "katwalk_treadmill",
         );
 
         let vrchat_root = root.join("VRChat");
@@ -1534,6 +1822,7 @@ mod tests {
             &resources,
             json!([{ "app_key": "steam.app.546560", "binding_url": "user_alyx.json" }]),
         );
+        write_binding(&resources, "user_alyx.json", "katwalk_treadmill");
         fs::remove_file(resources.join("auto_steam_app_546560.json")).unwrap();
         let preserved = sync_in_dir(&resources, &games);
         assert!(preserved.status_for(Some("546560")).contains("existing"));
@@ -1597,26 +1886,26 @@ mod tests {
 
     #[test]
     fn validates_generated_document_before_writing() {
-        let outputs = vec![(
-            "position".to_owned(),
-            json!({ "output": "/actions/Global/in/Move" }),
+        let sources = vec![BindingSource::single(
+            "position",
+            "/actions/Global/in/Move".to_owned(),
         )];
         let document = binding_document(
             "steam.app.1",
             "/actions/Global",
-            &outputs,
+            &sources,
             "test",
             "Test",
             0,
         );
-        assert!(validate_binding_document(&document, "/actions/Global", &outputs).is_ok());
+        assert!(validate_binding_document(&document, "/actions/Global", &sources).is_ok());
         let mut wrong = document.clone();
         wrong["controller_type"] = json!("vive_controller");
-        assert!(validate_binding_document(&wrong, "/actions/Global", &outputs).is_err());
+        assert!(validate_binding_document(&wrong, "/actions/Global", &sources).is_err());
         let mut wrong = document;
         wrong["bindings"]["/actions/Global"]["sources"][0]["path"] =
             json!("/user/hand/left/input/thumbstick");
-        assert!(validate_binding_document(&wrong, "/actions/Global", &outputs).is_err());
+        assert!(validate_binding_document(&wrong, "/actions/Global", &sources).is_err());
     }
 
     #[test]
@@ -2018,6 +2307,7 @@ mod tests {
         );
         let generated = resources.join("auto_steam_app_12345.json");
         fs::write(&generated, b"stale generated").unwrap();
+        write_binding(&resources, "my_binding.json", "katwalk_treadmill");
         fs::create_dir_all(root.join("Game")).unwrap();
 
         let report = sync_in_dir(&resources, &[game("12345", "Game", "Game", &root)]);
@@ -2035,5 +2325,205 @@ mod tests {
         assert!(report.status_for(Some("12345")).contains("existing"));
         assert!(report.status_for(Some("12345")).contains("removed"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn coexisting_non_treadmill_binding_is_preserved_and_treadmill_binding_added() {
+        let root = temp_root("coexist");
+        let resources = root.join("input");
+        fs::create_dir_all(&resources).unwrap();
+        write_profile(
+            &resources,
+            json!([
+                { "app_key": "steam.app.12345", "binding_url": "custom_index.json" }
+            ]),
+        );
+        let custom_bytes = br#"{ "controller_type": "knuckles", "custom": [1, 2, 3] }"#;
+        fs::write(resources.join("custom_index.json"), custom_bytes).unwrap();
+        fs::create_dir_all(root.join("Game/cfg")).unwrap();
+        fs::write(root.join("Game/cfg/actions.json"), vrchat_manifest()).unwrap();
+        let games = vec![game("12345", "Game", "Game", &root)];
+
+        let report = sync_in_dir(&resources, &games);
+        assert!(report.errors().is_empty(), "{:?}", report.errors());
+        assert_eq!(
+            report.tier_for(Some("12345")),
+            Some(CompatibilityTier::Automatic)
+        );
+        let status = report.status_for(Some("12345"));
+        assert!(status.contains("existing"), "{status}");
+        assert!(status.contains("preserved"), "{status}");
+        assert_eq!(
+            fs::read(resources.join("custom_index.json")).unwrap(),
+            custom_bytes
+        );
+        let generated: Value =
+            serde_json::from_slice(&fs::read(resources.join("auto_steam_app_12345.json")).unwrap())
+                .unwrap();
+        assert_eq!(generated["controller_type"], "katwalk_treadmill");
+        assert_eq!(
+            generated["bindings"]["/actions/Global"]["sources"][0]["inputs"]["position"]["output"],
+            "/actions/Global/in/Move"
+        );
+
+        let profile: Value =
+            serde_json::from_slice(&fs::read(resources.join(PROFILE_FILE)).unwrap()).unwrap();
+        let urls: Vec<&str> = profile["default_bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["app_key"] == "steam.app.12345")
+            .filter_map(|entry| entry["binding_url"].as_str())
+            .collect();
+        assert_eq!(urls, ["custom_index.json", "auto_steam_app_12345.json"]);
+
+        let second = sync_in_dir(&resources, &games);
+        assert!(second.errors().is_empty(), "{:?}", second.errors());
+        assert!(second.summary.contains("0 generated/updated"));
+        let profile_again: Value =
+            serde_json::from_slice(&fs::read(resources.join(PROFILE_FILE)).unwrap()).unwrap();
+        assert_eq!(profile_again, profile);
+        assert_eq!(
+            fs::read(resources.join("custom_index.json")).unwrap(),
+            custom_bytes
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn paired_unreal_scalar_actions_generate_scalar_joystick_binding() {
+        let root = temp_root("unreal-pair");
+        let resources = root.join("input");
+        fs::create_dir_all(&resources).unwrap();
+        write_profile(&resources, json!([]));
+        let manifest = r#"{
+            "actions": [
+                { "name": "/actions/main/in/MoveForward axis", "type": "vector1" },
+                { "name": "/actions/main/in/MoveRight axis", "type": "vector1" },
+                { "name": "/actions/main/in/WalkForward axis", "type": "vector1" },
+                { "name": "/actions/main/in/WalkRight axis", "type": "vector1" },
+                { "name": "/actions/main/in/Thumbstick_L_Y axis", "type": "vector1" },
+                { "name": "/actions/main/in/Thumbstick_R_Y axis", "type": "vector1" },
+                { "name": "/actions/main/in/pinch axis", "type": "vector1" },
+                { "name": "/actions/main/in/Turn axis", "type": "vector1" }
+            ],
+            "action_sets": [{ "name": "/actions/main", "usage": "leftright" }]
+        }"#;
+        fs::create_dir_all(root.join("UnrealGame/cfg")).unwrap();
+        fs::write(root.join("UnrealGame/cfg/actions.json"), manifest).unwrap();
+        let games = vec![game("77777", "Unreal Game", "UnrealGame", &root)];
+
+        let report = sync_in_dir(&resources, &games);
+        assert!(report.errors().is_empty(), "{:?}", report.errors());
+        assert_eq!(
+            report.tier_for(Some("77777")),
+            Some(CompatibilityTier::Automatic)
+        );
+        let status = report.status_for(Some("77777"));
+        assert!(status.contains("paired scalar"), "{status}");
+        let generated: Value =
+            serde_json::from_slice(&fs::read(resources.join("auto_steam_app_77777.json")).unwrap())
+                .unwrap();
+        let sources = generated["bindings"]["/actions/main"]["sources"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sources.len(), 2);
+        for source in sources {
+            assert_eq!(source["path"], "/user/treadmill/input/joystick");
+            assert_eq!(source["mode"], "joystick");
+        }
+        assert_eq!(
+            sources[0]["inputs"]["position_x"]["output"],
+            "/actions/main/in/MoveRight axis"
+        );
+        assert_eq!(
+            sources[1]["inputs"]["position_y"]["output"],
+            "/actions/main/in/MoveForward axis"
+        );
+        let expected = vec![
+            BindingSource::single("position_x", "/actions/main/in/MoveRight axis".to_owned()),
+            BindingSource::single("position_y", "/actions/main/in/MoveForward axis".to_owned()),
+        ];
+        assert!(validate_binding_document(&generated, "/actions/main", &expected).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scalar_pairs_reject_inverting_or_ambiguous_actions() {
+        let binding = |actions: &str| {
+            analyze_actions_binding(&format!(
+                r#"{{ "actions": [{actions}], "action_sets": [{{ "name": "/actions/main", "usage": "leftright" }}] }}"#
+            ))
+            .unwrap()
+        };
+        let vector1 = |path: &str| format!(r#"{{ "name": "{path}", "type": "vector1" }}"#);
+
+        // Left/backward actions can invert positive stick axes and are never
+        // chosen for a pair, even when a positive pair is also present.
+        let accepted = binding(&format!(
+            "{}, {}, {}",
+            vector1("/actions/main/in/MoveRight axis"),
+            vector1("/actions/main/in/MoveLeft axis"),
+            vector1("/actions/main/in/MoveForward axis")
+        ));
+        match accepted {
+            Some(MovementBinding::ScalarPair(pair)) => {
+                assert_eq!(pair.x_action, "/actions/main/in/MoveRight axis");
+                assert_eq!(pair.y_action, "/actions/main/in/MoveForward axis");
+            }
+            other => panic!("expected positive pair, got {other:?}"),
+        }
+        let accepted = binding(&format!(
+            "{}, {}, {}",
+            vector1("/actions/main/in/MoveRight axis"),
+            vector1("/actions/main/in/MoveForward axis"),
+            vector1("/actions/main/in/MoveBack axis")
+        ));
+        match accepted {
+            Some(MovementBinding::ScalarPair(pair)) => {
+                assert_eq!(pair.x_action, "/actions/main/in/MoveRight axis");
+                assert_eq!(pair.y_action, "/actions/main/in/MoveForward axis");
+            }
+            other => panic!("expected positive pair, got {other:?}"),
+        }
+        // An inverting axis alone is not paired.
+        let rejection = binding(&format!(
+            "{}, {}",
+            vector1("/actions/main/in/MoveLeft axis"),
+            vector1("/actions/main/in/MoveForward axis")
+        ));
+        assert!(!matches!(rejection, Some(MovementBinding::ScalarPair(_))));
+
+        // Different verbs (Move vs Walk) are not paired.
+        let rejection = binding(&format!(
+            "{}, {}",
+            vector1("/actions/main/in/MoveRight axis"),
+            vector1("/actions/main/in/WalkForward axis")
+        ));
+        assert!(!matches!(rejection, Some(MovementBinding::ScalarPair(_))));
+
+        // Equal-confidence alternatives are ambiguous, not guessed.
+        let rejection = binding(&format!(
+            "{}, {}, {}, {}",
+            vector1("/actions/main/in/MoveRight axis"),
+            vector1("/actions/main/in/MoveRightAlt axis"),
+            vector1("/actions/main/in/MoveForward axis"),
+            vector1("/actions/main/in/MoveForwardAlt axis")
+        ));
+        assert!(!matches!(rejection, Some(MovementBinding::ScalarPair(_))));
+
+        // A clear pair wins, and axis-suffix names work for scalar actions.
+        let accepted = binding(&format!(
+            "{}, {}",
+            vector1("/actions/main/in/Move_X"),
+            vector1("/actions/main/in/Move_Y")
+        ));
+        match accepted {
+            Some(MovementBinding::ScalarPair(pair)) => {
+                assert_eq!(pair.x_action, "/actions/main/in/Move_X");
+                assert_eq!(pair.y_action, "/actions/main/in/Move_Y");
+            }
+            other => panic!("expected scalar pair, got {other:?}"),
+        }
     }
 }

@@ -44,6 +44,14 @@ pub enum CompatibilityTier {
 }
 
 impl CompatibilityTier {
+    pub const ALL: [Self; 5] = [
+        Self::Automatic,
+        Self::Profile,
+        Self::DetectedUnresolved,
+        Self::LegacyFallback,
+        Self::Gamepad,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Automatic => "Automatically compatible",
@@ -51,6 +59,18 @@ impl CompatibilityTier {
             Self::DetectedUnresolved => "Detected, unresolved",
             Self::LegacyFallback => "Unverified legacy fallback",
             Self::Gamepad => "Gamepad compatible",
+        }
+    }
+
+    /// Compact label for library rows. The full label is shown in tooltips
+    /// and in the Movement output card.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Auto",
+            Self::Profile => "Profile",
+            Self::DetectedUnresolved => "Needs setup",
+            Self::LegacyFallback => "Legacy fallback",
+            Self::Gamepad => "Gamepad",
         }
     }
 }
@@ -375,12 +395,26 @@ fn parse_profile_file(text: &str) -> Result<Vec<ExternalProfile>, String> {
             return Err(format!("invalid tested_build for appid {}", profile.appid));
         }
         if let ExternalBinding::Explicit { action_set, action } = &profile.binding {
-            let valid_path = |path: &str| {
+            let valid_set = |path: &str| {
                 path.starts_with("/actions/")
                     && path.len() <= 256
                     && !path.contains(char::is_whitespace)
             };
-            if !valid_path(action_set) || !valid_path(action) || !action.contains("/in/") {
+            // Action names can contain spaces (Unreal emits `MoveForward axis`).
+            let valid_action = |path: &str| {
+                path.starts_with("/actions/")
+                    && path.len() <= 512
+                    && !path.chars().any(char::is_control)
+                    && path
+                        .strip_prefix("/actions/")
+                        .and_then(|tail| tail.split_once("/in/"))
+                        .is_some_and(|(set, name)| {
+                            !set.is_empty()
+                                && !set.contains(char::is_whitespace)
+                                && !name.trim().is_empty()
+                        })
+            };
+            if !valid_set(action_set) || !valid_action(action) {
                 return Err(format!(
                     "explicit binding needs valid /actions/.../in/... paths for appid {}",
                     profile.appid
