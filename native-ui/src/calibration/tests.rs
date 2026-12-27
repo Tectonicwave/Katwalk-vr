@@ -20,10 +20,10 @@ fn replay_responsive_on_recorded_movement() {
             ..base.clone()
         };
         let mut model = Model::default();
-        let mut counts = [0usize; 7];
-        let mut sums = [0.0; 7];
-        let mut maximum: [f64; 7] = [0.0; 7];
-        let mut clipped = [0usize; 7];
+        let mut counts = [0usize; STAGE_COUNT];
+        let mut sums = [0.0; STAGE_COUNT];
+        let mut maximum: [f64; STAGE_COUNT] = [0.0; STAGE_COUNT];
+        let mut clipped = [0usize; STAGE_COUNT];
         let mut final_active = None;
         let mut final_motion = None;
 
@@ -85,7 +85,8 @@ fn replay_walk_stability() {
             ..base.clone()
         };
         let mut model = Model::default();
-        let mut stats: [Vec<(f64, f64, f64, f64)>; 7] = std::array::from_fn(|_| Vec::new());
+        let mut stats: [Vec<(f64, f64, f64, f64)>; STAGE_COUNT] =
+            std::array::from_fn(|_| Vec::new());
         let mut previous: Option<(usize, f64, f64)> = None;
 
         for r in &run.samples {
@@ -353,7 +354,7 @@ fn compare_paired_steering_and_turning() {
             ..base.clone()
         };
         let mut model = Model::default();
-        let mut real: [Vec<(f64, f64, f64)>; 7] = std::array::from_fn(|_| Vec::new());
+        let mut real: [Vec<(f64, f64, f64)>; STAGE_COUNT] = std::array::from_fn(|_| Vec::new());
 
         for r in &run.samples {
             model.update_with_direction_response(&r.sample, &p, policy);
@@ -622,7 +623,10 @@ fn varied_gait_direction_and_turning_scenarios() {
         let b = stats[1][g];
 
         assert!((b[6] - a[6]).abs() < 1e-6, "fine sensitivity changed");
-        assert!((b[8] - a[8]).abs() < 0.001, "straight pace changed");
+        assert!(
+            (b[8] - a[8]).abs() <= 1e-5 * a[8].max(1.0),
+            "straight pace changed"
+        );
         assert!(b[4] / b[5] < a[4] / a[5], "turn correction not effective");
         assert!(
             (b[0] / b[1]).sqrt() < (a[0] / a[1]).sqrt(),
@@ -888,7 +892,7 @@ fn sweep_direction_response() {
     };
     let real_eval = |policy: DirectionResponse| {
         let mut model = Model::default();
-        let mut data: [[Vec<(f64, f64, f64)>; 7]; 2] =
+        let mut data: [[Vec<(f64, f64, f64)>; STAGE_COUNT]; 2] =
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
 
         for r in &real.samples {
@@ -903,7 +907,7 @@ fn sweep_direction_response() {
             data[half][r.stage].push((x.hypot(y), x.abs(), x.atan2(y).to_degrees().abs()));
         }
 
-        let result: [[[f64; 3]; 7]; 2] = std::array::from_fn(|h| {
+        let result: [[[f64; 3]; STAGE_COUNT]; 2] = std::array::from_fn(|h| {
             std::array::from_fn(|i| {
                 let a = &data[h][i];
                 let n = a.len().max(1) as f64;
@@ -920,7 +924,7 @@ fn sweep_direction_response() {
     };
     let baseline = DirectionResponse::BASELINE;
     let real_base = real_eval(baseline);
-    let real_ok = |v: &[[[f64; 3]; 7]; 2], half: usize| {
+    let real_ok = |v: &[[[f64; 3]; STAGE_COUNT]; 2], half: usize| {
         (1..6).all(|i| {
             (v[half][i][0] - real_base[half][i][0]).abs() <= 0.002
                 && v[half][i][1] <= real_base[half][i][1] + 0.002
@@ -1214,13 +1218,14 @@ fn shoe_steering_preserves_better_existing_correction() {
             10.0f64
         }
         .to_radians();
+        let travel = prompt_direction(r.stage, r.second).to_radians() - angle;
         for (x, y) in [&mut r.sample.left, &mut r.sample.right]
             .into_iter()
             .flatten()
         {
-            let magnitude = f64::from(*y) * 3.0;
-            *x = (magnitude * angle.sin()).round() as i16;
-            *y = (magnitude * angle.cos()).round() as i16;
+            let magnitude = f64::from(*x).hypot(f64::from(*y)) * 3.0;
+            *x = -(magnitude * travel.sin()).round() as i16;
+            *y = (magnitude * travel.cos()).round() as i16;
         }
     }
     let base = Params {
@@ -1295,16 +1300,22 @@ fn personal_shoe_steering_calibration_varied_gaits() {
             preparation: 0,
             samples: Vec::new(),
             rejected_samples: Vec::new(),
-            rejected: [Rejected::default(); 7],
+            rejected: [Rejected::default(); STAGE_COUNT],
             fault: None,
+            version: 2,
+            available: [true; STAGE_COUNT],
         };
         let mut elapsed = 0.0;
 
-        for (stage, info) in STAGES.iter().enumerate() {
+        for (stage, info) in CAPTURE_ORDER.into_iter().map(|s| (s, &STAGES[s])) {
             for i in 0..(info.seconds as f64 * hz) as usize {
                 let t = i as f64 / hz;
-                let pace = [0., 650., 1500., 1500., 2350., 3650., 0.][stage] * amp;
-                let freq = base_freq * [1., 0.8, 1., 1., 1.2, 1.45, 1.][stage];
+                let pace = [
+                    0., 650., 1500., 1500., 2350., 3650., 0., 650., 1500., 1500., 1500., 4200.,
+                ][stage]
+                    * amp;
+                let freq =
+                    base_freq * [1., 0.8, 1., 1., 1.2, 1.45, 1., 0.8, 1., 1., 1., 1.5][stage];
                 let body = if stage == TURN {
                     45.0f64 * (t * 0.7).sin()
                 } else {
@@ -1579,9 +1590,9 @@ fn simulate_pace_candidates() {
         |raw: f64, knee: f64| crate::runtime::movement::pace_to_stick(raw * 5.0, 2.0 - knee);
     let eval = |p: &Params, knee: f64| {
         let mut m = Model::default();
-        let mut sum = [[0.; 7]; 2];
-        let mut sq = [[0.; 7]; 2];
-        let mut n = [[0usize; 7]; 2];
+        let mut sum = [[0.; STAGE_COUNT]; 2];
+        let mut sq = [[0.; STAGE_COUNT]; 2];
+        let mut n = [[0usize; STAGE_COUNT]; 2];
         let mut sat = [0usize; 2];
         let mut total = [0usize; 2];
         let mut stop = 0.;
@@ -1614,9 +1625,9 @@ fn simulate_pace_candidates() {
             }
         }
 
-        let mean: [[f64; 7]; 2] =
+        let mean: [[f64; STAGE_COUNT]; 2] =
             std::array::from_fn(|h| std::array::from_fn(|i| sum[h][i] / n[h][i].max(1) as f64));
-        let sd: [[f64; 7]; 2] = std::array::from_fn(|h| {
+        let sd: [[f64; STAGE_COUNT]; 2] = std::array::from_fn(|h| {
             std::array::from_fn(|i| {
                 (sq[h][i] / n[h][i].max(1) as f64 - mean[h][i].powi(2))
                     .max(0.)
@@ -1701,21 +1712,30 @@ fn synthetic(same_pace: bool, rotate: bool) -> Run {
     let mut t = 0.0;
     let mut samples = Vec::new();
 
-    for (i, s) in STAGES.iter().enumerate() {
+    for i in CAPTURE_ORDER {
+        let s = &STAGES[i];
         for n in 0..s.seconds * 50 {
             let sec = n as f64 / 50.0;
             let y = match i {
                 STILL | STOP => 0,
-                FINE => 75,
-                WALK | TURN => 200,
+                FINE | SHUFFLE => 75,
+                WALK | TURN | DIAGONAL | CIRCLE | REVERSE => 200,
                 BRISK => 325,
-                _ => {
+                RUN => {
                     if same_pace {
                         325
                     } else {
                         450
                     }
                 }
+                SPRINT => {
+                    if same_pace {
+                        325
+                    } else {
+                        540
+                    }
+                }
+                _ => 200,
             };
             let ang = if i == TURN && rotate {
                 (sec * 1.2).sin() * 0.55
@@ -1749,8 +1769,10 @@ fn synthetic(same_pace: bool, rotate: bool) -> Run {
         preparation: 15,
         samples,
         rejected_samples: Vec::new(),
-        rejected: [Rejected::default(); 7],
+        rejected: [Rejected::default(); STAGE_COUNT],
         fault: None,
+        version: 2,
+        available: [true; STAGE_COUNT],
     }
 }
 
@@ -1758,6 +1780,7 @@ fn synthetic(same_pace: bool, rotate: bool) -> Run {
 fn good_capture_fits_relative_paces() {
     let fit = fit(&synthetic(false, true), &Params::default()).unwrap();
 
+    assert_eq!(fit.params.deadzone, Params::default().deadzone);
     assert!(fit.levels[1] < fit.levels[2] && fit.levels[4] < fit.levels[5]);
     assert!(fit.params.sprint_threshold > fit.levels[4] as f32 * 5.0);
 }
@@ -1821,7 +1844,7 @@ fn replay_walking_haptics_on_recorded_sensor_data() {
 
     let mut out = Vec::new();
     let mut h = WalkingHaptics::new("2F37", &mut out, run.start);
-    let mut counts = [0usize; 7];
+    let mut counts = [0usize; STAGE_COUNT];
     let mut last_start = None;
     let mut last_off = None;
     let mut last_motion = None;
@@ -2053,7 +2076,7 @@ fn recording_round_trip_preserves_values_and_fit() {
     assert_eq!(saved.samples.len(), run.samples.len());
     assert_eq!(saved.rejected_samples.len(), 1);
     assert!(!saved.rejected_samples[0].fresh_left);
-    assert_eq!(saved.stages[3], "Walk and turn");
+    assert_eq!(saved.stages[3], STAGES[CAPTURE_ORDER[3]].name);
 
     let (restored, restored_base) = saved.into_run().unwrap();
     let actual = fit(&restored, &restored_base).unwrap();
@@ -2160,10 +2183,35 @@ fn recorded_contacts_follow_live_model_and_survive_serialization() {
 #[test]
 fn selected_candidate_meets_training_sprint_duty() {
     let run = synthetic(false, true);
-    let (candidate, _) = select_pace_candidate(&run.samples, &Params::default(), [5.0, 15.0, 20.0]);
+    let (candidate, _) = select_pace_candidate(&run.samples, &Params::default(), [5.0, 20.0]);
     let candidate = candidate.expect("separable synthetic gait");
     let (walk, run) = sprint_duty(&candidate.replay, false);
     assert!(walk <= MAX_WALK_SPRINT_DUTY && run >= MIN_RUN_SPRINT_DUTY);
+}
+
+#[test]
+fn held_out_samples_do_not_change_fitted_parameters() {
+    let base = Params::default();
+    let original = synthetic(false, true);
+    let fitted = fit(&original, &base).expect("synthetic capture fits");
+
+    // Scale every held-out shoe vector by 1.05. The training half is untouched
+    // and the held-out gates still pass, so the selected parameters must not
+    // change at all.
+    let mut changed = synthetic(false, true);
+    for r in &mut changed.samples {
+        if r.second >= STAGES[r.stage].seconds as f64 / 2.0 {
+            for (x, y) in [&mut r.sample.left, &mut r.sample.right]
+                .into_iter()
+                .flatten()
+            {
+                *x = (f64::from(*x) * 1.05).round() as i16;
+                *y = (f64::from(*y) * 1.05).round() as i16;
+            }
+        }
+    }
+    let refitted = fit(&changed, &base).expect("perturbed held-out capture fits");
+    assert_eq!(fitted.params, refitted.params);
 }
 
 #[test]
@@ -2180,7 +2228,22 @@ fn learned_training_reconstruction_excludes_every_held_sample() {
         }
     }
     let after = combined::training_traces(&changed.samples);
-    assert_eq!(original.len(), 3);
+    // Eight gait/load stresses plus uniform -6% and +6% shoe gain stresses.
+    assert_eq!(original.len(), 10);
+    // The stall training trace includes a receiver stall long enough to age the
+    // rolling pace window, so sensor-loss robustness is exercised during fit.
+    let stall_trace = &original[6];
+    let max_gap = stall_trace
+        .windows(2)
+        .map(|pair| {
+            pair[1]
+                .sample
+                .time
+                .saturating_duration_since(pair[0].sample.time)
+                .as_secs_f64()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(max_gap > 0.15, "stall trace max gap {max_gap:.3}");
     for (a, b) in original.iter().zip(&after) {
         assert_eq!(a.len(), b.len());
         for (x, y) in a.iter().zip(b) {
@@ -2297,4 +2360,221 @@ fn saved_capture_rejects_invalid_base_and_symlink() {
     assert!(load_saved(&path).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
     run.mark_cancelled();
+}
+
+#[test]
+fn calibration_can_recover_fine_slides_hidden_by_a_large_manual_deadzone() {
+    // A high game-specific floor rejects the 75-count fine/shuffle prompts
+    // even when the sensors report zero noise throughout stillness.
+    let base = Params {
+        deadzone: 90.,
+        accuracy: 0.4,
+        accel_up: 0.45,
+        accel_down: 0.7,
+        ..Params::default()
+    };
+    let run = synthetic(false, true);
+    let result = fit(&run, &base).unwrap();
+    assert!(result.params.deadzone < 75.);
+    assert!(result.levels[FINE] >= 0.03 && result.levels[SHUFFLE] >= 0.03);
+    assert_eq!(result.params.accuracy, base.accuracy);
+    assert_eq!(result.params.accel_up, base.accel_up);
+    assert_eq!(result.params.accel_down, base.accel_down);
+    assert!(result.stop_response_seconds <= MAX_STOP_RESPONSE_SECONDS);
+}
+
+#[test]
+fn backward_prompt_does_not_penalize_correct_reverse_travel() {
+    let mut run = synthetic(false, false);
+    run.samples
+        .retain(|r| r.stage == REVERSE && (1.0..2.9).contains(&r.second));
+    for r in &mut run.samples {
+        r.sample.left = Some((0, -200));
+        r.sample.right = Some((0, -200));
+    }
+    let p = Params {
+        pace_model: 1.,
+        heading_mode: 1.,
+        ..Params::default()
+    };
+    let m = evaluate_shoe_steering(&run.samples, &p, [[0.; 2]; 2], [0.; 2])[0][REVERSE];
+    assert!(m.speed > 0.05 && m.angle_rmse < 1e-6 && m.lateral < 1e-6);
+}
+
+#[test]
+fn sprint_envelope_uses_live_decision_speed_on_alternating_slides() {
+    let mut run = synthetic(false, true);
+    let params = Params {
+        pace_model: 1.,
+        ..Params::default()
+    };
+    for r in &mut run.samples {
+        if r.stage == BRISK && r.second % 0.4 < 0.2 {
+            r.sample.left = Some((0, 900));
+        }
+    }
+    let replayed = replay(&run.samples, &params);
+    let mut model = Model::default();
+    let mut distinct = false;
+    let mut measured = Vec::new();
+    for row in &run.samples {
+        model.update_at(&row.sample_for(&params), &params);
+        if row.stage == BRISK && (1.0..STAGES[BRISK].seconds as f64 / 2.).contains(&row.second) {
+            let speed = model.manual_sprint_speed();
+            distinct |= (model.out_speed - speed).abs() > 0.01;
+            measured.push(speed);
+        }
+    }
+    assert!(distinct);
+    assert_eq!(replayed.train[BRISK].speed, measured);
+}
+
+#[test]
+fn cue_reaction_time_does_not_bias_pace_loss() {
+    let mut run = synthetic(false, true);
+    let p = Params::default();
+    let immediate = replay(&run.samples, &p);
+    for r in &mut run.samples {
+        if r.stage == STOP && r.second < 2.0 {
+            r.sample.left = Some((0, 450));
+            r.sample.right = Some((0, 450));
+        }
+    }
+    let delayed = replay(&run.samples, &p);
+    assert_ne!(immediate.train[STOP].stick, delayed.train[STOP].stick);
+    assert_eq!(loss(&immediate), loss(&delayed));
+    assert!(stop_response(&run.samples, &p, 5.).unwrap() <= MAX_STOP_RESPONSE_SECONDS);
+}
+
+#[test]
+fn direction_report_lists_each_failed_stage() {
+    let mut run = synthetic(false, true);
+    for row in &mut run.samples {
+        if matches!(row.stage, TURN | CIRCLE) {
+            row.sample.left = Some((300, 200));
+            row.sample.right = Some((300, 200));
+        }
+    }
+    let reason = forward_direction_check(&run.samples, &Params::default()).unwrap_err();
+    for stage in [TURN, CIRCLE] {
+        assert!(reason.contains(STAGES[stage].name), "{reason}");
+    }
+}
+
+#[test]
+fn guided_run_keeps_transition_samples_and_full_measurement_windows() {
+    let source = synthetic(false, true);
+    let mut capture = Capture::default();
+    capture.begin(0);
+    let start = capture.run.as_ref().unwrap().start;
+    let mut ms = 0;
+    for stage in CAPTURE_ORDER {
+        let rows: Vec<_> = source.samples.iter().filter(|r| r.stage == stage).collect();
+        for tick in 0..guided_stage_seconds(stage) * 50 {
+            let lead = lead_seconds(stage, 3) * 50;
+            let mut s = rows[tick.saturating_sub(lead) as usize].sample;
+            if tick < lead {
+                // A delayed reaction to the spoken cue is recorded in full.
+                s.left = Some((0, 0));
+                s.right = Some((0, 0));
+            }
+            s.time = start + Duration::from_millis(ms);
+            assert!(capture.observe(s, [true, true]));
+            ms += 20;
+        }
+    }
+    let run = capture.run.unwrap();
+    assert_eq!(ms, guided_duration() * 1000);
+    assert_eq!(run.phase(Duration::from_millis(ms)).0, Phase::Done);
+    let p = Params::default();
+    let (saved, _) = run.snapshot(&p).into_run().unwrap();
+    assert!(validate_capture(&saved).is_ok());
+    let traces = combined::training_traces(&saved.samples);
+    assert!(
+        traces[0]
+            .windows(2)
+            .all(|w| w[0].sample.time < w[1].sample.time)
+    );
+    for stage in [BRISK, RUN] {
+        for data in [&saved.samples, &traces[0]] {
+            assert_eq!(
+                data.iter()
+                    .filter(|r| r.stage == stage && r.second < 0.)
+                    .count(),
+                100
+            );
+            assert_eq!(
+                data.iter()
+                    .filter(|r| r.stage == stage && r.second >= 0.)
+                    .count(),
+                500
+            );
+        }
+    }
+    assert!(fit(&saved, &p).is_ok());
+    let mut wrong = run.snapshot(&p);
+    wrong.version = 2;
+    assert!(wrong.into_run().is_err());
+}
+
+#[test]
+fn sprint_ranking_distinguishes_pulses_at_equal_duty() {
+    let mut r = replay(&[], &Params::default());
+    r.train[BRISK].sprint = vec![false, true, true, false, false];
+    r.train[RUN].sprint = vec![false, true, true, true, false];
+    let duty = sprint_duty(&r, false);
+    assert_eq!(training_sprint_edges(&r), 2);
+    r.train[BRISK].sprint = vec![false, true, false, true, false];
+    r.train[RUN].sprint = vec![true, false, true, false, true];
+    assert_eq!(sprint_duty(&r, false), duty);
+    assert_eq!(training_sprint_edges(&r), 4);
+}
+
+#[test]
+fn steering_requires_consistent_training_benefit_and_survives_writeback() {
+    let mut run = synthetic(false, true);
+    let mut p = Params::default();
+    select_steering(&combined::training_traces(&run.samples), &mut p);
+    assert_eq!(p.paired_steering, 0.0);
+    for r in &mut run.samples {
+        if matches!(r.stage, WALK | TURN) {
+            let left = ((r.second * 4.) as usize).is_multiple_of(2);
+            r.sample.left = left.then_some((-160, 950));
+            r.sample.right = (!left).then_some((160, 950));
+            r.gait_contact = Some([left, !left]);
+        }
+    }
+    select_steering(&combined::training_traces(&run.samples), &mut p);
+    assert_eq!(p.paired_steering, 1.0);
+    assert_eq!(combined::without_learned(&p).paired_steering, 1.0);
+    assert_eq!(effective_candidate(&Params::default(), &p).unwrap(), p);
+}
+
+#[test]
+#[ignore = "requires a labelled training capture and independent local recordings"]
+fn cross_session_steering_and_sprint() {
+    let source = std::env::var_os("KATWALK_REPLAY_CAPTURE").unwrap();
+    let fit = replay_file(Path::new(&source)).unwrap();
+    let targets = std::env::var_os("KATWALK_VALIDATION_CAPTURES").unwrap();
+    for path in std::env::split_paths(&targets) {
+        assert_ne!(
+            path.canonicalize().unwrap(),
+            Path::new(&source).canonicalize().unwrap()
+        );
+        let (run, base) = load_saved(&path).unwrap();
+        validate_capture(&run).unwrap();
+        for p in [&base, &fit.params] {
+            let r = replay(&run.samples, p);
+            for i in MOVEMENT_STAGES {
+                let part = &r.held[i];
+                let duty = part.sprint.iter().filter(|&&on| on).count() as f64 / part.frames as f64;
+                let p90 = quantile(part.direction.iter().map(|a| a.abs()).collect(), 0.90);
+                eprintln!(
+                    "CROSS {} paired={} stage={i} p90={p90:.2} duty={duty:.4}",
+                    path.display(),
+                    p.paired_steering
+                );
+            }
+        }
+    }
 }

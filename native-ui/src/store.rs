@@ -159,6 +159,7 @@ pub struct Params {
     pub sprint_classifier_release: f32,
     pub sprint_classifier_delay: f32,
     pub sprint_classifier_floor: f32,
+    pub sprint_entry_peak: f32,
     pub sprint_speed_mid: f32,
     pub sprint_speed_scale: f32,
     pub sprint_speed_direction: f32,
@@ -223,6 +224,7 @@ impl Default for Params {
             sprint_classifier_release: 0.0,
             sprint_classifier_delay: 0.0,
             sprint_classifier_floor: 0.0,
+            sprint_entry_peak: 0.0,
             sprint_speed_mid: 0.0,
             sprint_speed_scale: 1.0,
             sprint_speed_direction: 1.0,
@@ -339,6 +341,7 @@ impl Params {
         sprint_classifier_release,
         sprint_classifier_delay,
         sprint_classifier_floor,
+        sprint_entry_peak,
         sprint_speed_mid,
         sprint_speed_scale,
         sprint_speed_direction,
@@ -369,8 +372,9 @@ impl Params {
             || !matches!(self.sprint_classifier_enabled, 0.0 | 1.0)
             || !range(self.sprint_reference_scale, 0.0, 20.0)
             || !range(self.sprint_classifier_cut, -2.0, 2.0)
-            || !range(self.sprint_classifier_release, 0.0, 0.05)
-            || !range(self.sprint_classifier_delay, 0.0, 0.1)
+            || !range(self.sprint_classifier_release, 0.0, 0.5)
+            || !range(self.sprint_classifier_delay, 0.0, 0.5)
+            || !range(self.sprint_entry_peak, 0.0, 10000.0)
             || !range(self.sprint_classifier_floor, 0.0, 10000.0)
         {
             return false;
@@ -407,7 +411,10 @@ impl Params {
                 && matches!(direction, -1.0 | 1.0)
                 && range(weight, 0.0, 2.0)
         }) && (self.sprint_classifier_enabled == 0.0
-            || (self.sprint_speed_weight > 0.0
+            || ((self.sprint_speed_weight > 0.0
+                || self.sprint_cadence_weight > 0.0
+                || self.sprint_contact_weight > 0.0
+                || self.sprint_stride_weight > 0.0)
                 && (self.sprint_reference_scale > 0.0 || self.pace_cadence_weight == 0.0)))
     }
 
@@ -916,6 +923,11 @@ mod calibrated_model_tests {
         }
         let mut p = fitted();
         p.sprint_speed_weight = 0.0;
+        p.sprint_contact_weight = 1.0;
+        assert!(p.valid_calibration_model());
+        p.sprint_cadence_weight = 0.0;
+        p.sprint_contact_weight = 0.0;
+        p.sprint_stride_weight = 0.0;
         assert!(!p.valid_calibration_model());
         p = fitted();
         p.sprint_reference_scale = 0.0;

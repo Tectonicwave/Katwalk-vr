@@ -5,7 +5,9 @@ use crate::store::Params;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+mod heading;
 pub mod sprint_classifier;
+use heading::HeadingSwayEstimator;
 use sprint_classifier::{Classifier, ClassifierState, FeaturePoint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,23 +80,101 @@ struct FootDirection {
 
 const MOTION_RESET_GAP: Duration = Duration::from_millis(250);
 const BILATERAL_ACTIVITY_WINDOW: Duration = Duration::from_millis(350);
-const GAIT_MOTION_EXPIRY: Duration = Duration::from_millis(230);
-const GAIT_PEAK_WINDOW: Duration = Duration::from_millis(400);
-const TURN_RATE_WINDOW: Duration = Duration::from_millis(500);
+/// Shared quiet-input hold used by every movement mode. A short interval
+/// without usable shoe slide is normal between stride pushes; it is held so
+/// the existing pace estimator does not see a fake zero. Values are derived
+/// from the supplied captures: non-planted stride gaps have p99 ~284 ms and
+/// reach ~330 ms, and stops with both shoes planted are shorter (~180 ms).
+const QUIET_HOLD_NORMAL: Duration = Duration::from_millis(330);
+const QUIET_HOLD_PLANTED: Duration = Duration::from_millis(150);
+/// When a sprint's stride evidence has already dropped below its release
+/// threshold, the following quiet interval is a slowdown/stop, not a stride
+/// gap. Normal run stride gaps measured at most ~122 ms (p99) without contact
+/// loss, so this retains a margin while keeping the stop within the 170 ms
+/// response gate.
+const QUIET_HOLD_STALE_SPRINT: Duration = Duration::from_millis(160);
+/// Reset the gait episode (cadence/peaks/direction evidence) only after this
+/// full quiet interval, after any stop has already released.
+const GAIT_MOTION_EXPIRY: Duration = Duration::from_millis(450);
+/// Stride-window fallback when contact cadence is not yet established.
+const GAIT_TROUGH_WINDOW_SECONDS: f64 = 0.55;
+/// Maximum *retained* optical amplitude across a transfer, before speed
+/// scaling. At the Skyrim scale (0.72), this corresponds to 36% stick.
+/// Larger values in replay held more running speed into fine steps.
+const TRANSFER_RETENTION_MAX: f64 = 2.5;
+/// Peak envelope spans more than one slow stride cycle so a normal trough
+/// cannot expire the previous peak and look like a pace release.
+const GAIT_PEAK_WINDOW: Duration = Duration::from_millis(800);
+/// A sustained new pace must exceed the recent peak envelope by this factor
+/// before the fast attack replaces steady stride smoothing. This is above the
+/// measured slow harness load swing so loading alone does not look like a pace change.
+const GAIT_NEW_PACE_RATIO: f64 = 1.20;
+/// After a new-pace trigger, follow the new pace long enough for the energy
+/// estimate to converge instead of latching back to steady smoothing as soon
+/// as the speed filter reaches three quarters of an instantaneous stride peak.
+const GAIT_NEW_PACE_ATTACK: Duration = Duration::from_millis(450);
+const TURN_RATE_WINDOW: Duration = Duration::from_millis(800);
 const TURN_RATE_MIN_SECONDS: f64 = 0.5;
 const REVERSAL_ANGLE_DEGREES: f64 = 90.0;
 const SPRINT_ENGAGE_TIME: Duration = Duration::from_millis(200);
+/// An active sprint survives a brief one-shoe stale report, within the same
+/// bound the calibrated classifier uses. A receiver stall of a few frames is
+/// not a stop and must not flicker sprint off and re-engage after 200 ms.
+const SPRINT_STALE_HOLD: Duration = Duration::from_millis(250);
 pub const SPRINT_RELEASE_RATIO: f64 = 0.95;
 // A short release grace handles marginal stride troughs, not genuine slowing.
 // Entry and the calibrated classifier's independently fitted timing are unchanged.
 const SPRINT_RELEASE_GRACE: Duration = Duration::from_millis(70);
 const SPRINT_HARD_RELEASE_RATIO: f64 = 0.90;
+/// Fast release path for genuine slowdowns. The stride/step windows keep
+/// sprint engagement stable but lag a real reduction in pace; this filtered
+/// raw pace must stay well below the sprint threshold before it overrides
+/// them, so stride troughs and short slips cannot release a sprint.
+const SPRINT_FAST_RELEASE_RATIO: f64 = 0.80;
+const SPRINT_FAST_RELEASE_GRACE: Duration = Duration::from_millis(160);
+const SPRINT_FAST_DECAY_TAU: f64 = 0.14;
+/// A sustained fall from this sprint episode's own pace peak is also a
+/// genuine slowdown, even when the reduced pace is still above the absolute
+/// entry threshold (for example running down to brisk walking).
+/// The slower aggregate must also confirm the slowdown. Fast-only troughs
+/// during real running flicker; a genuine slowdown lowers both estimates.
+const SPRINT_FAST_SLOW_CONFIRM_RATIO: f64 = 0.65;
+const SPRINT_PEAK_DROP_RATIO: f64 = 0.50;
+const SPRINT_PEAK_DROP_SLOW_RATIO: f64 = 0.65;
+/// Only use the peak-relative release for a genuine sprint/running peak,
+/// not a marginal walking false positive hovering near the entry threshold.
+const SPRINT_PEAK_DROP_MIN_RATIO: f64 = 1.20;
+const SPRINT_PEAK_DROP_GRACE: Duration = Duration::from_millis(360);
+/// A quiet gap uses the short running hold only when the faster decay
+/// estimate is well below the slower aggregate at the last usable motion:
+/// that is genuine deceleration into a slowdown, not a steady running stride
+/// gap or sensor dropout (whose fast/slow ratio stays near or above one).
+const SPRINT_QUIET_DECEL_RATIO: f64 = 0.85;
+/// Deceleration into a running stop still carries meaningful pace at the last
+/// motion. A tiny residual slide after a long low-speed transfer must keep
+/// the normal walking hold.
+const SPRINT_QUIET_MIN_PACE_RATIO: f64 = 0.05;
+/// A quiet interval this soon after sprinting uses the shorter running hold.
+const SPRINT_RECENT_QUIET_WINDOW: Duration = Duration::from_millis(700);
 const WEAK_UNCORROBORATED_TURN_TAU: f64 = 0.09;
+/// Steering response is independent of the fitted speed acceleration so pace
+/// calibration cannot change turn/precision direction dynamics.
+const DIRECTION_RESPONSE_TAU: f64 = 0.05;
 
 const PAIR_WINDOW: Duration = Duration::from_millis(700);
 const PAIR_DIRECTION_LIMIT: f64 = 45.0;
+/// Persistent left/right shoe angular offset at which paired averaging is
+/// used at full weight. Smaller offsets blend toward the current measured
+/// direction so that symmetric shoes do not inherit stale turn lag.
+const PAIR_FULL_BIAS: f64 = 8.0;
+/// Slow adaptation of the measured left/right shoe offset. Turns add a
+/// short-lived differential that cancels over a few seconds; per-shoe yaw
+/// bias is persistent.
+const PAIR_BIAS_TAU: f64 = 3.0;
+/// Body turn rate above which shoe asymmetry is not learned.
+const PAIR_TURN_RATE_LIMIT: f64 = 25.0;
 
-pub(super) fn quaternion_heading(quaternion: [f64; 4]) -> f64 {
+pub(crate) fn quaternion_heading(quaternion: [f64; 4]) -> f64 {
     let [w, x, y, z] = quaternion;
     let norm = w * w + x * x + y * y + z * z;
     let pitch_test = x * w - y * z;
@@ -156,8 +236,11 @@ fn update_foot_direction(
     .abs()
         >= PAIR_DIRECTION_LIMIT
     {
-        *previous = Some(observed_direction);
-
+        // A weak slip as a foot lifts should not replace its entire
+        // stance direction. A strong pivot still replaces it immediately.
+        if magnitude >= previous_direction.weight * 0.5 {
+            *previous = Some(observed_direction);
+        }
         return;
     }
     let gain = -(-elapsed_seconds / 0.045).exp_m1();
@@ -201,28 +284,62 @@ fn gait_yaw_weight(angle: f64) -> f64 {
     1.0 - direction_blend * direction_blend * (3.0 - 2.0 * direction_blend)
 }
 
+struct PairContext<'a> {
+    biases: [[f32; 2]; 2],
+    forward_weight: f64,
+    bias: &'a mut Option<f64>,
+    elapsed_seconds: f64,
+    turning: bool,
+}
+
 fn paired_direction(
     feet: &[Option<FootDirection>; 2],
     now: Instant,
     measured_direction: f64,
     previous_direction: f64,
-    biases: [[f32; 2]; 2],
-    forward_weight: f64,
+    context: &mut PairContext,
 ) -> Option<f64> {
     let left = feet[0].filter(|v| now.saturating_duration_since(v.at) <= PAIR_WINDOW)?;
     let right = feet[1].filter(|v| now.saturating_duration_since(v.at) <= PAIR_WINDOW)?;
-    let (left_x, left_y) = correct_shoe_yaw(left.x, left.y, left.weight, biases[0], forward_weight);
-    let (right_x, right_y) =
-        correct_shoe_yaw(right.x, right.y, right.weight, biases[1], forward_weight);
+    let (left_x, left_y) = correct_shoe_yaw(
+        left.x,
+        left.y,
+        left.weight,
+        context.biases[0],
+        context.forward_weight,
+    );
+    let (right_x, right_y) = correct_shoe_yaw(
+        right.x,
+        right.y,
+        right.weight,
+        context.biases[1],
+        context.forward_weight,
+    );
 
-    if angle_delta(
+    let separation = angle_delta(
         left_x.atan2(left_y).to_degrees(),
         right_x.atan2(right_y).to_degrees(),
-    )
-    .abs()
-        >= PAIR_DIRECTION_LIMIT
+    );
+    if separation.abs() >= PAIR_DIRECTION_LIMIT
         || angle_delta(measured_direction, previous_direction).abs() >= PAIR_DIRECTION_LIMIT
     {
+        return None;
+    }
+    let weight = if let Some(previous) = *context.bias {
+        // A sustained turn adds a differential shoe angle. Learn the
+        // persistent per-shoe offset only during straight gait.
+        if !context.turning {
+            let alpha = -(-context.elapsed_seconds.max(0.0) / PAIR_BIAS_TAU).exp_m1();
+            *context.bias = Some(previous + alpha * angle_delta(separation, previous));
+        }
+        (previous.abs() / PAIR_FULL_BIAS).clamp(0.0, 1.0)
+    } else if context.turning {
+        0.0
+    } else {
+        *context.bias = Some(separation);
+        (separation.abs() / PAIR_FULL_BIAS).clamp(0.0, 1.0)
+    };
+    if weight <= 0.02 {
         return None;
     }
     let left_magnitude = left_x.hypot(left_y);
@@ -232,11 +349,17 @@ fn paired_direction(
         return None;
     }
 
-    Some(
-        (left_x / left_magnitude + right_x / right_magnitude)
-            .atan2(left_y / left_magnitude + right_y / right_magnitude)
-            .to_degrees(),
-    )
+    // Equal unit averaging cancels opposing left/right shoe yaw biases.
+    // Weak or stale samples are excluded by motion reliability gates before
+    // they can contribute here.
+    let left_unit_x = left_x / left_magnitude;
+    let left_unit_y = left_y / left_magnitude;
+    let right_unit_x = right_x / right_magnitude;
+    let right_unit_y = right_y / right_magnitude;
+    let average = (left_unit_x + right_unit_x)
+        .atan2(left_unit_y + right_unit_y)
+        .to_degrees();
+    Some(measured_direction + weight * angle_delta(average, measured_direction))
 }
 
 fn turn_pace_factor(rate: f64, reduction: f64) -> f64 {
@@ -265,20 +388,27 @@ impl DirectionResponse {
         weak_bilateral: false,
     };
     pub const ACTIVE: Self = Self {
-        start_deg: 10.0,
+        start_deg: 8.0,
         fast_factor: 0.15,
         corroborated_only: true,
         #[cfg(test)]
         weak_bilateral: false,
     };
 
+    /// Angle at which steering reaches the full fast-turn gain. Medium deliberate
+    /// turns (tight-space pivots) sit below the old 70 deg saturation and only ever
+    /// received a partial boost; saturating earlier makes them respond without
+    /// touching the sub-`start_deg` straight-walk noise floor.
+    pub const TURN_BOOST_FULL_DEGREES: f64 = 45.0;
+
     fn time_factor(self, delta: f64, paired: bool) -> f64 {
         if self.corroborated_only && !paired {
             return 1.0;
         }
 
-        let direction_blend =
-            ((delta.abs() - self.start_deg) / (70.0 - self.start_deg)).clamp(0.0, 1.0);
+        let direction_blend = ((delta.abs() - self.start_deg)
+            / (Self::TURN_BOOST_FULL_DEGREES - self.start_deg))
+            .clamp(0.0, 1.0);
         1.0 + (self.fast_factor - 1.0)
             * direction_blend
             * direction_blend
@@ -289,15 +419,38 @@ impl DirectionResponse {
 // Keep the calibrated timing stream independent from legacy cadence telemetry.
 // Its equations are the same as the tested estimator, with explicit reset on
 // stop or missing shoe freshness.
+/// A real foot landing follows at least this much continuous swing. Brief
+/// pressure-report drops (about 20-60 ms) happen during double support while
+/// the shoe never leaves the surface; they must not look like new steps and
+/// corrupt the cadence used to tell walking from running.
+const MIN_SWING_FOR_LANDING: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 struct CadenceState {
     hz: f64,
+    instant_hz: f64,
+    interval: f64,
+    pending_interval: f64,
+    pending_count: u8,
     last_step: Option<Instant>,
     last_foot: Option<bool>,
     prev_l: bool,
     prev_r: bool,
+    off_since: [Option<Instant>; 2],
 }
 impl CadenceState {
+    fn update_swing(&mut self, now: Instant, side: usize, grounded: bool, previous: bool) {
+        if grounded {
+            if previous {
+                // Still grounded: not swinging.
+                self.off_since[side] = None;
+            }
+        } else if previous || self.off_since[side].is_none() {
+            // First observation of this swing, or a new swing after stance.
+            self.off_since[side] = Some(now);
+        }
+    }
+
     fn update(
         &mut self,
         now: Instant,
@@ -306,13 +459,45 @@ impl CadenceState {
         legacy_steps: f64,
         reject_short_interval: bool,
     ) {
-        let landed_foot = if left_grounded && !self.prev_l {
-            Some(true)
+        let previous = [self.prev_l, self.prev_r];
+        self.update_swing(now, 0, left_grounded, previous[0]);
+        self.update_swing(now, 1, right_grounded, previous[1]);
+        // A genuine landing needs an observed swing first. The initial report
+        // has no history and is treated as a landing to establish step order.
+        let swing_long_enough = |i: usize, previous: bool| {
+            previous
+                || self.off_since[i].is_none_or(|start| {
+                    now.saturating_duration_since(start) >= MIN_SWING_FOR_LANDING
+                })
+        };
+        // A simultaneous false-to-true transition follows a both-off report
+        // gap; it is not an alternating step and must not corrupt foot order.
+        let both_landed = left_grounded && !self.prev_l && right_grounded && !self.prev_r;
+        let landed_foot = if both_landed {
+            // Both shoes can report landing together when a fast stride or
+            // contact-report gap coalesces the edges. The gait still
+            // alternates; treat it as the next expected foot only when that
+            // foot actually completed a long enough observed swing. A receiver
+            // stall that coalesces unrelated contact edges must not manufacture
+            // an extra high-rate step.
+            self.last_foot.map(|foot| !foot).filter(|&foot| {
+                let side = usize::from(!foot);
+                swing_long_enough(side, previous[side])
+            })
+        } else if left_grounded && !self.prev_l {
+            swing_long_enough(0, previous[0]).then_some(true)
         } else if right_grounded && !self.prev_r {
-            Some(false)
+            swing_long_enough(1, previous[1]).then_some(false)
         } else {
             None
         };
+        // Clear the swing clock for the foot that just landed.
+        if left_grounded {
+            self.off_since[0] = None;
+        }
+        if right_grounded {
+            self.off_since[1] = None;
+        }
         self.prev_l = left_grounded;
         self.prev_r = right_grounded;
         if let Some(foot) = landed_foot
@@ -320,12 +505,68 @@ impl CadenceState {
         {
             if let Some(last) = self.last_step {
                 let step_interval = now.saturating_duration_since(last).as_secs_f64();
-                if step_interval > 0.15 {
-                    self.hz += 0.5 * (4.0f64.min(1.0 / step_interval) - self.hz);
-                } else if reject_short_interval {
+                if step_interval <= 0.15 && reject_short_interval {
                     // A rejected contact edge must not consume the next valid
                     // alternating step or advance the cadence evidence clock.
                     return;
+                }
+                // A plausible step updates the cadence estimate. A double-time
+                // gap from one missed landing is consumed by the step clock but
+                // cannot halve the cadence estimate, and the next normal step
+                // resynchronizes without locking the estimator.
+                let plausible = step_interval > 0.15 && step_interval <= 0.85;
+                let consistent = self.interval <= 0.0
+                    || (step_interval >= self.interval * 0.72
+                        && step_interval <= self.interval * 1.35);
+                let mut accept = plausible && consistent;
+                if plausible && !consistent {
+                    // One missed or doubled landing must not lock the cadence
+                    // estimator at the old half/double rate. Count consecutive
+                    // mutually similar intervals at the new pace and resync.
+                    // Faster pace needs two steps; a slower pace needs three so
+                    // every other missed landing cannot halve cadence at once.
+                    let similar = self.pending_interval > 0.0
+                        && step_interval >= self.pending_interval * 0.72
+                        && step_interval <= self.pending_interval * 1.35;
+                    self.pending_count = if similar {
+                        self.pending_count.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    self.pending_interval = step_interval;
+                    // Two consecutive steps at a new mutually consistent
+                    // interval are enough to resynchronize in either
+                    // direction. A single missed or doubled landing is
+                    // followed by a step at the old interval, which resets the
+                    // candidate without ever moving the estimate.
+                    if self.pending_count >= 2 {
+                        self.interval = step_interval;
+                        self.pending_interval = 0.0;
+                        self.pending_count = 0;
+                        accept = true;
+                    }
+                } else if plausible {
+                    self.pending_interval = 0.0;
+                    self.pending_count = 0;
+                }
+                if accept {
+                    if self.interval > 0.0 && consistent {
+                        self.interval = 0.5 * self.interval + 0.5 * step_interval;
+                    } else {
+                        self.interval = step_interval;
+                    }
+                    // Instant cadence follows the newest accepted interval so
+                    // a real pace change is visible after one step instead of
+                    // waiting for the smoothed interval to converge.
+                    let instant = 4.0f64.min(1.0 / step_interval);
+                    self.instant_hz = instant;
+                    if self.hz > 0.0 {
+                        self.hz += 0.65 * (instant - self.hz);
+                    } else {
+                        // The first clean alternating step gives a full cadence
+                        // estimate; starting from half rate made phase drift.
+                        self.hz = instant;
+                    }
                 }
             }
             self.last_step = Some(now);
@@ -336,14 +577,81 @@ impl CadenceState {
             .is_none_or(|last| now.saturating_duration_since(last).as_secs_f64() > 1.5)
         {
             self.hz *= 0.9_f64.powf(legacy_steps);
+            self.instant_hz = 0.0;
+            self.last_step = None;
+            self.last_foot = None;
+        }
+    }
+    fn phase_hz(&self, now: Instant) -> f64 {
+        // Use the smoothed cadence: the instant interval jitters with report
+        // timing and packet loss, which makes the sway phase drift.
+        let _ = now;
+        self.hz
+    }
+    /// A stale or missing shoe frame is not a stop. Keep cadence history across
+    /// short stale gaps and require sustained loss before clearing it.
+    fn stale(&mut self, now: Instant, left_grounded: bool, right_grounded: bool) {
+        let previous = [self.prev_l, self.prev_r];
+        self.update_swing(now, 0, left_grounded, previous[0]);
+        self.update_swing(now, 1, right_grounded, previous[1]);
+        if left_grounded {
+            self.off_since[0] = None;
+        }
+        if right_grounded {
+            self.off_since[1] = None;
+        }
+        self.prev_l = left_grounded;
+        self.prev_r = right_grounded;
+        if self
+            .last_step
+            .is_some_and(|last| now.saturating_duration_since(last).as_secs_f64() > 0.85)
+        {
             self.last_step = None;
             self.last_foot = None;
         }
     }
     fn end_episode(&mut self) {
         self.hz = 0.0;
+        self.instant_hz = 0.0;
+        self.interval = 0.0;
+        self.pending_interval = 0.0;
+        self.pending_count = 0;
         self.last_step = None;
         self.last_foot = None;
+        self.off_since = [None, None];
+    }
+}
+
+#[derive(Default)]
+struct SlideWindow {
+    samples: VecDeque<(Instant, f64)>,
+    area: f64,
+}
+impl SlideWindow {
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.area = 0.;
+    }
+    fn push(&mut self, now: Instant, input: f64, period: f64) -> f64 {
+        if let Some(&(at, last)) = self.samples.back() {
+            self.area += last * now.saturating_duration_since(at).as_secs_f64();
+        }
+        self.samples.push_back((now, input));
+        let edge = now - Duration::from_secs_f64(period);
+        while self.samples.len() > 1 && self.samples[1].0 <= edge {
+            let (at, x) = self.samples.pop_front().unwrap();
+            self.area -= x * self.samples[0]
+                .0
+                .saturating_duration_since(at)
+                .as_secs_f64();
+        }
+        let (at, x) = self.samples[0];
+        let elapsed = now.saturating_duration_since(at.max(edge)).as_secs_f64();
+        if elapsed > 0.0 {
+            (self.area - x * edge.saturating_duration_since(at).as_secs_f64()).max(0.) / elapsed
+        } else {
+            input
+        }
     }
 }
 
@@ -357,9 +665,14 @@ pub struct Model {
     move_offset: f64,
     amp: f64,
     energy: f64,
+    slide: SlideWindow,
+    short: SlideWindow,
     gait_peaks: VecDeque<(Instant, f64)>,
     foot_directions: [Option<FootDirection>; 2],
+    pair_bias: Option<f64>,
+    last_turn_rate: f64,
     heading_window: VecDeque<(Instant, f64)>,
+    heading_sway: HeadingSwayEstimator,
     last_coarse_motion: Option<Instant>,
     last_active_l: Option<Instant>,
     last_active_r: Option<Instant>,
@@ -369,20 +682,62 @@ pub struct Model {
     weak_alternations: u8,
     #[cfg(test)]
     weak_prev_active: [bool; 2],
+    /// Diagnostic: last apply_directional_gain triple (output_direction_offset,
+    /// movement_angle_deg, turn_factor). Not part of the game API.
+    debug_direction_gain: (f64, f64, f64),
     last_update: Option<Instant>,
     last_motion: Option<Instant>,
+    last_usable_motion: Option<Instant>,
+    planted_since: Option<Instant>,
+    quiet_planted: bool,
+    quiet_stopped: bool,
+    quiet_sprint_stale: bool,
+    quiet_latch_pending: bool,
+    quiet_sensor_gap: bool,
+    quiet_amp: f64,
     gait_mode: bool,
     responsive_mode: bool,
     sprint_since: Option<Instant>,
     sprint_below_since: Option<Instant>,
+    /// Fast attack and slower release for raw shoe pulses. The manual
+    /// decision below checks both the last step and the complete stride.
+    sprint_speed: Option<(Instant, f64)>,
+    sprint_stride: SlideWindow,
+    sprint_step: SlideWindow,
+    sprint_decision: Option<f64>,
+    sprint_fast_speed: Option<(Instant, f64)>,
+    sprint_stale_since: Option<Instant>,
+    sprint_reversed: bool,
+    last_raw_sprint_speed: f64,
+    sprint_fast_low_since: Option<Instant>,
+    sprint_release_peak: Option<f64>,
+    sprint_peak_low_since: Option<Instant>,
+    last_sprint: Option<Instant>,
+    /// Rolling median of recent raw pace used by the sprint classifier. A
+    /// median over about half a second rejects stride-phase peaks and sensor
+    /// outliers without holding onto an old peak when pace drops.
+    sprint_window: VecDeque<(Instant, f64)>,
+    sprint_values: Vec<f64>,
+    sprint_peak: Option<f64>,
     sprint_inhibited: bool,
+    sprint_sensor_stale: bool,
     pub(super) cadence: f64,
     contact_score: Option<f64>,
     stride_start: [Option<Instant>; 2],
-    stride_integral: [f64; 2],
-    stride_prev: [f64; 2],
+    stride_integral: [[f64; 2]; 2],
+    stride_prev: [[f64; 2]; 2],
     stride_complete: [Option<(Instant, f64)>; 2],
+    /// Recent completed step displacements. Kept across brief stale reports
+    /// so a receiver stall does not remove the classifier's stride feature.
+    stride_history: VecDeque<(Instant, f64)>,
     stride_score: Option<f64>,
+    gait_pace_ready: bool,
+    gait_fast_since: Option<Instant>,
+    gait_low_since: Option<Instant>,
+    bilateral_hold: Option<(Instant, f64)>,
+    /// True when unequal left/right contact has confirmed alternating gait in
+    /// the current movement episode.
+    contact_alternation: bool,
     pub fit_optical: f64,
     pub fit_cadence: f64,
     legacy_cadence: CadenceState,
@@ -433,12 +788,18 @@ impl Model {
         let (cal_heading, cal_hmd, recenter_seq) =
             (self.cal_heading, self.cal_hmd, self.recenter_seq);
         let mut gait_peaks = std::mem::take(&mut self.gait_peaks);
+        let mut slide = std::mem::take(&mut self.slide);
+        slide.clear();
         let mut heading_window = std::mem::take(&mut self.heading_window);
+        let mut heading_sway = std::mem::take(&mut self.heading_sway);
         gait_peaks.clear();
         heading_window.clear();
+        heading_sway.reset();
         *self = Self::default();
         self.gait_peaks = gait_peaks;
+        self.slide = slide;
         self.heading_window = heading_window;
+        self.heading_sway = heading_sway;
         self.cal_heading = cal_heading;
         self.cal_hmd = cal_hmd;
         self.recenter_seq = recenter_seq;
@@ -447,13 +808,39 @@ impl Model {
     fn clear_stride_evidence(&mut self) {
         self.stride_start = [None; 2];
         self.stride_complete = [None; 2];
-        self.stride_integral = [0.0; 2];
-        self.stride_prev = [0.0; 2];
+        self.stride_integral = [[0.0; 2]; 2];
+        self.stride_prev = [[0.0; 2]; 2];
+        self.stride_history.clear();
         self.stride_score = None;
     }
 
     pub fn stride_score(&self) -> Option<f64> {
         self.stride_score
+    }
+
+    /// Relative slide displacement of recent completed steps: the median norm
+    /// of the integrated shoe motion vector over the last four completed
+    /// slide pulses. Counts have no verified metre scale, so this is a
+    /// relative foot-travel measure, not an absolute length in metres. It
+    /// survives short stale gaps because the last completed steps remain valid
+    /// for the current movement episode.
+    pub fn stride_displacement(&self) -> Option<f64> {
+        if self.stride_history.is_empty() {
+            return None;
+        }
+        let mut values = [0.0; 4];
+        let mut count = 0;
+        for &(_, value) in self.stride_history.iter().rev().take(4) {
+            values[count] = value;
+            count += 1;
+        }
+        values[..count].sort_by(f64::total_cmp);
+        let mid = count / 2;
+        Some(if count % 2 == 1 {
+            values[mid]
+        } else {
+            0.5 * (values[mid - 1] + values[mid])
+        })
     }
     pub fn contact_score(&self) -> Option<f64> {
         self.contact_score
@@ -461,17 +848,38 @@ impl Model {
     pub fn cadence_hz(&self) -> f64 {
         self.calibration_cadence.hz
     }
-
     pub fn classifier_features(&self, fresh: bool, time: Instant) -> FeaturePoint {
+        // Use the smoothed cadence estimate: the newest single-step interval
+        // jitters with report loss and can dip into the running band during a
+        // brisk walking transfer. The 0.65 update keeps onset within one step.
+        let cadence = self.calibration_cadence.hz;
+        let cadence =
+            (self.fit_cadence > 0.0 && heading::valid_cadence(cadence)).then_some(cadence);
+        // Measured slide displacement of the most recent completed step.
+        // The optical shoe vector is integrated over the foot's slide pulse,
+        // so this is relative foot travel on the plate, not pace × cadence
+        // and not an absolute length in metres.
+        let stride_length = self.stride_displacement();
+        // Sensor freshness is kept separate from movement inhibition so an
+        // explicit stop or reversal clears sprint immediately, while missing
+        // shoe reports can use the classifier's bounded stale hold.
+        let reversed = self.sprint_inhibited && !self.sprint_sensor_stale && self.moving;
         FeaturePoint {
             t: time,
+            peak: self
+                .gait_peaks
+                .front()
+                .filter(|(at, _)| time.saturating_duration_since(*at) < GAIT_PEAK_WINDOW)
+                .map_or(0., |(_, peak)| *peak),
             x: [
-                Some(self.out_speed),
-                Some(self.cadence_hz()),
+                Some(self.sprint_peak.unwrap_or_else(|| {
+                    self.sprint_speed.map_or(self.out_speed, |(_, speed)| speed)
+                })),
+                cadence,
                 self.contact_score(),
-                self.stride_score(),
+                stride_length,
             ],
-            moving: self.moving,
+            moving: self.moving && !reversed,
             fresh: fresh && !self.sprint_inhibited,
         }
     }
@@ -479,6 +887,25 @@ impl Model {
         self.cal_heading = self.heading;
         self.cal_hmd = hmd;
         self.recenter_seq = self.recenter_seq.wrapping_add(1);
+    }
+
+    /// Debug accessor: current smoothed steering offset (degrees). Used by the
+    /// compare harness to localise turn-tracking errors. Not part of the game API.
+    pub fn debug_move_offset(&self) -> f64 {
+        self.move_offset
+    }
+
+    /// Debug accessor: (output_direction_offset, movement_angle_deg, turn_factor)
+    /// from the most recent apply_directional_gain. Diagnostic only.
+    pub fn debug_direction_gain(&self) -> (f64, f64, f64) {
+        self.debug_direction_gain
+    }
+
+    /// Debug accessor: current body heading and steering direction (degrees).
+    /// Diagnostic only; `direction` is pub(super) and not reachable from the
+    /// compare harness.
+    pub fn debug_heading_direction(&self) -> (f64, f64) {
+        (self.heading, self.direction)
     }
 
     pub fn stick(&self, hmd: f64) -> (f64, f64) {
@@ -560,23 +987,27 @@ impl Model {
                 .sprint_reference
                 .get_or_insert_with(|| Box::new(Model::default()));
             reference.update_core(sample, reference_params, response);
-            if self.sprint_inhibited {
+            if self.sprint_inhibited && (cache.classifier.is_some() || !self.sprint_sensor_stale) {
                 reference.clear_sprint();
-                reference.clear_stride_evidence();
             }
             if let Some(classifier) = cache.classifier {
-                let point = reference.classifier_features(
-                    sample.fresh_left && sample.fresh_right && !self.sprint_inhibited,
-                    sample.time,
-                );
+                let point = reference
+                    .classifier_features(sample.fresh_left && sample.fresh_right, sample.time);
                 self.sprinting = self.sprint_classifier_state.update(&point, &classifier);
             } else {
                 self.sprinting = reference.sprinting;
             }
         }
         if self.sprint_inhibited {
-            self.clear_sprint();
-            self.sprint_classifier_state = ClassifierState::default();
+            // Complete sensor loss, a confirmed stop or a sharp reversal still
+            // clears sprint state immediately. A single stale shoe can hold an
+            // already active sprint for the bounded stale interval, so the
+            // manual reference state owns that case and the live state mirrors
+            // it without an extra clear.
+            if cache.classifier.is_some() && !self.sprint_sensor_stale {
+                self.clear_sprint();
+                self.sprint_classifier_state.clear_and_hold(sample.time);
+            }
         }
     }
 
@@ -615,12 +1046,16 @@ impl Model {
                 1.0
             };
 
-        let elapsed_seconds = self
+        let report_gap_seconds = self
             .last_update
             .map_or(0.02, |t| now.saturating_duration_since(t).as_secs_f64());
-        // Scale the C2 response from its nominal 11 ms sensor cadence.
-        let legacy_steps = self.last_update.map_or(1.0, |_| elapsed_seconds / 0.011);
+        // Scale the C2 response from its nominal 11 ms sensor cadence. Keep
+        // the real gap for stale/cadence handling, but do not let a missing
+        // report block make a single resumed sample advance low-pass filters
+        // by the whole gap. Contact and stride use the real gap below.
+        let legacy_steps = self.last_update.map_or(1.0, |_| report_gap_seconds / 0.011);
         self.last_update = Some(now);
+        let elapsed_seconds = report_gap_seconds.min(0.05);
         let gain_at = |gain: f64| 1.0 - (1.0 - gain.clamp(0.0, 1.0)).powf(legacy_steps);
 
         // End the old gait before classifying this report. A returning nonzero
@@ -628,7 +1063,7 @@ impl Model {
         if gait_mode
             && self
                 .last_motion
-                .is_some_and(|at| now.saturating_duration_since(at) >= GAIT_MOTION_EXPIRY)
+                .is_some_and(|at| now.saturating_duration_since(at) >= self.gait_motion_expiry())
         {
             self.expire_gait_motion();
             self.calibration_cadence.end_episode();
@@ -636,12 +1071,11 @@ impl Model {
             self.clear_sprint();
             self.sprint_classifier_state = ClassifierState::default();
         }
+        if left_grounded != right_grounded {
+            self.contact_alternation = true;
+        }
 
         let sensor_heading = quaternion_heading(quaternion);
-
-        let previous_heading = self.heading;
-        self.heading = -sensor_heading;
-        let turn_rate = self.update_turn_rate(now, previous_heading, gait_mode, params);
 
         self.legacy_cadence
             .update(now, left_grounded, right_grounded, legacy_steps, false);
@@ -650,15 +1084,21 @@ impl Model {
             self.calibration_cadence
                 .update(now, left_grounded, right_grounded, legacy_steps, true);
         } else {
-            self.calibration_cadence = CadenceState::default();
+            self.calibration_cadence
+                .stale(now, left_grounded, right_grounded);
         }
 
-        let left_motion = if left_grounded && sample.fresh_left {
+        // During running flight, or a brief contact-report dropout, neither
+        // flag is set while the shoes still report valid sliding motion. Use
+        // the fresh reports rather than injecting a zero-speed gap. With one
+        // grounded shoe, trust only the grounded shoe.
+        let neither_grounded = !left_grounded && !right_grounded;
+        let left_motion = if (left_grounded || neither_grounded) && sample.fresh_left {
             left.unwrap_or((0, 0))
         } else {
             (0, 0)
         };
-        let right_motion = if right_grounded && sample.fresh_right {
+        let right_motion = if (right_grounded || neither_grounded) && sample.fresh_right {
             right.unwrap_or((0, 0))
         } else {
             (0, 0)
@@ -678,6 +1118,43 @@ impl Model {
             magnitude = 0.0;
         }
 
+        // Bilateral pace evidence: summing both grounded shoe magnitudes is
+        // substantially steadier across a stride than taking only the stronger
+        // shoe, because the load handed from one foot to the other is retained.
+        // The compensation keeps the historical output scale for manual users.
+        let left_magnitude = f64::from(left_motion.0).hypot(f64::from(left_motion.1));
+        let right_magnitude = f64::from(right_motion.0).hypot(f64::from(right_motion.1));
+        let deadzone = f64::from(params.deadzone);
+        let left_amplitude = if left_magnitude >= deadzone {
+            left_magnitude
+        } else {
+            0.0
+        };
+        let right_amplitude = if right_magnitude >= deadzone {
+            right_magnitude
+        } else {
+            0.0
+        };
+        let mut bilateral_amplitude = if sample.fresh_left && sample.fresh_right {
+            let fused = 0.9 * (left_amplitude + right_amplitude);
+            self.bilateral_hold = Some((now, fused));
+            fused
+        } else if (sample.fresh_left || sample.fresh_right)
+            && self.bilateral_hold.is_some_and(|(at, _)| {
+                now.saturating_duration_since(at) <= BILATERAL_ACTIVITY_WINDOW
+            })
+        {
+            // One sensor dropped out: keep the last fused bilateral pace for
+            // up to one stride instead of letting the remaining shoe's
+            // alternating support halve the estimated speed.
+            self.bilateral_hold
+                .map_or(magnitude, |(_, held)| held.max(magnitude))
+        } else {
+            // Fall back to the available shoe at its original single-foot
+            // scale rather than letting bilateral fusion drop a sustained run.
+            magnitude
+        };
+
         // Require recent activity from both shoes before applying gait-energy smoothing. A single
         // shoe can supply precise steps.
         let left_active = sample.fresh_left
@@ -694,8 +1171,114 @@ impl Model {
             self.last_active_r = Some(now);
         }
 
+        // Shared quiet-input hold for all movement modes (Classic, Gait,
+        // Responsive). Genuine dual-sensor loss stays an immediate stop.
+        let usable_motion = left_active || right_active;
+        let both_stale = !sample.fresh_left && !sample.fresh_right;
+        let mut quiet_holding = false;
+        if both_stale {
+            self.last_usable_motion = None;
+            self.planted_since = None;
+            self.quiet_planted = false;
+            self.quiet_stopped = true;
+            self.quiet_sprint_stale = false;
+            self.quiet_latch_pending = false;
+            self.quiet_sensor_gap = false;
+            self.amp = 0.0;
+            self.energy = 0.0;
+            self.slide.clear();
+            self.short.clear();
+            self.quiet_amp = 0.;
+            self.bilateral_hold = None;
+            self.gait_peaks.clear();
+            self.clear_speed_and_cruise();
+        } else if usable_motion {
+            self.last_usable_motion = Some(now);
+            self.planted_since = None;
+            self.quiet_planted = false;
+            self.quiet_stopped = false;
+            self.quiet_sprint_stale = false;
+            self.quiet_latch_pending = true;
+            self.quiet_sensor_gap = false;
+        } else {
+            if self.quiet_latch_pending {
+                self.quiet_latch_pending = false;
+                // Latch whether the last usable motion was a decelerating
+                // running/sprint effort. If the quiet interval has no sensor
+                // dropout, the shorter running hold applies; a dropout falls
+                // back to the normal hold so a short sensor loss cannot stop a
+                // runner. Fit profiles can raise the sprint threshold, so the
+                // latch also accepts the deceleration evidence when the fitted
+                // classifier did not keep sprint engaged.
+                let recent_sprint = self.sprinting
+                    || self.last_sprint.is_some_and(|at| {
+                        now.saturating_duration_since(at) <= SPRINT_RECENT_QUIET_WINDOW
+                    });
+                let decelerating = match (self.sprint_fast_speed, self.sprint_speed) {
+                    (Some((_, fast)), Some((_, slow))) => {
+                        fast < slow * SPRINT_QUIET_DECEL_RATIO
+                            && self.last_raw_sprint_speed
+                                > f64::from(params.sprint_threshold) * SPRINT_QUIET_MIN_PACE_RATIO
+                    }
+                    _ => false,
+                };
+                self.quiet_sprint_stale = recent_sprint && decelerating;
+            }
+            if !sample.fresh_left || !sample.fresh_right {
+                self.quiet_sensor_gap = true;
+            }
+            // Both-planted stop confirmation needs both contacts to stay
+            // planted continuously. A brief both-contact flicker during a
+            // normal stride gap does not trigger the shorter planted hold.
+            if left_grounded && right_grounded {
+                self.planted_since.get_or_insert(now);
+            } else {
+                self.planted_since = None;
+            }
+            let planted_hold = self
+                .planted_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= QUIET_HOLD_PLANTED);
+            self.quiet_planted = planted_hold;
+            let quiet_elapsed = self
+                .last_usable_motion
+                .map(|last| now.saturating_duration_since(last));
+            let stale_sprint_hold = self.quiet_sprint_stale
+                && !self.quiet_sensor_gap
+                && quiet_elapsed.is_some_and(|elapsed| elapsed >= QUIET_HOLD_STALE_SPRINT);
+            quiet_holding = !self.quiet_stopped
+                && quiet_elapsed.is_some_and(|elapsed| {
+                    elapsed < QUIET_HOLD_NORMAL && !planted_hold && !stale_sprint_hold
+                });
+            if !quiet_holding && quiet_elapsed.is_some() {
+                // Hold has ended: declare the stop and release all retained
+                // mode speed immediately so no decay tail remains. Latch the
+                // stop until usable motion returns so a planted stop cannot
+                // re-enter the normal hold after its shorter window.
+                self.quiet_stopped = true;
+                self.quiet_planted = true;
+                self.quiet_sprint_stale = false;
+                self.quiet_latch_pending = false;
+                self.quiet_sensor_gap = false;
+                self.amp = 0.0;
+                self.energy = 0.0;
+                self.quiet_amp = 0.0;
+                self.bilateral_hold = None;
+                self.slide.clear();
+                self.short.clear();
+                self.clear_speed_and_cruise();
+            }
+        }
+
+        // Gait episode evidence (recent shoe activity and coarse steps) stays
+        // valid until the episode reset boundary; otherwise a returning small
+        // step after a quiet stop would be classified before the episode resets.
+        let evidence_window = if gait_mode {
+            self.gait_motion_expiry()
+        } else {
+            BILATERAL_ACTIVITY_WINDOW
+        };
         let recent = |last: Option<Instant>| {
-            last.is_some_and(|t| now.saturating_duration_since(t) <= BILATERAL_ACTIVITY_WINDOW)
+            last.is_some_and(|t| now.saturating_duration_since(t) <= evidence_window)
         };
         let unpaired = gait_mode && !(recent(self.last_active_l) && recent(self.last_active_r));
 
@@ -760,6 +1343,9 @@ impl Model {
         #[cfg(not(test))]
         let precision = gait_mode && !recent(self.last_coarse_motion);
 
+        let starting_gait = self
+            .last_motion
+            .is_none_or(|last| now.saturating_duration_since(last) >= GAIT_MOTION_EXPIRY);
         let mut gait_direction = None;
         let mut direction_corroborated = false;
         let mut direction_strong = false;
@@ -807,6 +1393,7 @@ impl Model {
                 );
             } else {
                 self.foot_directions = [None, None];
+                self.pair_bias = None;
             }
 
             let net_magnitude = net_x.hypot(net_y);
@@ -831,11 +1418,19 @@ impl Model {
             // ordinary gait.
             single_foot = unpaired && angle.sin().abs() > angle.cos().abs();
             let deadzone = f64::from(params.deadzone);
-            let threshold_multiplier = if single_foot || precision || weak_gait {
-                1.0
-            } else {
-                1.8
-            };
+            // Speed initiation can respond to a light precision pulse, but
+            // steering needs enough motion for its angle to be meaningful.
+            // Near the deadzone, single-shoe noise can point nearly backward.
+            let significant_turn =
+                angle_delta(angle.to_degrees(), self.move_offset).abs() >= REVERSAL_ANGLE_DEGREES;
+            let threshold_multiplier =
+                if (single_foot || precision || weak_gait) && (starting_gait || significant_turn) {
+                    1.5
+                } else if single_foot || precision || weak_gait {
+                    2.5
+                } else {
+                    1.8
+                };
             let threshold = deadzone * threshold_multiplier;
 
             if net_magnitude >= threshold && magnitude >= threshold {
@@ -874,7 +1469,35 @@ impl Model {
                 };
                 let forward_weight = forward_weight * pace_weight;
 
-                let measured_direction = if calibrated && biases != [[0.0; 2]; 2] {
+                // During precision steps, average the two current shoe
+                // directions equally when both move strongly and agree. This
+                // cancels opposing yaw bias without retaining a stale shoe.
+                let current_pair = if precision && !single_foot {
+                    let unit = |motion: (i16, i16)| {
+                        let (x, y) = (-f64::from(motion.0), f64::from(motion.1));
+                        let magnitude = x.hypot(y);
+                        (magnitude >= deadzone).then_some((x / magnitude, y / magnitude))
+                    };
+                    match (unit(left_motion), unit(right_motion)) {
+                        (Some(left), Some(right))
+                            if angle_delta(
+                                left.0.atan2(left.1).to_degrees(),
+                                right.0.atan2(right.1).to_degrees(),
+                            )
+                            .abs()
+                                < PAIR_DIRECTION_LIMIT =>
+                        {
+                            Some((left.0 + right.0).atan2(left.1 + right.1).to_degrees())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let measured_direction = if let Some(direction) = current_pair {
+                    direction
+                } else if calibrated && biases != [[0.0; 2]; 2] {
                     let mut x = 0.0;
                     let mut y = 0.0;
 
@@ -905,14 +1528,31 @@ impl Model {
                     angle.to_degrees()
                 };
 
-                let paired_estimate = if calibrated {
+                // Persistent paired directions require both shoes to support
+                // normal gait. Precision steps use current measured motion so a
+                // shoe that is not moving cannot hold a stale steering angle.
+                // A rejected stance-edge sample must not corroborate its
+                // own prior direction. Use the normal unpaired response
+                // until the moving shoe supplies a new reliable direction.
+                let rejected = [left_active, right_active]
+                    .into_iter()
+                    .zip(self.foot_directions)
+                    .any(|(active, foot)| active && foot.is_some_and(|f| f.at != now));
+                let paired_estimate = if calibrated && !rejected {
+                    let feet = self.foot_directions;
+                    let mut context = PairContext {
+                        biases,
+                        forward_weight,
+                        bias: &mut self.pair_bias,
+                        elapsed_seconds,
+                        turning: self.last_turn_rate.abs() > PAIR_TURN_RATE_LIMIT,
+                    };
                     paired_direction(
-                        &self.foot_directions,
+                        &feet,
                         now,
                         measured_direction,
                         self.move_offset,
-                        biases,
-                        forward_weight,
+                        &mut context,
                     )
                 } else {
                     None
@@ -932,13 +1572,20 @@ impl Model {
                         .abs()
                             < PAIR_DIRECTION_LIMIT);
 
+                // Use a paired estimate only when both retained shoe directions
+                // are current and agree. A stale early shoe direction must not
+                // steer precision movement. Otherwise use the current measured
+                // direction of the active shoes.
                 let next_direction = paired_estimate.unwrap_or(measured_direction);
                 let direction_change =
                     (next_direction - self.move_offset + 180.0).rem_euclid(360.0) - 180.0;
                 // Reject weak opposing slips during strong gait; allow strong reversals and precise
-                // lateral steps.
+                // lateral steps. Compare with the recent stride peak envelope, not
+                // the pace-smoothed energy, so direction acceptance does not
+                // change when acceleration or accuracy smoothing changes.
+                let peak = self.recent_gait_peak(now);
                 let strong_enough =
-                    magnitude * f64::from(params.base_scale) >= 0.5 * self.energy.max(0.0).sqrt();
+                    peak <= 0.0 || magnitude * f64::from(params.base_scale) >= 0.5 * peak;
 
                 direction_strong = strong_enough;
                 if single_foot
@@ -953,16 +1600,39 @@ impl Model {
                 && net_magnitude < f64::from(params.deadzone)
                 && magnitude >= threshold
             {
-                // Opposing shoes with no net motion must clear the previous movement command.
+                // Strong opposing shoes with no net motion (for example a
+                // stationary pivot) clear movement immediately. Weak opposing
+                // noise at a stance transfer is a stride trough instead: keep
+                // the previous pace/direction state so the trough bridge does
+                // not turn a foot change into a stop and restart.
+                let recent_peak = self.recent_gait_peak(now);
+                let weak_transfer = recent_peak > 0.0
+                    && magnitude * f64::from(params.base_scale) < 0.5 * recent_peak;
                 magnitude = 0.0;
-                self.energy = 0.0;
-                self.gait_peaks.clear();
-                self.speed = 0.0;
-                self.last_motion = None;
+                bilateral_amplitude = 0.0;
+                if !weak_transfer {
+                    self.energy = 0.0;
+                    self.gait_peaks.clear();
+                    self.speed = 0.0;
+                    self.last_motion = None;
+                }
             }
         }
 
-        if responsive_mode {
+        let direction_snap = gait_direction.is_some_and(|(_, direction_change)| {
+            starting_gait
+                || single_foot
+                || direction_change.abs() >= REVERSAL_ANGLE_DEGREES
+                || !self.moving
+        });
+
+        if self.quiet_stopped {
+            // Stop already confirmed: stay at zero until usable motion returns.
+        } else if quiet_holding && !gait_mode {
+            // Classic/Responsive hold their last pace state through the quiet
+            // interval; Gait uses its stride-trough bridge so a real slow-down
+            // can still settle while normal stride gaps stay continuous.
+        } else if responsive_mode {
             if magnitude > 0.0 {
                 let next_offset = (-strongest_x).atan2(strongest_y).to_degrees();
                 // Project prior speed onto the new heading before filtering.
@@ -977,7 +1647,7 @@ impl Model {
             self.update_gait_amplitude(
                 sample,
                 params,
-                magnitude,
+                bilateral_amplitude,
                 elapsed_seconds,
                 single_foot || precision,
                 gait_direction,
@@ -987,6 +1657,9 @@ impl Model {
             self.amp += gain_at(amplitude_gain) * (magnitude * params.base_scale as f64 - self.amp);
         }
 
+        if usable_motion {
+            self.quiet_amp = self.amp;
+        }
         self.moving = self.amp > 0.03;
         self.fit_optical = if self.moving { self.amp } else { 0.0 };
         // Causal alternating-contact cadence, with expiry and precision bypass.
@@ -1008,7 +1681,10 @@ impl Model {
         } else {
             0.0
         };
-        if gait_mode && !self.moving {
+        let cadence_expired = self
+            .last_motion
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.gait_motion_expiry());
+        if gait_mode && !self.moving && cadence_expired {
             self.calibration_cadence.end_episode();
         }
 
@@ -1034,13 +1710,16 @@ impl Model {
         if responsive_mode {
             self.update_responsive_speed(sample, params, target_speed, legacy_steps);
         } else if gait_mode {
+            let reset_speed = gait_direction.is_some_and(|(_, direction_change)| {
+                starting_gait || direction_change.abs() >= REVERSAL_ANGLE_DEGREES
+            });
             self.update_gait_speed(
                 sample,
                 params,
                 target_speed,
                 elapsed_seconds,
                 single_foot || precision,
-                gait_direction,
+                reset_speed,
             );
         } else if target_speed > self.speed {
             self.speed = target_speed.min(self.speed + params.accel_up as f64 * legacy_steps);
@@ -1059,17 +1738,17 @@ impl Model {
 
         if gait_mode {
             if let Some((next_direction, direction_change)) = gait_direction {
-                if single_foot
-                    || precision
-                    || direction_change.abs() >= REVERSAL_ANGLE_DEGREES
-                    || self.speed <= 0.03
-                {
+                if direction_snap {
+                    // First motion after a confirmed stop starts in the measured
+                    // direction. A strong corroborated reversal also responds
+                    // immediately; every other change is filtered so a noisy
+                    // stance-edge report cannot reverse steering.
                     self.move_offset = next_direction;
                 } else {
                     // Respond faster to measured steering changes; smooth small alternating-shoe
-                    // variations.
-                    let base_time_constant = response_tau(params.accel_up)
-                        / (1.0 + 3.0 * (direction_change.abs() / 90.0).min(1.0));
+                    // variations. Precision steps also average direction noise briefly.
+                    let base_time_constant = DIRECTION_RESPONSE_TAU
+                        / (1.0 + 5.0 * (direction_change.abs() / 90.0).min(1.0));
                     let paired_response = if params.paired_steering >= 0.5 {
                         response.time_factor(direction_change, direction_corroborated)
                     } else {
@@ -1078,12 +1757,23 @@ impl Model {
                     // A weak single-shoe pulse must not receive the fast turn gain
                     // during established gait. Retain deliberate strong/corroborated
                     // turns and all immediate precision/reversal paths.
-                    let time_constant = if params.paired_steering >= 0.5
+                    let time_constant = if single_foot || precision {
+                        base_time_constant.min(0.06)
+                    } else if params.paired_steering >= 0.5
                         && response.corroborated_only
                         && !direction_corroborated
                         && !direction_strong
                     {
-                        response_tau(params.accel_up).max(WEAK_UNCORROBORATED_TURN_TAU)
+                        DIRECTION_RESPONSE_TAU.max(WEAK_UNCORROBORATED_TURN_TAU)
+                    } else if params.paired_steering >= 0.5
+                        && !direction_corroborated
+                        && direction_strong
+                    {
+                        // A strong deliberate single-shoe turn (tight-space pivot)
+                        // earns the same fast steering gain as a corroborated turn.
+                        // strong_enough already rejects weak slips, so noise wobble
+                        // is not reintroduced.
+                        base_time_constant * response.time_factor(direction_change, true)
                     } else {
                         base_time_constant * paired_response
                     };
@@ -1096,6 +1786,30 @@ impl Model {
         }
 
         self.update_cruise(now, params);
+
+        // Estimate body heading from bilateral gait; still and single-shoe samples
+        // pass raw heading. Once alternating contacts establish cadence, keep the
+        // estimator running through normal single-support swing and low-amplitude
+        // gait instead of resetting every step. Lateral single-shoe steps stay bypassed.
+        let gait_cadence = self.calibration_cadence.phase_hz(now);
+        let cadence_ready = crate::runtime::movement::heading::valid_cadence(gait_cadence);
+        let moving_recent = self
+            .last_motion
+            .is_some_and(|at| now.saturating_duration_since(at) <= BILATERAL_ACTIVITY_WINDOW);
+        // Filter harness sway whenever bilateral alternating cadence is
+        // established, including low-amplitude precision and shuffle steps.
+        // Lateral single-shoe steps still pass raw heading.
+        let sway_cadence = (gait_mode
+            && (self.moving || moving_recent)
+            && !single_foot
+            && sample.fresh_left
+            && sample.fresh_right
+            && cadence_ready)
+            .then_some(gait_cadence);
+        let previous_heading = self.heading;
+        self.heading = self.heading_sway.update(now, -sensor_heading, sway_cadence);
+        let turn_rate = self.update_turn_rate(now, previous_heading, gait_mode, params);
+        self.last_turn_rate = turn_rate;
 
         let movement_angle = self.move_offset.to_radians();
         // Slow sustained body turns without affecting precision steps, cruise, fixed pace or gaze
@@ -1114,48 +1828,74 @@ impl Model {
         self.apply_directional_gain(params, movement_angle, turn_factor);
 
         if sample.fresh_left && sample.fresh_right {
-            let contact = f64::from(u8::from(left_grounded) + u8::from(right_grounded));
-            let alpha = -(-elapsed_seconds / 0.35).exp_m1();
-            let old = self.contact_score.unwrap_or(contact);
-            self.contact_score = Some(old + alpha * (contact - old));
+            // Contact is a slowly varying gait-state estimate. A missing-report
+            // stall must not jump it across the gap to the first recovered
+            // sample; hold the previous estimate until normal reports resume.
+            if report_gap_seconds <= 0.05 {
+                let contact = f64::from(u8::from(left_grounded) + u8::from(right_grounded));
+                let alpha = -(-report_gap_seconds / 0.35).exp_m1();
+                let old = self.contact_score.unwrap_or(contact);
+                self.contact_score = Some(old + alpha * (contact - old));
+            } else if self.contact_score.is_none() {
+                self.contact_score = Some(f64::from(
+                    u8::from(left_grounded) + u8::from(right_grounded),
+                ));
+            }
         } else {
             self.contact_score = None;
         }
         for (i, motion) in [left_motion, right_motion].into_iter().enumerate() {
             let fresh = [sample.fresh_left, sample.fresh_right][i];
-            let strength = f64::from(motion.0).hypot(f64::from(motion.1));
+            let vector = [-f64::from(motion.0), f64::from(motion.1)];
+            let strength = vector[0].hypot(vector[1]);
             let active = fresh && strength >= 40.0;
-            if !fresh || elapsed_seconds > 0.10 {
+            if !fresh || report_gap_seconds > 0.10 {
                 self.stride_start[i] = None;
-                self.stride_integral[i] = 0.;
-                self.stride_prev[i] = 0.;
+                self.stride_integral[i] = [0.0; 2];
+                self.stride_prev[i] = [0.0; 2];
                 self.stride_complete[i] = None;
             } else if active {
                 if self.stride_start[i].is_none() {
                     self.stride_start[i] = Some(now);
-                    self.stride_integral[i] = 0.;
+                    self.stride_integral[i] = [0.0; 2];
                 } else {
-                    self.stride_integral[i] +=
-                        0.5 * (self.stride_prev[i] + strength) * elapsed_seconds;
+                    for axis in 0..2 {
+                        self.stride_integral[i][axis] +=
+                            0.5 * (self.stride_prev[i][axis] + vector[axis]) * elapsed_seconds;
+                    }
                 }
-                self.stride_prev[i] = strength;
+                self.stride_prev[i] = vector;
             } else if let Some(start) = self.stride_start[i].take() {
                 let duration = now.saturating_duration_since(start).as_secs_f64();
-                if (0.06..=1.2).contains(&duration) {
-                    self.stride_complete[i] = Some((now, self.stride_integral[i]));
+                if (0.10..=1.2).contains(&duration) {
+                    let displacement = self.stride_integral[i][0].hypot(self.stride_integral[i][1]);
+                    self.stride_complete[i] = Some((now, displacement));
+                    self.stride_history.push_back((now, displacement));
+                    while self.stride_history.len() > 6 {
+                        self.stride_history.pop_front();
+                    }
                 }
-                self.stride_integral[i] = 0.;
-                self.stride_prev[i] = 0.;
+                self.stride_integral[i] = [0.0; 2];
+                self.stride_prev[i] = [0.0; 2];
             }
         }
+        if !sample.fresh_left || !sample.fresh_right {
+            // A stale shoe cannot contribute a complete pair, but recent
+            // completed steps remain available to the stride feature until
+            // the episode actually stops or reverses.
+            self.stride_start = [None; 2];
+            self.stride_complete = [None; 2];
+            self.stride_integral = [[0.0; 2]; 2];
+            self.stride_prev = [[0.0; 2]; 2];
+        }
         if !self.moving
-            || !sample.fresh_left
-            || !sample.fresh_right
             || (gait_mode
                 && gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES))
         {
             // A completed stride belongs to its direction episode. Neither
             // live nor calibration scoring may reuse it across a reversal.
+            // Brief stale shoe reports only end the partial pulse; recent
+            // completed steps remain useful after the shoe returns.
             self.clear_stride_evidence();
         }
         let mut sum = 0.;
@@ -1170,12 +1910,35 @@ impl Model {
         // A stale shoe or accepted sharp reversal cannot inherit an engaged sprint.
         // Keep this eligibility in the model so training features and the calibrated
         // live shadow also reject the same observation.
-        self.sprint_inhibited = gait_mode
-            && (!sample.fresh_left
-                || !sample.fresh_right
-                || !self.moving
-                || gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES));
-        self.update_sprint(now, gait_mode, params);
+        self.sprint_sensor_stale = gait_mode && (!sample.fresh_left || !sample.fresh_right);
+        self.sprint_reversed = gait_mode
+            && gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES);
+        self.sprint_inhibited =
+            gait_mode && (self.sprint_sensor_stale || !self.moving || self.sprint_reversed);
+        // Sprint onset must not wait for the slow stride-energy and speed
+        // filters that stabilise continuous movement. Use a fast-smoothed raw
+        // pace estimate for the sprint feature; the asymmetric EMA inside
+        // update_sprint removes stride ripple while responding within ~0.1 s.
+        let raw_sprint_speed = if gait_mode && params.walk_speed_type < 0.5 {
+            // Keep the pace feature continuous through a shared quiet hold;
+            // do not feed the stride gap as a fake zero to the pace evidence.
+            let pace_amplitude = if quiet_holding {
+                self.amp / f64::from(params.base_scale).max(1e-6)
+            } else {
+                bilateral_amplitude
+            };
+            pace_amplitude
+                * f64::from(params.base_scale)
+                * f64::from(params.speed_scale)
+                * f64::from(params.speed_multiplier)
+        } else {
+            self.out_speed
+        };
+        // Stale sensor reports must not drag the rolling pace evidence down.
+        // The classifier's own stale hold bridges the gap, and a median built
+        // from fresh frames only still ages out when the user truly slows.
+        let sprint_fresh = sample.fresh_left && sample.fresh_right;
+        self.update_sprint_pace(now, gait_mode, params, raw_sprint_speed, sprint_fresh);
     }
 
     fn apply_directional_gain(&mut self, params: &Params, movement_angle: f64, turn_factor: f64) {
@@ -1195,6 +1958,11 @@ impl Model {
         } else {
             self.move_offset
         };
+        self.debug_direction_gain = (
+            output_direction_offset,
+            movement_angle.to_degrees(),
+            turn_factor,
+        );
         self.direction = self.heading + output_direction_offset;
     }
 
@@ -1235,7 +2003,7 @@ impl Model {
         target_speed: f64,
         elapsed_seconds: f64,
         precision_step: bool,
-        gait_direction: Option<(f64, f64)>,
+        reset_speed: bool,
     ) {
         // Scale symmetric smoothing to the actual report interval while preserving nominal 50
         // Hz settings.
@@ -1244,18 +2012,25 @@ impl Model {
         } else {
             params.accel_down
         };
+        let stop_confirmed = target_speed == 0.0
+            && self.last_motion.is_some_and(|last| {
+                sample.time.saturating_duration_since(last) >= self.stop_confirm_duration()
+            });
         let time_constant = if precision_step {
+            response_tau(response) * 0.25
+        } else if stop_confirmed {
+            // Confirmed zero motion releases residual speed faster than a
+            // normal pace decrease so stopping stays prompt and leaves no
+            // lingering joystick travel.
             response_tau(response) * 0.25
         } else {
             response_tau(response)
         };
 
-        // Start a new single-foot direction from its measured magnitude.
-        if precision_step
-            && gait_direction.is_some_and(|(_, direction_change)| {
-                direction_change.abs() >= REVERSAL_ANGLE_DEGREES
-            })
-        {
+        if (precision_step && reset_speed) || stop_confirmed {
+            // A precision step that starts a new gait episode, and a confirmed
+            // zero-motion stop, must respond on the first report instead of
+            // ramping through a trough or leaving residual joystick travel.
             self.speed = target_speed;
         } else {
             self.speed +=
@@ -1272,7 +2047,22 @@ impl Model {
         self.cruise_since = None;
     }
 
+    fn gait_motion_expiry(&self) -> Duration {
+        GAIT_MOTION_EXPIRY
+    }
+
+    fn stop_confirm_duration(&self) -> Duration {
+        if self.quiet_planted {
+            QUIET_HOLD_PLANTED
+        } else {
+            QUIET_HOLD_NORMAL
+        }
+    }
+
     fn expire_gait_motion(&mut self) {
+        self.contact_alternation = false;
+        self.slide.clear();
+        self.short.clear();
         #[cfg(test)]
         {
             self.weak_last_support = None;
@@ -1287,6 +2077,10 @@ impl Model {
         self.last_active_r = None;
         self.amp = 0.0;
         self.speed = 0.0;
+        self.gait_pace_ready = false;
+        self.gait_fast_since = None;
+        self.gait_low_since = None;
+        self.bilateral_hold = None;
     }
 
     fn update_gait_amplitude(
@@ -1300,6 +2094,14 @@ impl Model {
     ) {
         let now = sample.time;
         let input = magnitude * f64::from(params.base_scale);
+        // Precision steps get an immediate response when they start a new
+        // episode. During continuous low-amplitude gait (fine, shuffle or a
+        // low-count shoe), the stride window must still smooth the pulses so
+        // a trough between pushes does not cut the output.
+        let had_recent_motion = self
+            .last_motion
+            .is_some_and(|t| now.saturating_duration_since(t) < self.stop_confirm_duration());
+        let direct_precision = precision_step && !had_recent_motion;
 
         if magnitude > 0.0 {
             self.last_motion = Some(now);
@@ -1307,30 +2109,110 @@ impl Model {
 
         let expired = self
             .last_motion
-            .is_none_or(|t| now.saturating_duration_since(t) >= GAIT_MOTION_EXPIRY)
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.gait_motion_expiry())
             || (!sample.fresh_left && !sample.fresh_right);
 
+        let in_trough = input <= 0.0 && self.last_motion.is_some() && !expired;
+        let stopped = input <= 0.0
+            && self.last_motion.is_some_and(|last| {
+                now.saturating_duration_since(last) >= self.stop_confirm_duration()
+            });
+
+        if expired
+            || stopped
+            || (direct_precision && !in_trough)
+            || !sample.fresh_left
+            || !sample.fresh_right
+            || gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES)
+        {
+            self.slide.clear();
+            self.short.clear();
+        }
         if expired {
             self.expire_gait_motion();
-        } else if precision_step {
-            // Bypass gait-energy smoothing for precision steps.
+        } else if stopped {
+            // No shoe has reported usable motion for a confirmed stop window:
+            // release gait speed immediately instead of holding old stride energy
+            // until the full episode expiry.
+            self.amp = 0.0;
+            self.energy = 0.0;
+            self.gait_peaks.clear();
+            self.gait_pace_ready = false;
+            self.gait_fast_since = None;
+            self.gait_low_since = None;
+        } else if in_trough {
+            // Hold the completed-stride pace through the dead time between
+            // pushes. Feed the zero into the stride window so the average
+            // decays naturally when the user really stops, but never reset
+            // the gait state for a normal inter-step gap.
+            let cadence = self.calibration_cadence.phase_hz(now);
+            let period = if heading::valid_cadence(cadence) {
+                (1.0 / cadence).clamp(0.2, 0.67)
+            } else {
+                GAIT_TROUGH_WINDOW_SECONDS
+            };
+            self.slide.push(now, 0.0, period);
+            self.short.push(now, 0., period * 2.0);
+            // Preserve the measured pace across a transfer. A fixed minimum
+            // can accelerate a tiny slide after the shoe has stopped.
+            self.amp = self.quiet_amp * 0.95;
+            self.energy = self.amp * self.amp;
+            self.gait_low_since = None;
+        } else if direct_precision {
+            // Bypass gait-energy smoothing for a precision step that starts a
+            // new episode.
             self.amp = input;
             self.energy = input * input;
             self.gait_peaks.clear();
         } else {
-            // Use configured deceleration when recent peaks no longer support the current gait
-            // energy.
-            let steady_tau = 0.65 - 0.40 * f64::from(params.accuracy).clamp(0.0, 1.0);
+            // Follow rising stride peaks quickly while keeping the steady-gait smoothing
+            // band; deceleration uses the configured release response.
+            let steady_tau = 0.24 - 0.12 * f64::from(params.accuracy).clamp(0.0, 1.0);
+            // A sustained higher pace (for example walking into a run) raises
+            // the stride peak well above the recent peak envelope. Re-enable
+            // the fast attack for that new pace only; ordinary stride ripple
+            // and fatigue stay inside the steady smoothing band.
+            let peak = self.recent_gait_peak(now);
+            if peak > 0.0 && input > peak * GAIT_NEW_PACE_RATIO {
+                self.gait_pace_ready = false;
+                self.gait_fast_since = Some(now);
+            }
+            if !self.gait_pace_ready {
+                let since = *self.gait_fast_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= GAIT_NEW_PACE_ATTACK {
+                    self.gait_pace_ready = true;
+                    self.gait_fast_since = None;
+                }
+            }
+            let attack_tau = if !self.gait_pace_ready {
+                response_tau(params.accel_up).min(steady_tau)
+            } else {
+                steady_tau
+            };
             self.update_gait_peaks(now, magnitude, input);
 
-            let release = self
-                .gait_peaks
-                .front()
-                .is_some_and(|(_, peak)| *peak < self.energy.max(0.0).sqrt());
+            // A sustained drop below the current gait energy means the user
+            // actually slowed; a single stride trough does not last. Release
+            // quickly after a short confirmation instead of waiting for the
+            // old peak to expire from the peak envelope.
+            let amp = self.energy.max(0.0).sqrt();
+            if input > 0.0 && amp > 0.0 && input < amp * 0.78 {
+                let since = *self.gait_low_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= Duration::from_millis(70) {
+                    self.gait_pace_ready = false;
+                    self.gait_fast_since = None;
+                }
+            } else {
+                self.gait_low_since = None;
+            }
+            let release = self.gait_peaks.front().is_some_and(|(_, peak)| *peak < amp)
+                || (self.gait_low_since.is_some()
+                    && now.saturating_duration_since(self.gait_low_since.unwrap())
+                        >= Duration::from_millis(70));
             let time_constant = if release {
                 response_tau(params.accel_down)
             } else {
-                steady_tau
+                attack_tau
             };
 
             if let Some((_, direction_change)) = gait_direction
@@ -1339,6 +2221,8 @@ impl Model {
                 // Limit retained gait energy and speed when direction reverses.
                 self.energy = self.energy.min(input * input);
                 self.gait_peaks.clear();
+                self.gait_pace_ready = false;
+                self.gait_fast_since = None;
                 self.speed = self.speed.min(
                     input * f64::from(params.speed_scale) * f64::from(params.speed_multiplier),
                 );
@@ -1346,6 +2230,42 @@ impl Model {
             self.energy +=
                 (-(-elapsed_seconds / time_constant).exp_m1()) * (input * input - self.energy);
             self.amp = self.energy.max(0.0).sqrt();
+            // Continuous pace comes from the average over one recent stride
+            // (or a fallback stride window before cadence is established).
+            // This rejects the per-step pulse shape while still following a
+            // genuine slow-down within one stride and letting a confirmed
+            // stop release promptly.
+            let cadence = self.calibration_cadence.phase_hz(now);
+            let period = if heading::valid_cadence(cadence) {
+                (1.0 / cadence).clamp(0.2, 0.67)
+            } else {
+                GAIT_TROUGH_WINDOW_SECONDS
+            };
+            let mean = self.slide.push(now, input, period);
+            let short = self.short.push(now, input, period * 2.0);
+            let mean = if precision_step || !heading::valid_cadence(cadence) {
+                mean
+            } else {
+                let delta = short - mean;
+                let agreement = (1. - delta.abs() / mean.max(1e-6)).max(0.);
+                let confidence = agreement.powi(2);
+                mean + 0.5 * delta * confidence
+            };
+            if sample.fresh_left && sample.fresh_right && mean.is_finite() {
+                // Smooth a falling stride estimate only in established gait.
+                let floor = if !precision_step
+                    && self.slide.samples.front().is_some_and(|(at, _)| {
+                        now.saturating_duration_since(*at).as_secs_f64() >= period
+                    }) {
+                    // Only the low end of a stride needs protection. Let
+                    // a drop from a run to a walk through without delay.
+                    self.quiet_amp.min(TRANSFER_RETENTION_MAX) * (-elapsed_seconds / period).exp()
+                } else {
+                    0.
+                };
+                self.amp = mean.max(floor);
+                self.energy = self.amp * self.amp;
+            }
         }
     }
 
@@ -1391,9 +2311,9 @@ impl Model {
         turn_rate
     }
 
-    fn update_gait_peaks(&mut self, now: Instant, magnitude: f64, input: f64) {
-        // Keep a rolling maximum to distinguish footfall troughs from a sustained pace
-        // drop.
+    // Steering runs before the amplitude update. An expired maximum must
+    // expose the next peak on this report, including during a shoe transfer.
+    fn recent_gait_peak(&mut self, now: Instant) -> f64 {
         while self
             .gait_peaks
             .front()
@@ -1401,6 +2321,12 @@ impl Model {
         {
             self.gait_peaks.pop_front();
         }
+        self.gait_peaks.front().map_or(0.0, |(_, peak)| *peak)
+    }
+
+    fn update_gait_peaks(&mut self, now: Instant, magnitude: f64, input: f64) {
+        // Keep a rolling maximum to distinguish footfall troughs from a sustained pace
+        // drop.
         if magnitude > 0.0 {
             while self
                 .gait_peaks
@@ -1446,34 +2372,249 @@ impl Model {
         self.sprinting = false;
         self.sprint_since = None;
         self.sprint_below_since = None;
+        self.sprint_fast_low_since = None;
+        self.sprint_release_peak = None;
+        self.sprint_peak_low_since = None;
+        self.sprint_stale_since = None;
     }
 
-    fn update_sprint(&mut self, now: Instant, gait_mode: bool, params: &Params) {
-        let sprint_threshold = params.sprint_threshold as f64;
+    // The threshold is applied before joystick smoothing and clipping. Replay
+    // must use this same signal for both fitting and held-out separation.
+    pub(crate) fn manual_sprint_speed(&self) -> f64 {
+        self.sprint_decision
+            .unwrap_or_else(|| self.sprint_speed.map_or(self.out_speed, |(_, speed)| speed))
+    }
 
+    #[cfg(test)]
+    fn update_sprint(&mut self, now: Instant, gait_mode: bool, params: &Params) {
+        let speed = self.manual_sprint_speed();
+        self.update_sprint_state(now, gait_mode, params, speed);
+    }
+
+    /// Sprint state machine over an already smoothed/robust pace decision.
+    /// Kept separate from pace evidence so manual and calibrated paths share
+    /// the same engagement, release grace and reversal handling.
+    fn update_sprint_state(
+        &mut self,
+        now: Instant,
+        gait_mode: bool,
+        params: &Params,
+        decision_speed: f64,
+    ) {
+        let sprint_threshold = params.sprint_threshold as f64;
         if gait_mode {
-            if !self.moving || self.sprint_inhibited {
+            if !self.moving
+                || self.sprint_reversed
+                || (self.sprint_inhibited && !self.sprint_sensor_stale)
+            {
                 self.clear_sprint();
-            } else if self.sprinting {
-                if self.out_speed < sprint_threshold * SPRINT_HARD_RELEASE_RATIO {
-                    self.clear_sprint();
-                } else if self.out_speed < sprint_threshold * SPRINT_RELEASE_RATIO {
-                    let below = *self.sprint_below_since.get_or_insert(now);
-                    if now.saturating_duration_since(below) >= SPRINT_RELEASE_GRACE {
+            } else if self.sprint_inhibited {
+                // Only a stale shoe report inhibits here. Keep an already
+                // active sprint through a bounded receiver stall; stale
+                // evidence can never start a new sprint.
+                if self.sprinting {
+                    let since = *self.sprint_stale_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) > SPRINT_STALE_HOLD {
                         self.clear_sprint();
                     }
                 } else {
+                    self.clear_sprint();
+                }
+            } else if self.sprinting {
+                self.sprint_stale_since = None;
+                let fast = self.sprint_fast_speed.map(|(_, fast)| fast);
+                let slow = self.sprint_speed.map(|(_, slow)| slow);
+                let below_level = match (fast, slow) {
+                    (Some(fast), Some(slow)) => {
+                        fast < sprint_threshold * SPRINT_FAST_RELEASE_RATIO
+                            && slow < sprint_threshold * SPRINT_FAST_SLOW_CONFIRM_RATIO
+                    }
+                    _ => false,
+                };
+                let dropped_from_peak = match (fast, slow, self.sprint_release_peak) {
+                    (Some(fast), Some(slow), Some(peak)) => {
+                        peak > sprint_threshold * SPRINT_PEAK_DROP_MIN_RATIO
+                            && fast < peak * SPRINT_PEAK_DROP_RATIO
+                            && slow < peak * SPRINT_PEAK_DROP_SLOW_RATIO
+                    }
+                    _ => false,
+                };
+                let level_release = if below_level {
+                    let below = *self.sprint_fast_low_since.get_or_insert(now);
+                    now.saturating_duration_since(below) >= SPRINT_FAST_RELEASE_GRACE
+                } else {
+                    self.sprint_fast_low_since = None;
+                    false
+                };
+                let peak_release = if dropped_from_peak {
+                    let below = *self.sprint_peak_low_since.get_or_insert(now);
+                    now.saturating_duration_since(below) >= SPRINT_PEAK_DROP_GRACE
+                } else {
+                    self.sprint_peak_low_since = None;
+                    false
+                };
+                if level_release || peak_release {
+                    self.clear_sprint();
+                } else {
+                    if decision_speed < sprint_threshold * SPRINT_HARD_RELEASE_RATIO {
+                        self.clear_sprint();
+                    } else if decision_speed < sprint_threshold * SPRINT_RELEASE_RATIO {
+                        let below = *self.sprint_below_since.get_or_insert(now);
+                        if now.saturating_duration_since(below) >= SPRINT_RELEASE_GRACE {
+                            self.clear_sprint();
+                        }
+                    } else {
+                        self.sprint_below_since = None;
+                    }
+                }
+            } else if decision_speed >= sprint_threshold {
+                let since = *self.sprint_since.get_or_insert(now);
+                self.sprint_below_since = None;
+                self.sprinting = now.saturating_duration_since(since) >= SPRINT_ENGAGE_TIME;
+            } else if self.sprint_since.is_some() {
+                // A brief stride trough must not erase progress toward
+                // engagement. Use the same grace as an active sprint release.
+                let below = *self.sprint_below_since.get_or_insert(now);
+                if now.saturating_duration_since(below) >= SPRINT_RELEASE_GRACE {
+                    self.sprint_since = None;
                     self.sprint_below_since = None;
                 }
-            } else if self.out_speed >= sprint_threshold {
-                let since = *self.sprint_since.get_or_insert(now);
-                self.sprinting = now.saturating_duration_since(since) >= SPRINT_ENGAGE_TIME;
             } else {
-                self.sprint_since = None;
+                self.sprint_below_since = None;
             }
         } else {
-            self.sprinting = self.moving && self.out_speed >= sprint_threshold;
+            self.sprinting = self.moving && decision_speed >= sprint_threshold;
         }
+        if self.sprinting {
+            self.last_sprint = Some(now);
+            let peak = self.sprint_speed.map_or(decision_speed, |(_, slow)| slow);
+            self.sprint_release_peak = Some(self.sprint_release_peak.map_or(peak, |p| p.max(peak)));
+        }
+    }
+
+    fn update_sprint_pace(
+        &mut self,
+        now: Instant,
+        gait_mode: bool,
+        params: &Params,
+        raw_speed: f64,
+        fresh: bool,
+    ) {
+        if gait_mode && self.moving {
+            if fresh {
+                self.sprint_speed = Some(match self.sprint_speed {
+                    Some((previous_at, previous)) => {
+                        let dt = now.saturating_duration_since(previous_at).as_secs_f64();
+                        // Rise quickly into running, but hold evidence through slow
+                        // harness load sway and stride troughs. Explicit stops,
+                        // reversals and missing reports still clear sprint directly.
+                        let tau = if raw_speed > previous { 0.10 } else { 0.30 };
+                        let alpha = -(-dt / tau).exp_m1();
+                        (now, previous + alpha * (raw_speed - previous))
+                    }
+                    None => (now, raw_speed),
+                });
+                // Keep a sorted multiset alongside the FIFO. This avoids
+                // re-copying and partitioning a whole stride on every report.
+                self.sprint_window.push_back((now, raw_speed));
+                let index = self
+                    .sprint_values
+                    .partition_point(|v| v.total_cmp(&raw_speed).is_lt());
+                self.sprint_values.insert(index, raw_speed);
+            }
+            // Cover one complete stride cycle with the rolling median so a
+            // stride-phase amplitude hump cannot cross the classifier threshold.
+            // At walking cadence the cap bounds the lag; at running cadence the
+            // window tracks the actual stride period.
+            let cadence = self.calibration_cadence.hz;
+            let window_seconds = if cadence > 0.8 {
+                (2.0 / cadence).clamp(0.5, 0.95)
+            } else {
+                0.55
+            };
+            while self.sprint_window.front().is_some_and(|(at, _)| {
+                now.saturating_duration_since(*at).as_secs_f64() > window_seconds
+            }) {
+                let (_, expired) = self.sprint_window.pop_front().unwrap();
+                let index = self
+                    .sprint_values
+                    .binary_search_by(|v| v.total_cmp(&expired))
+                    .expect("rolling sprint sample");
+                self.sprint_values.remove(index);
+            }
+            let mid = self.sprint_values.len() / 2;
+            let median = if self.sprint_values.is_empty() {
+                self.sprint_speed.map_or(self.out_speed, |(_, speed)| speed)
+            } else if self.sprint_values.len() % 2 == 1 {
+                self.sprint_values[mid]
+            } else {
+                0.5 * (self.sprint_values[mid - 1] + self.sprint_values[mid])
+            };
+            self.sprint_peak = Some(median);
+        } else {
+            self.sprint_speed = None;
+            self.sprint_window.clear();
+            self.sprint_values.clear();
+            self.sprint_peak = None;
+        }
+        // Fast-release evidence: follow genuine deceleration on a short time
+        // constant. Rising pace reuses the faster engagement tau.
+        if gait_mode && self.moving && fresh {
+            self.last_raw_sprint_speed = raw_speed;
+            self.sprint_fast_speed = Some(match self.sprint_fast_speed {
+                Some((previous_at, previous)) => {
+                    let dt = now.saturating_duration_since(previous_at).as_secs_f64();
+                    let tau = if raw_speed > previous {
+                        0.08
+                    } else {
+                        SPRINT_FAST_DECAY_TAU
+                    };
+                    let alpha = -(-dt / tau).exp_m1();
+                    (now, previous + alpha * (raw_speed - previous))
+                }
+                None => (now, raw_speed),
+            });
+        } else if !gait_mode || !self.moving {
+            self.sprint_fast_speed = None;
+            self.last_raw_sprint_speed = 0.0;
+            self.sprint_fast_low_since = None;
+        }
+        self.sprint_decision = None;
+        if gait_mode
+            && self.moving
+            && !self.sprint_inhibited
+            && fresh
+            && params.walk_speed_type < 0.5
+            && params.cruise_enabled < 0.5
+        {
+            // Both slides contribute to a stride. Weight by elapsed time so
+            // several receiver reports of one slide do not outvote the other.
+            let pace = self.manual_sprint_speed();
+            let cadence = self.calibration_cadence.hz;
+            let (step, support_gain) = if heading::valid_cadence(cadence) {
+                // One supporting shoe plus ~20% overlap is the crossover
+                // observed between brisk slides and running. Limit the
+                // correction to the single-support to half-overlap range.
+                let support = self.contact_score.unwrap_or(1.2).clamp(1.0, 1.5);
+                ((1.0 / cadence).clamp(0.2, 0.5), 1.2 / support)
+            } else {
+                (0.35, 1.)
+            };
+            let stride = self.sprint_stride.push(now, pace * support_gain, 2. * step);
+            // A hard slowdown over the latest step must override older
+            // stride evidence. Neither window changes joystick velocity.
+            let recent = self.sprint_step.push(now, pace, step);
+            // During acceleration, only advance the estimate early when both
+            // the fast signal and the step agree on the higher pace. Use the
+            // same hard-release margin for both bounds.
+            let rising = pace.min(recent) * SPRINT_HARD_RELEASE_RATIO;
+            self.sprint_decision = Some(stride.max(rising).min(recent / SPRINT_HARD_RELEASE_RATIO));
+        } else {
+            self.sprint_stride.clear();
+            self.sprint_step.clear();
+        }
+        let decision_speed = self.manual_sprint_speed();
+        self.update_sprint_state(now, gait_mode, params, decision_speed);
     }
 }
 
