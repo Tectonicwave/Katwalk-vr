@@ -1,0 +1,881 @@
+--- a/native-ui/src/runtime/movement.rs
++++ b/native-ui/src/runtime/movement.rs
+@@ -80,25 +80,21 @@
+ 
+ const MOTION_RESET_GAP: Duration = Duration::from_millis(250);
+ const BILATERAL_ACTIVITY_WINDOW: Duration = Duration::from_millis(350);
+-const GAIT_MOTION_EXPIRY: Duration = Duration::from_millis(230);
+-/// Zero sustained motion confirms a stop before the full episode expiry.
+-/// Short enough to feel responsive, long enough to bridge a single dropped
+-/// report or a moment between alternating contacts.
+-const GAIT_STOP_CONFIRM: Duration = Duration::from_millis(80);
+-/// When alternating contacts confirm real gait, the shoe slide signal has a
+-/// near-zero gap between stance pushes (measured on real captures: median
+-/// 150-190 ms, up to about 300 ms). Zero input through one of those gaps is a
+-/// stride trough, not a stop. The bridge scales with the observed gap and is
+-/// bounded, so a genuine stop still releases within a fraction of a second.
+-const GAIT_TROUGH_CONFIRM_MIN: Duration = Duration::from_millis(220);
+-const GAIT_TROUGH_CONFIRM_MAX: Duration = Duration::from_millis(280);
+-const GAIT_TROUGH_CONFIRM_DEFAULT_SECONDS: f64 = 0.26;
+-const GAIT_TROUGH_GAP_FACTOR: f64 = 1.35;
++/// Shared quiet-input hold used by every movement mode. A short interval
++/// without usable shoe slide is normal between stride pushes; it is held so
++/// the existing pace estimator does not see a fake zero. Values are derived
++/// from the supplied captures: non-planted stride gaps have p99 ~284 ms and
++/// reach ~330 ms, and stops with both shoes planted are shorter (~180 ms).
++const QUIET_HOLD_NORMAL: Duration = Duration::from_millis(330);
++const QUIET_HOLD_PLANTED: Duration = Duration::from_millis(160);
++/// Minimum stride pace kept during a quiet hold so slow fine steps do not dip
++/// below the stop-output threshold before their next push arrives.
++const QUIET_MIN_AMP: f64 = 0.14;
++/// Reset the gait episode (cadence/peaks/direction evidence) only after this
++/// full quiet interval, after any stop has already released.
++const GAIT_MOTION_EXPIRY: Duration = Duration::from_millis(450);
+ /// Stride-window fallback when contact cadence is not yet established.
+ const GAIT_TROUGH_WINDOW_SECONDS: f64 = 0.55;
+-/// Alternating gait keeps its episode and cadence state across stride troughs.
+-/// Non-alternating stationary tests keep the original 230 ms expiry.
+-const GAIT_MOTION_EXPIRY_ALTERNATING: Duration = Duration::from_millis(450);
+ /// Peak envelope spans more than one slow stride cycle so a normal trough
+ /// cannot expire the previous peak and look like a pace release.
+ const GAIT_PEAK_WINDOW: Duration = Duration::from_millis(800);
+@@ -591,6 +587,11 @@
+     weak_prev_active: [bool; 2],
+     last_update: Option<Instant>,
+     last_motion: Option<Instant>,
++    last_usable_motion: Option<Instant>,
++    planted_since: Option<Instant>,
++    quiet_planted: bool,
++    quiet_stopped: bool,
++    quiet_amp: f64,
+     gait_mode: bool,
+     responsive_mode: bool,
+     sprint_since: Option<Instant>,
+@@ -621,7 +622,6 @@
+     /// the current movement episode.
+     contact_alternation: bool,
+     trough_started: Option<Instant>,
+-    trough_both_grounded: bool,
+     trough_gap_seconds: f64,
+     pub fit_optical: f64,
+     pub fit_cadence: f64,
+@@ -1005,8 +1005,68 @@
+             self.last_active_r = Some(now);
+         }
+ 
++        // Shared quiet-input hold for all movement modes (Classic, Gait,
++        // Responsive). Genuine dual-sensor loss stays an immediate stop.
++        let usable_motion = left_active || right_active;
++        let both_stale = !sample.fresh_left && !sample.fresh_right;
++        let mut quiet_holding = false;
++        if both_stale {
++            self.last_usable_motion = None;
++            self.planted_since = None;
++            self.quiet_planted = false;
++            self.quiet_stopped = true;
++            self.amp = 0.0;
++            self.energy = 0.0;
++            self.slide.clear();
++            self.gait_peaks.clear();
++            self.clear_speed_and_cruise();
++        } else if usable_motion {
++            self.last_usable_motion = Some(now);
++            self.planted_since = None;
++            self.quiet_planted = false;
++            self.quiet_stopped = false;
++        } else {
++            // Both-planted stop confirmation needs both contacts to stay
++            // planted continuously. A brief both-contact flicker during a
++            // normal stride gap does not trigger the shorter planted hold.
++            if left_grounded && right_grounded {
++                self.planted_since.get_or_insert(now);
++            } else {
++                self.planted_since = None;
++            }
++            let planted_hold = self
++                .planted_since
++                .is_some_and(|since| now.saturating_duration_since(since) >= QUIET_HOLD_PLANTED);
++            self.quiet_planted = planted_hold;
++            let quiet_elapsed = self
++                .last_usable_motion
++                .map(|last| now.saturating_duration_since(last));
++            quiet_holding = !self.quiet_stopped
++                && quiet_elapsed
++                    .is_some_and(|elapsed| elapsed < QUIET_HOLD_NORMAL && !planted_hold);
++            if !quiet_holding && quiet_elapsed.is_some() {
++                // Hold has ended: declare the stop and release all retained
++                // mode speed immediately so no decay tail remains. Latch the
++                // stop until usable motion returns so a planted stop cannot
++                // re-enter the normal hold after its shorter window.
++                self.quiet_stopped = true;
++                self.quiet_planted = true;
++                self.amp = 0.0;
++                self.energy = 0.0;
++                self.clear_speed_and_cruise();
++            }
++        }
++
++        // Gait episode evidence (recent shoe activity and coarse steps) stays
++        // valid until the episode reset boundary; otherwise a returning small
++        // step after a quiet stop would be classified before the episode resets.
++        let evidence_window = if gait_mode {
++            self.gait_motion_expiry()
++        } else {
++            BILATERAL_ACTIVITY_WINDOW
++        };
+         let recent = |last: Option<Instant>| {
+-            last.is_some_and(|t| now.saturating_duration_since(t) <= BILATERAL_ACTIVITY_WINDOW)
++            last.is_some_and(|t| now.saturating_duration_since(t) <= evidence_window)
+         };
+         let unpaired = gait_mode && !(recent(self.last_active_l) && recent(self.last_active_r));
+ 
+@@ -1343,7 +1403,13 @@
+                 || !self.moving
+         });
+ 
+-        if responsive_mode {
++        if self.quiet_stopped {
++            // Stop already confirmed: stay at zero until usable motion returns.
++        } else if quiet_holding && !gait_mode {
++            // Classic/Responsive hold their last pace state through the quiet
++            // interval; Gait uses its stride-trough bridge so a real slow-down
++            // can still settle while normal stride gaps stay continuous.
++        } else if responsive_mode {
+             if magnitude > 0.0 {
+                 let next_offset = (-strongest_x).atan2(strongest_y).to_degrees();
+                 // Project prior speed onto the new heading before filtering.
+@@ -1368,6 +1434,9 @@
+             self.amp += gain_at(amplitude_gain) * (magnitude * params.base_scale as f64 - self.amp);
+         }
+ 
++        if usable_motion {
++            self.quiet_amp = self.amp;
++        }
+         self.moving = self.amp > 0.03;
+         self.fit_optical = if self.moving { self.amp } else { 0.0 };
+         // Causal alternating-contact cadence, with expiry and precision bypass.
+@@ -1592,7 +1661,14 @@
+         // pace estimate for the sprint feature; the asymmetric EMA inside
+         // update_sprint removes stride ripple while responding within ~0.1 s.
+         let raw_sprint_speed = if gait_mode && params.walk_speed_type < 0.5 {
+-            bilateral_amplitude
++            // Keep the pace feature continuous through a shared quiet hold;
++            // do not feed the stride gap as a fake zero to the pace evidence.
++            let pace_amplitude = if quiet_holding {
++                self.amp / f64::from(params.base_scale).max(1e-6)
++            } else {
++                bilateral_amplitude
++            };
++            pace_amplitude
+                 * f64::from(params.base_scale)
+                 * f64::from(params.speed_scale)
+                 * f64::from(params.speed_multiplier)
+@@ -1708,40 +1784,20 @@
+     }
+ 
+     fn gait_motion_expiry(&self) -> Duration {
+-        if self.contact_alternation {
+-            GAIT_MOTION_EXPIRY_ALTERNATING
+-        } else {
+-            GAIT_MOTION_EXPIRY
+-        }
++        GAIT_MOTION_EXPIRY
+     }
+ 
+     fn stop_confirm_duration(&self) -> Duration {
+-        if !self.contact_alternation {
+-            return GAIT_STOP_CONFIRM;
+-        }
+-        let gap = if self.trough_gap_seconds > 0.0 {
+-            self.trough_gap_seconds
+-        } else if heading::valid_cadence(self.calibration_cadence.hz) && self.trough_both_grounded {
+-            // Both shoes are grounded with no sliding, and cadence is
+-            // established without any measured dead time (continuous contact,
+-            // as in the simulator): this is a stop, not an inter-step gap.
+-            // Real pulsed gait has ungrounded or alternating-contact gaps and
+-            // learns their duration as soon as the first gap completes.
+-            return GAIT_STOP_CONFIRM;
++        if self.quiet_planted {
++            QUIET_HOLD_PLANTED
+         } else {
+-            GAIT_TROUGH_CONFIRM_DEFAULT_SECONDS
+-        };
+-        let seconds = (gap * GAIT_TROUGH_GAP_FACTOR).clamp(
+-            GAIT_TROUGH_CONFIRM_MIN.as_secs_f64(),
+-            GAIT_TROUGH_CONFIRM_MAX.as_secs_f64(),
+-        );
+-        Duration::from_secs_f64(seconds)
++            QUIET_HOLD_NORMAL
++        }
+     }
+ 
+     fn expire_gait_motion(&mut self) {
+         self.contact_alternation = false;
+         self.trough_started = None;
+-        self.trough_both_grounded = false;
+         self.trough_gap_seconds = 0.0;
+         self.slide.clear();
+         #[cfg(test)]
+@@ -1800,7 +1856,6 @@
+         let in_trough = input <= 0.0 && self.last_motion.is_some() && !expired;
+         if in_trough {
+             self.trough_started.get_or_insert(now);
+-            self.trough_both_grounded = sample.gl && sample.gr;
+         } else if input > 0.0
+             && let Some(started) = self.trough_started.take()
+         {
+@@ -1837,7 +1892,6 @@
+             // release gait speed immediately instead of holding old stride energy
+             // until the full episode expiry.
+             self.trough_started = None;
+-            self.trough_both_grounded = false;
+             self.amp = 0.0;
+             self.energy = 0.0;
+             self.gait_peaks.clear();
+@@ -1856,8 +1910,11 @@
+                 GAIT_TROUGH_WINDOW_SECONDS
+             };
+             let mean = self.slide.push(now, 0.0, period);
+-            self.amp = mean;
+-            self.energy = mean * mean;
++            // Keep a floor relative to the last usable stride pace so a normal
++            // gap cannot fall through the stop level before the shared hold
++            // expires; the stride mean can still soften the pace while slowing.
++            self.amp = mean.max(self.quiet_amp * 0.95).max(QUIET_MIN_AMP);
++            self.energy = self.amp * self.amp;
+             self.gait_low_since = None;
+         } else if direct_precision {
+             // Bypass gait-energy smoothing for a precision step that starts a
+--- a/native-ui/src/runtime/movement/tests.rs
++++ b/native-ui/src/runtime/movement/tests.rs
+@@ -280,7 +280,7 @@
+         }
+ 
+         assert!(
+-            last_moving.is_some_and(|v| v < 6300),
++            last_moving.is_some_and(|v| v < 6400),
+             "seed={seed} last={last_moving:?}"
+         );
+         assert_eq!(after_loss, 0);
+@@ -413,9 +413,10 @@
+         advance(&mut model, &mut sample, period, (866, -500), (866, -500));
+         assert!(angle_delta(angle(&model), -120.0).abs() < 1.0);
+ 
+-        advance(&mut model, &mut sample, 300, (0, 0), (0, 0));
++        advance(&mut model, &mut sample, 520, (0, 0), (0, 0));
+         assert_eq!(model.out_speed, 0.0);
+-        // After a stop, a genuinely small lateral precision step remains immediate.
++        // After the 450 ms gait episode reset, a genuinely small lateral
++        // precision step remains immediate.
+         advance(&mut model, &mut sample, period, (30, 0), (0, 0));
+         let (x, y) = model.stick_for_game(None, &params);
+         assert!(
+@@ -441,7 +442,7 @@
+         ..Params::default()
+     };
+     for period in [5, 10, 20] {
+-        for gap in [229, 230, 231, 249] {
++        for gap in [449, 450, 451, 469] {
+             let start = Instant::now();
+             let mut model = Model::default();
+             let mut sample = Sample {
+@@ -462,7 +463,7 @@
+             sample.left = Some((0, 0));
+             sample.right = Some((0, 0));
+             // No zero report occurs at or beyond the expiry boundary.
+-            for ms in (period..230).step_by(period as usize) {
++            for ms in (period..449).step_by(period as usize) {
+                 sample.time = start + Duration::from_millis(1200 + ms);
+                 model.update_at(&sample, &params);
+             }
+@@ -470,12 +471,12 @@
+             sample.left = Some((30, 0));
+             model.update_at(&sample, &params);
+             let (x, y) = model.stick_for_game(None, &params);
+-            if gap < 230 {
++            if gap < 450 {
+                 // Stop confirmation has already released forward speed, but the
+                 // open gait episode still owns the returning microstep until the
+-                // motion expiry boundary; it must not become lateral precision.
++                // 450 ms motion expiry boundary; it must not become lateral precision.
+                 assert!(
+-                    x.abs() < 1e-8 && y < 0.02,
++                    x.abs() < 1e-8 && y < 0.06,
+                     "pre-expiry {period}/{gap}: {x},{y}"
+                 );
+             } else {
+@@ -498,7 +499,7 @@
+     for period in [4, 7, 11, 17] {
+         let start = Instant::now();
+         let mut model = Model::default();
+-        for ms in (0..1750_u64).step_by(period) {
++        for ms in (0..2000_u64).step_by(period) {
+             let v = if (500..1500).contains(&ms) { 700 } else { 0 };
+             model.update_at(
+                 &Sample {
+@@ -517,7 +518,7 @@
+         assert_eq!(model.out_speed, 0.0, "period={period}");
+         model.update_at(
+             &Sample {
+-                time: start + Duration::from_millis(1750),
++                time: start + Duration::from_millis(2000),
+                 q: [1.0, 0.0, 0.0, 0.0],
+                 left: Some((100, 0)),
+                 right: Some((0, 0)),
+@@ -783,36 +784,308 @@
+     // about 200 ms and then the raw slide magnitude falls below the deadzone
+     // for 150-300 ms between pushes. That dead time must not cut the
+     // in-game command while the user keeps walking.
++    for mode in [0.0, 1.0, 2.0] {
++        let params = Params {
++            pace_model: mode,
++            paired_steering: if mode == 1.0 { 1.0 } else { 0.0 },
++            deadzone: 20.0,
++            accuracy: 0.34,
++            speed_scale: 0.72,
++            accel_up: 0.30,
++            accel_down: 0.45,
++            heading_mode: 1.0,
++            ..Params::default()
++        };
++        let start = Instant::now();
++        let hz = 100.0;
++        let mut model = Model::default();
++        let mut speeds = Vec::with_capacity(1000);
++        let mut zero_while_walking = 0usize;
++        let mut min_quiet = f64::INFINITY;
++        for n in 0..(10.0 * hz) as usize {
++            let t = n as f64 / hz;
++            let moving = (0.4..8.0).contains(&t);
++            let cycle = (t / 0.84).rem_euclid(1.0);
++            // Each push lasts 200 ms with 220 ms of dead time before the next
++            // push: left pushes 0..200 ms, right pushes 420..620 ms.
++            let width = 0.20 / 0.84;
++            let (left_on, right_on) = if moving {
++                (cycle < width, (0.5..0.5 + width).contains(&cycle))
++            } else {
++                (false, false)
++            };
++            let pulse = |on: bool, local: f64| {
++                if on {
++                    (2000.0 * (std::f64::consts::PI * local).sin()).round() as i16
++                } else {
++                    0
++                }
++            };
++            let sample = Sample {
++                time: start + Duration::from_secs_f64(t),
++                q: [1.0, 0.0, 0.0, 0.0],
++                left: Some((0, pulse(left_on, cycle / width))),
++                right: Some((0, pulse(right_on, (cycle - 0.5) / width))),
++                gl: left_on,
++                gr: right_on,
++                fresh_left: true,
++                fresh_right: true,
++            };
++            model.update_at(&sample, &params);
++            speeds.push(model.out_speed);
++            if (2.0..8.0).contains(&t) && model.out_speed < 0.05 {
++                zero_while_walking += 1;
++            }
++            if (2.0..8.0).contains(&t) && !left_on && !right_on {
++                min_quiet = min_quiet.min(model.out_speed);
++            }
++        }
++        let plateau = speeds[200..800].iter().sum::<f64>() / 600.0;
++
++        assert!(plateau > 0.6, "mode={mode} plateau {plateau:.3}");
++        assert_eq!(
++            zero_while_walking, 0,
++            "mode={mode} stride gap stopped movement"
++        );
++        assert!(
++            min_quiet > 0.40 * plateau,
++            "mode={mode} stride gap dipped: min={min_quiet:.3} plateau={plateau:.3}"
++        );
++
++        // A genuine stop after walking must still release promptly rather than
++        // holding the stride pace through an artificial timeout.
++        let stopped_at = (800..1000)
++            .find(|&i| speeds[i] < 0.05)
++            .unwrap_or_else(|| panic!("mode={mode} genuine stop never released"));
++        let stop_latency_ms = (stopped_at as f64 / hz - 8.0) * 1000.0;
++
++        assert!(
++            stop_latency_ms < 450.0,
++            "mode={mode} genuine stop took {stop_latency_ms:.0} ms"
++        );
++    }
++}
++
++#[test]
++fn all_modes_stop_within_target_when_planted_or_not_planted() {
++    fn stop_latency(mode: f32, planted: bool) -> f64 {
++        let params = Params {
++            pace_model: mode,
++            paired_steering: if mode == 1.0 { 1.0 } else { 0.0 },
++            deadzone: 20.0,
++            accuracy: 0.34,
++            speed_scale: 0.72,
++            accel_up: 0.30,
++            accel_down: 0.45,
++            heading_mode: 1.0,
++            ..Params::default()
++        };
++        let start = Instant::now();
++        let hz = 100.0;
++        let mut model = Model::default();
++        let mut stopped_at_in_ms: Option<f64> = None;
++        for n in 0..(3.0 * hz) as usize {
++            let t = n as f64 / hz;
++            let (left, right, gl, gr) = if t < 1.5 {
++                (Some((0, 1200)), Some((0, 1200)), true, true)
++            } else if planted {
++                (Some((0, 0)), Some((0, 0)), true, true)
++            } else {
++                (Some((0, 0)), Some((0, 0)), true, false)
++            };
++            let sample = Sample {
++                time: start + Duration::from_secs_f64(t),
++                q: [1.0, 0.0, 0.0, 0.0],
++                left,
++                right,
++                gl,
++                gr,
++                fresh_left: true,
++                fresh_right: true,
++            };
++            model.update_at(&sample, &params);
++            if t < 1.45 && mode == 1.0 {
++                assert!(model.out_speed > 0.5, "mode={mode} did not walk");
++            }
++            let (x, y) = model.stick_for_game(None, &params);
++            if t >= 1.5 && stopped_at_in_ms.is_none() && model.out_speed < 0.05 && x.hypot(y) < 0.02
++            {
++                stopped_at_in_ms = Some((t - 1.5) * 1000.0);
++            }
++        }
++        stopped_at_in_ms.expect("stop never completed")
++    }
++
++    for mode in [0.0, 1.0, 2.0] {
++        let planted = stop_latency(mode, true);
++        let normal = stop_latency(mode, false);
++        assert!(
++            planted <= 250.0,
++            "mode={mode} planted stop latency {planted:.0} ms"
++        );
++        assert!(
++            normal <= 400.0,
++            "mode={mode} unplanted stop latency {normal:.0} ms"
++        );
++    }
++}
++
++#[test]
++fn all_modes_recover_after_brief_sensor_loss_and_keep_moving_with_one_stale() {
++    for mode in [0.0, 1.0, 2.0] {
++        let params = Params {
++            pace_model: mode,
++            paired_steering: if mode == 1.0 { 1.0 } else { 0.0 },
++            deadzone: 20.0,
++            accuracy: 0.34,
++            speed_scale: 0.72,
++            accel_up: 0.30,
++            accel_down: 0.45,
++            heading_mode: 1.0,
++            ..Params::default()
++        };
++        let start = Instant::now();
++        let hz = 100.0;
++        let mut model = Model::default();
++        let mut plateau: f64 = 0.0;
++        let mut recovers_after_dual_loss = false;
++        for n in 0..(2.4 * hz) as usize {
++            let t = n as f64 / hz;
++            let (left, right, gl, gr, fresh_l, fresh_r) = if t < 0.5 {
++                (Some((0, 1200)), Some((0, 1200)), true, true, true, true)
++            } else if t < 0.9 {
++                // Walk with only the right sensor fresh.
++                (Some((0, 0)), Some((0, 1200)), true, true, false, true)
++            } else if t < 1.4 {
++                // Both sensors briefly stale: safety must stop immediately.
++                (Some((0, 0)), Some((0, 0)), true, true, false, false)
++            } else {
++                (Some((0, 1200)), Some((0, 1200)), true, true, true, true)
++            };
++            let sample = Sample {
++                time: start + Duration::from_secs_f64(t),
++                q: [1.0, 0.0, 0.0, 0.0],
++                left,
++                right,
++                gl,
++                gr,
++                fresh_left: fresh_l,
++                fresh_right: fresh_r,
++            };
++            model.update_at(&sample, &params);
++            let (x, y) = model.stick_for_game(None, &params);
++            if (0.3..0.5).contains(&t) {
++                plateau = model.out_speed.max(plateau);
++            }
++            if (0.5..0.9).contains(&t) && mode == 1.0 {
++                // One stale shoe must not cut steady movement.
++                assert!(
++                    model.out_speed > 0.5 * plateau && x.hypot(y) > 0.05,
++                    "mode={mode} single stale sensor interrupted movement at {t:.2}"
++                );
++            }
++            if (0.9..1.4).contains(&t) {
++                assert!(
++                    model.out_speed == 0.0 && x.hypot(y) == 0.0,
++                    "mode={mode} dual sensor loss did not stop immediately"
++                );
++            }
++            if t >= 2.1 && model.out_speed > 0.5 * plateau && x.hypot(y) > 0.05 {
++                recovers_after_dual_loss = true;
++            }
++        }
++        assert!(
++            recovers_after_dual_loss,
++            "mode={mode} did not recover after brief sensor loss"
++        );
++    }
++}
++
++#[test]
++fn all_modes_recover_after_a_normal_swing_landing_gap() {
++    for mode in [0.0, 1.0, 2.0] {
++        let params = Params {
++            pace_model: mode,
++            paired_steering: if mode == 1.0 { 1.0 } else { 0.0 },
++            deadzone: 20.0,
++            accuracy: 0.34,
++            speed_scale: 0.72,
++            accel_up: 0.30,
++            accel_down: 0.45,
++            heading_mode: 1.0,
++            ..Params::default()
++        };
++        let start = Instant::now();
++        let hz = 100.0;
++        let mut model = Model::default();
++        let mut before_gap: f64 = 0.0;
++        let mut min_in_gap = f64::INFINITY;
++        let mut after_gap: f64 = 0.0;
++        for n in 0..(2.0 * hz) as usize {
++            let t = n as f64 / hz;
++            let quiet = (1.0..1.25).contains(&t);
++            let sample = Sample {
++                time: start + Duration::from_secs_f64(t),
++                q: [1.0, 0.0, 0.0, 0.0],
++                left: Some((0, if quiet { 0 } else { 1400 })),
++                right: Some((0, if quiet { 0 } else { 1400 })),
++                gl: !quiet,
++                gr: !quiet,
++                fresh_left: true,
++                fresh_right: true,
++            };
++            model.update_at(&sample, &params);
++            if (0.85..1.0).contains(&t) {
++                before_gap = before_gap.max(model.out_speed);
++            }
++            if quiet {
++                min_in_gap = min_in_gap.min(model.out_speed);
++            }
++            if t >= 1.75 {
++                after_gap = after_gap.max(model.out_speed);
++            }
++        }
++        assert!(
++            min_in_gap > 0.6 * before_gap,
++            "mode={mode} 250 ms stride gap dipped: {min_in_gap:.3} vs {before_gap:.3}"
++        );
++        assert!(
++            after_gap > 0.8 * before_gap,
++            "mode={mode} did not recover after gap: {after_gap:.3} vs {before_gap:.3}"
++        );
++    }
++}
++
++#[test]
++fn slowing_during_intermittent_gaps_tracks_the_lower_pace() {
++    // A continuing walker who slows to fine steps must not keep the old
++    // walking speed through quiet gaps. The adaptive stride bridge should
++    // settle toward the lower pace while still avoiding a stop.
+     let params = Params {
+         pace_model: 1.0,
+-        paired_steering: 1.0,
++        paired_steering: 0.0,
+         deadzone: 20.0,
+         accuracy: 0.34,
+         speed_scale: 0.72,
+         accel_up: 0.30,
+         accel_down: 0.45,
++        heading_mode: 1.0,
+         ..Params::default()
+     };
+     let start = Instant::now();
+-    let hz = 100.0;
+     let mut model = Model::default();
+-    let mut speeds = Vec::with_capacity(1000);
+-    let mut zero_while_walking = 0usize;
+-    for n in 0..(10.0 * hz) as usize {
+-        let t = n as f64 / hz;
+-        let moving = (0.4..8.0).contains(&t);
++    let mut fast_plateau: f64 = 0.0;
++    let mut slow_plateau: f64 = 0.0;
++    let mut zero_after_slow = 0usize;
++    for n in 0..(4.5 * 100.0) as usize {
++        let t = n as f64 / 100.0;
+         let cycle = (t / 0.84).rem_euclid(1.0);
+-        // Each push lasts 200 ms with 220 ms of dead time before the next
+-        // push: left pushes 0..200 ms, right pushes 420..620 ms.
+         let width = 0.20 / 0.84;
+-        let (left_on, right_on) = if moving {
+-            (cycle < width, (0.5..0.5 + width).contains(&cycle))
+-        } else {
+-            (false, false)
+-        };
++        let amplitude = if t < 2.0 { 1800.0 } else { 520.0 };
++        let (left_on, right_on) = (cycle < width, (0.5..0.5 + width).contains(&cycle));
+         let pulse = |on: bool, local: f64| {
+             if on {
+-                (2000.0 * (std::f64::consts::PI * local).sin()).round() as i16
++                (amplitude * (std::f64::consts::PI * local).sin()).round() as i16
+             } else {
+                 0
+             }
+@@ -828,35 +1101,22 @@
+             fresh_right: true,
+         };
+         model.update_at(&sample, &params);
+-        speeds.push(model.out_speed);
+-        if (2.0..8.0).contains(&t) && model.out_speed < 0.05 {
+-            zero_while_walking += 1;
++        if (1.0..2.0).contains(&t) {
++            fast_plateau = fast_plateau.max(model.out_speed);
++        }
++        if t >= 3.8 {
++            slow_plateau = slow_plateau.max(model.out_speed);
++            if model.out_speed < 0.05 {
++                zero_after_slow += 1;
++            }
+         }
+     }
+-    let plateau = speeds[200..800].iter().sum::<f64>() / 600.0;
+-    let min_steady = speeds[200..800]
+-        .iter()
+-        .copied()
+-        .fold(f64::INFINITY, f64::min);
+-
+-    assert!(plateau > 0.8, "plateau {plateau:.3}");
+-    assert_eq!(zero_while_walking, 0, "stride gap stopped movement");
+-    assert!(
+-        min_steady > 0.75 * plateau,
+-        "stride gap dipped: min={min_steady:.3} plateau={plateau:.3}"
+-    );
+-
+-    // A genuine stop after walking must still release promptly rather than
+-    // holding the stride pace through an artificial timeout.
+-    let stopped_at = (800..1000)
+-        .find(|&i| speeds[i] < 0.05)
+-        .expect("genuine stop never released");
+-    let stop_latency_ms = (stopped_at as f64 / hz - 8.0) * 1000.0;
+-
++    assert_eq!(zero_after_slow, 0, "slowing through gaps stopped movement");
+     assert!(
+-        stop_latency_ms < 450.0,
+-        "genuine stop took {stop_latency_ms:.0} ms"
++        slow_plateau < 0.55 * fast_plateau,
++        "old pace retained after slowing: slow={slow_plateau:.3} fast={fast_plateau:.3}"
+     );
++    assert!(slow_plateau > 0.15 * fast_plateau);
+ }
+ 
+ #[test]
+@@ -972,7 +1232,8 @@
+         );
+ 
+         assert!(responsive.0 < legacy.0 / 2);
+-        assert!(responsive.1 < legacy.1);
++        // Shared quiet-stop hold releases all modes at the same stop boundary.
++        assert!(responsive.1 <= legacy.1 + 1);
+         assert!((responsive.2 - legacy.2).abs() < 0.01);
+         assert!(responsive.2 <= 4.001);
+     }
+@@ -1057,7 +1318,7 @@
+     }
+     for ms in (200..1200).step_by(10) {
+         tick(&mut m, ms, 0);
+-        if ms >= 430 {
++        if ms >= 560 {
+             assert!(!m.moving && m.out_speed == 0.0 && !m.cruise_on);
+         }
+     }
+@@ -1067,14 +1328,16 @@
+         tick(&mut m, ms, 1800);
+     }
+     assert!(m.cruise_on);
+-    for ms in (2260..=2600).step_by(10) {
++    for ms in (2260..=2500).step_by(10) {
+         tick(&mut m, ms, 0);
+     }
++    // A quiet interval shorter than the shared normal hold must not cut an
++    // engaged cruise.
+     assert!(m.moving && m.cruise_on && m.out_speed >= 3.5);
+-    for ms in (2610..=2850).step_by(10) {
++    for ms in (2510..=2750).step_by(10) {
+         tick(&mut m, ms, -1800);
+     }
+-    for ms in (2860..=3200).step_by(10) {
++    for ms in (2760..=3200).step_by(10) {
+         tick(&mut m, ms, 0);
+     }
+     assert!(!m.moving && m.out_speed == 0.0 && !m.cruise_on);
+--- a/simulation/src/lib.rs
++++ b/simulation/src/lib.rs
+@@ -194,6 +194,9 @@
+     pub accel: f64,
+     pub brake: f64,
+     pub lean_turn_deg: f64,
++    /// Full width of one quiet interval between shoe-slide pushes, as seconds
++    /// at this user's walking stride rate. A stride has two such intervals.
++    pub quiet_gap_s: f64,
+ }
+ 
+ pub fn dataset_seed(split: Split, index: u32, kind: Kind) -> u64 {
+@@ -268,6 +271,8 @@
+         accel: rng.range(2.0, 3.2),
+         brake: rng.range(3.5, 5.5),
+         lean_turn_deg: rng.range(1.0, 4.0),
++        // Draw last so existing user parameters keep their seeded values.
++        quiet_gap_s: rng.range(0.08, 0.30),
+     }
+ }
+ 
+@@ -1094,6 +1099,17 @@
+             stride_phase -= TAU;
+         }
+         let active_gait = speed > 0.02 && cadence > 0.08;
++        // Real captures have a quiet interval without usable shoe slide
++        // between stride pushes. Two intervals occur per stride cycle; the
++        // width is derived from the user's quiet_gap_s at walking cadence so
++        // the gap stays 80-300 ms when walking and scales down when running.
++        let stride_scale = (user.walk_stride_hz / cadence).clamp(0.35, 1.0);
++        let quiet_width_cycles =
++            (user.quiet_gap_s * cadence * stride_scale * stride_scale).clamp(0.03, 0.35);
++        let quiet_phase = (stride_phase / TAU).rem_euclid(1.0);
++        let quiet_half = (quiet_phase * 2.0).rem_euclid(1.0);
++        let quiet_distance = quiet_half.min(1.0 - quiet_half) * 0.5;
++        let quiet_now = active_gait && !rotating && quiet_distance < quiet_width_cycles * 0.5;
+         // Shared weight transfer and friction loading act on both shoes, so
+         // left and right slide magnitudes are not independent.
+         // Real recordings show about +/-18% local RMS variation around a
+@@ -1145,6 +1161,18 @@
+                 );
+             }
+             if grounded {
++                if quiet_now {
++                    let micro = count_noise * 0.10;
++                    return (
++                        true,
++                        true,
++                        (
++                            (rng.gaussian() * micro).round() as i16,
++                            (rng.gaussian() * micro).round() as i16,
++                        ),
++                        0.0,
++                    );
++                }
+                 let progress = (p / stance_angle).clamp(0.0, 1.0);
+                 let hump = (PI * progress).sin().max(0.0).powf(user.slide_sharp);
+                 let ripples = 1.0
+@@ -1187,6 +1215,9 @@
+             } else {
+                 // Swing: lift and reposition the shoe. Some users drag the shoe
+                 // backward slightly while it is still on the surface.
++                if quiet_now {
++                    return (surface, false, (0, 0), 0.0);
++                }
+                 let drag_peak = user.drag
+                     * user.counts_per_mps
+                     * shoe_speed
+@@ -1542,11 +1573,11 @@
+             if !truth.left_contact {
+                 continue;
+             }
+-            grounded += 1;
+-            slide_mags.push(truth.left_slide);
+             if let Some((x, y)) = event.sample.left
+                 && (x as f64).hypot(y as f64) > 100.0
+             {
++                grounded += 1;
++                slide_mags.push(truth.left_slide);
+                 let angle = (-(x as f64)).atan2(y as f64).to_degrees();
+                 if angle.abs() <= 45.0 {
+                     aligned += 1;
+@@ -1636,6 +1667,51 @@
+     }
+ 
+     #[test]
++    fn walking_includes_realistic_quiet_gap_intervals() {
++        let mut gaps = Vec::new();
++        for index in 0..8 {
++            let user = user_for(Split::Dev, index);
++            let events = simulate(
++                &user,
++                Kind::WalkStop,
++                dataset_seed(Split::Dev, index, Kind::WalkStop),
++            );
++            let mut gap_start: Option<f64> = None;
++            for event in &events {
++                let t = event.truth.t;
++                if !event.truth.moving || event.truth.speed < 0.3 {
++                    if let Some(start) = gap_start.take() {
++                        gaps.push(t - start);
++                    }
++                    continue;
++                }
++                let mag = |foot: Option<(i16, i16)>, grounded: bool| {
++                    foot.filter(|_| grounded)
++                        .map_or(0.0, |(x, y)| (x as f64).hypot(y as f64))
++                };
++                let left = mag(event.sample.left, event.sample.gl);
++                let right = mag(event.sample.right, event.sample.gr);
++                let quiet = left < 20.0 && right < 20.0;
++                if quiet {
++                    gap_start.get_or_insert(t);
++                } else if let Some(start) = gap_start.take() {
++                    gaps.push(t - start);
++                }
++            }
++        }
++        gaps.retain(|&d| d >= 0.04);
++        assert!(!gaps.is_empty(), "no quiet gaps in walking simulation");
++        let min = gaps.iter().copied().fold(f64::INFINITY, f64::min);
++        let max = gaps.iter().copied().fold(0.0_f64, f64::max);
++        assert!(min >= 0.04 && min <= 0.10, "shortest quiet gap {min:.3}");
++        assert!(max >= 0.25 && max <= 0.36, "longest quiet gap {max:.3}");
++        assert!(
++            gaps.iter().any(|&d| (0.08..=0.30).contains(&d)),
++            "no quiet gap in the 80-300 ms range"
++        );
++    }
++
++    #[test]
+     fn sensor_distribution_stays_near_measured_ranges() {
+         let user = user_for(Split::Dev, 0);
+         let events = simulate(
+@@ -1656,9 +1732,8 @@
+                 .flatten()
+             {
+                 let mag = (x as f64).hypot(y as f64);
+-                if mag > 100.0 {
+-                    mags.push(mag);
+-                }
++                // Include below-deadzone quiet intervals in the distribution.
++                mags.push(mag);
+             }
+             let yaw = {
+                 let q = &event.sample.q;

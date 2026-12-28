@@ -1,4 +1,5 @@
 use super::RateMeter;
+use crate::backend::{OutputMode, OutputSelection};
 use crate::store::{MAX_OUTPUT_REFRESH_HZ, MIN_OUTPUT_REFRESH_HZ};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -21,7 +22,6 @@ const _: () = {
     assert!(INPUT_BUTTON_BYTES.start == 8 && INPUT_BUTTON_BYTES.end == 12);
     assert!(INPUT_SEQUENCE_BYTES.start == 12 && INPUT_SEQUENCE_BYTES.end == 16);
 };
-const GAMEPAD_ROUTE_FLAG: u32 = 1u32 << 31;
 const NEUTRAL_RETRY_PERIOD: Duration = Duration::from_millis(16);
 const OUTPUT_RETRY_PERIOD: Duration = Duration::from_millis(250);
 const OUTPUT_IDENTITY_PERIOD: Duration = Duration::from_secs(1);
@@ -59,7 +59,10 @@ pub(super) struct OutputMailbox {
     generation: u64,
     // A neutral transition cannot be replaced by a newer movement target.
     neutral_pending: bool,
+    movement_expiries: u64,
     stopping: bool,
+    route_flags: u32,
+    automatic: bool,
 }
 
 impl Default for OutputMailbox {
@@ -68,12 +71,34 @@ impl Default for OutputMailbox {
             current: None,
             generation: 0,
             neutral_pending: true,
+            movement_expiries: 0,
             stopping: false,
+            route_flags: 0,
+            automatic: false,
+        }
+    }
+}
+
+impl OutputMailbox {
+    fn expire_if_due(&mut self, now: Instant) {
+        if let Some(target) = self.current
+            && now >= target.expires
+        {
+            if target.x != 0. || target.y != 0. {
+                self.movement_expiries = self.movement_expiries.saturating_add(1);
+            }
+            self.current = None;
+            self.generation = self.generation.wrapping_add(1);
+            self.neutral_pending = true;
         }
     }
 }
 
 pub(super) trait MotionOutput {
+    fn movement_expiries(&self) -> u64 {
+        0
+    }
+
     fn submit(&self, target: MotionTarget);
     fn neutral(&self);
     fn hz(&self) -> u16;
@@ -86,6 +111,14 @@ pub(super) struct StickOutput {
 }
 
 impl MotionOutput for StickOutput {
+    fn movement_expiries(&self) -> u64 {
+        self.mailbox
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .movement_expiries
+    }
+
     fn submit(&self, target: MotionTarget) {
         StickOutput::submit(self, target);
     }
@@ -101,14 +134,12 @@ impl MotionOutput for StickOutput {
 
 impl StickOutput {
     pub(super) fn new() -> Self {
-        let mailbox = Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new()));
         let rate = Arc::new(AtomicU16::new(0));
-        let route_flags = match std::env::var("KATWALK_OUTPUT_MODE") {
-            Ok(mode) if mode == "gamepad" => GAMEPAD_ROUTE_FLAG,
-            Ok(mode) if mode == "vr" => 0,
-            Err(std::env::VarError::NotPresent) => 0,
-            _ => {
+        let selection = match OutputSelection::from_env() {
+            Ok(selection) => selection,
+            Err(_) => {
                 eprintln!("Invalid KATWALK_OUTPUT_MODE; movement output disabled");
+                let mailbox = Arc::new((Mutex::new(OutputMailbox::default()), Condvar::new()));
 
                 return Self {
                     mailbox,
@@ -117,18 +148,41 @@ impl StickOutput {
                 };
             }
         };
+        let initial = match selection {
+            OutputSelection::Automatic => OutputMailbox {
+                automatic: true,
+                ..OutputMailbox::default()
+            },
+            OutputSelection::Fixed(mode) => OutputMailbox {
+                route_flags: mode.route_flags(),
+                ..OutputMailbox::default()
+            },
+        };
+        let mailbox = Arc::new((Mutex::new(initial), Condvar::new()));
         let files = OutputFiles::new(Self::output_paths());
         let worker_mailbox = Arc::clone(&mailbox);
         let worker_rate = Arc::clone(&rate);
         let worker = thread::Builder::new()
             .name("katwalk-output".into())
-            .spawn(move || Self::deliver(files, worker_mailbox, worker_rate, route_flags))
+            .spawn(move || Self::deliver(files, worker_mailbox, worker_rate))
             .expect("start movement output thread");
 
         Self {
             mailbox,
             rate,
             worker: Some(worker),
+        }
+    }
+
+    pub(super) fn select_backend(&self, mode: OutputMode) {
+        let flags = mode.route_flags();
+        let (lock, wake) = &*self.mailbox;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state.automatic && state.route_flags != flags {
+            state.route_flags = flags;
+            state.generation = state.generation.wrapping_add(1);
+            state.neutral_pending = true;
+            wake.notify_one();
         }
     }
 
@@ -178,14 +232,8 @@ impl StickOutput {
     pub(super) fn submit(&self, target: MotionTarget) {
         let (lock, wake) = &*self.mailbox;
         let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-        if state
-            .current
-            .is_some_and(|previous| Instant::now() >= previous.expires)
-        {
-            // A producer can beat the worker to the expiry deadline. Do not
-            // erase that neutral transition when replacing the expired target.
-            state.neutral_pending = true;
-        }
+        // The producer can reach the deadline before the worker.
+        state.expire_if_due(Instant::now());
         state.current = Some(target);
         state.generation = state.generation.wrapping_add(1);
         wake.notify_one();
@@ -258,9 +306,8 @@ impl StickOutput {
         mut files: OutputFiles,
         mailbox: Arc<(Mutex<OutputMailbox>, Condvar)>,
         rate: Arc<AtomicU16>,
-        route_flags: u32,
     ) {
-        Self::deliver_with(mailbox, rate, |x, y, sprint, sequence| {
+        Self::deliver_with(mailbox, rate, |x, y, sprint, sequence, route_flags| {
             files.write_at(Instant::now(), x, y, sprint, sequence, route_flags)
         });
     }
@@ -268,7 +315,7 @@ impl StickOutput {
     fn deliver_with(
         mailbox: Arc<(Mutex<OutputMailbox>, Condvar)>,
         rate: Arc<AtomicU16>,
-        mut write: impl FnMut(f64, f64, bool, u32) -> bool,
+        mut write: impl FnMut(f64, f64, bool, u32, u32) -> bool,
     ) {
         let (lock, wake) = &*mailbox;
         let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -283,24 +330,20 @@ impl StickOutput {
             let now = Instant::now();
 
             if state.stopping {
-                write(0.0, 0.0, false, sequence.wrapping_add(1));
+                write(0.0, 0.0, false, sequence.wrapping_add(1), state.route_flags);
                 rate.store(0, Ordering::Release);
 
                 return;
             }
 
-            if state.current.is_some_and(|target| now >= target.expires) {
-                state.current = None;
-                state.generation = state.generation.wrapping_add(1);
-                state.neutral_pending = true;
-            }
+            state.expire_if_due(now);
 
             if state.neutral_pending {
                 sequence = sequence.wrapping_add(1);
                 // Hold the same mailbox lock as ordinary publication. A newer
                 // target may be waiting, but no nonzero output can bypass the
                 // neutral transition, even when a route's neutral write fails.
-                let written = write(0.0, 0.0, false, sequence);
+                let written = write(0.0, 0.0, false, sequence, state.route_flags);
                 rate_meter = RateMeter::default();
                 previous_refresh_hz = None;
                 rate.store(0, Ordering::Release);
@@ -341,7 +384,7 @@ impl StickOutput {
                 sequence = sequence.wrapping_add(1);
                 // Hold the lock through publication so an old target cannot follow an accepted
                 // neutral command.
-                let frame_written = write(x, y, sprint, sequence);
+                let frame_written = write(x, y, sprint, sequence, state.route_flags);
 
                 let refresh_hz = target.and_then(|target| target.refresh_hz);
 
@@ -570,11 +613,24 @@ mod neutral_barrier_tests {
         let rate = Arc::clone(&output.rate);
         let (tx, rx) = mpsc::channel();
         output.worker = Some(thread::spawn(move || {
-            StickOutput::deliver_with(mailbox, rate, |x, y, sprint, seq| {
+            StickOutput::deliver_with(mailbox, rate, |x, y, sprint, seq, _| {
                 let frame = (x, y, sprint, seq);
                 let success = succeeds(frame);
                 let _ = tx.send(frame);
                 success
+            });
+        }));
+        rx
+    }
+
+    fn start_route_writer(output: &mut StickOutput) -> mpsc::Receiver<(f64, f64, bool, u32, u32)> {
+        let mailbox = Arc::clone(&output.mailbox);
+        let rate = Arc::clone(&output.rate);
+        let (tx, rx) = mpsc::channel();
+        output.worker = Some(thread::spawn(move || {
+            StickOutput::deliver_with(mailbox, rate, |x, y, sprint, seq, route| {
+                let _ = tx.send((x, y, sprint, seq, route));
+                true
             });
         }));
         rx
@@ -734,6 +790,7 @@ mod neutral_barrier_tests {
         };
         output.submit(expired);
         output.submit(target(0.9));
+        assert_eq!(output.movement_expiries(), 1);
         let frames = start_writer(&mut output, |_| true);
         assert_eq!(next_frame(&frames), (0.0, 0.0, false, 1));
         assert_eq!(next_frame(&frames), (0.9, 0.0, true, 2));
@@ -778,6 +835,35 @@ mod neutral_barrier_tests {
         assert!(x > 0.5, "future target did not activate: {x}");
         drop(output);
         assert_eq!(next_frame(&frames), (0.0, 0.0, false, 3));
+    }
+
+    #[test]
+    fn automatic_backend_switch_neutralizes_before_new_route() {
+        let mut output = established_output();
+        output.mailbox.0.lock().unwrap().automatic = true;
+        output.submit(target(0.7));
+        let frames = start_route_writer(&mut output);
+        let moving = frames.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(moving.0 > 0.0);
+        assert_eq!(moving.4, OutputMode::Vr.route_flags());
+
+        output.select_backend(OutputMode::Gamepad);
+        let neutral = frames.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((neutral.0, neutral.1, neutral.2), (0.0, 0.0, false));
+        assert_eq!(neutral.4, OutputMode::Gamepad.route_flags());
+        let moved = frames.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(moved.0 > 0.0);
+        assert_eq!(moved.4, OutputMode::Gamepad.route_flags());
+        drop(output);
+    }
+
+    #[test]
+    fn fixed_backend_ignores_automatic_selection() {
+        let output = established_output();
+        output.select_backend(OutputMode::Gamepad);
+        let state = output.mailbox.0.lock().unwrap();
+        assert_eq!(state.route_flags, OutputMode::Vr.route_flags());
+        assert!(!state.automatic);
     }
 
     #[test]

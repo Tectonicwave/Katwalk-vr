@@ -1,0 +1,168 @@
+# Private inventory: origin/main history + tags treadmill-good
+# Unique paths/items: 434 private paths, 47 files with inline test code
+.clang-format (treadmill-good)
+.github/workflows/ci.yml (treadmill-good)
+.gitignore (treadmill-good)
+CHANGELOG.md (treadmill-good)
+CONTRIBUTING.md (treadmill-good)
+SECURITY.md (treadmill-good)
+cpp-native/README.md (treadmill-good)
+cpp-native/src/daemon.cpp [inline test code]
+cpp-native/src/overlay_main.cpp [inline test code]
+cpp-native/src/voice_generator.cpp [inline test code]
+cpp-native/tests/common_test.cpp (treadmill-good)
+cpp-native/tests/daemon_parity_test.cpp (treadmill-good)
+cpp-native/tests/launcher_test.sh (treadmill-good)
+cpp-native/tests/reference_parity_test.cpp (treadmill-good)
+cpp-native/tests/safety_test.cpp (treadmill-good)
+cpp-native/tests/voice_generator_test.cpp (treadmill-good)
+deny.toml (treadmill-good)
+docs/HARDWARE.md (treadmill-good)
+docs/PLUSE-PROTOCOL.md (treadmill-good)
+docs/README.md (treadmill-good)
+docs/fitness-validation.md (treadmill-good)
+docs/gateway-fitness-parity.md (treadmill-good)
+docs/gateway-ui-parity.md (treadmill-good)
+docs/images/community.png (treadmill-good)
+docs/images/dashboard.png (treadmill-good)
+docs/images/library.png (treadmill-good)
+docs/images/settings.png (treadmill-good)
+docs/licensing-scope.md (treadmill-good)
+docs/native-architecture.md (treadmill-good)
+docs/openxr-hud.md (treadmill-good)
+docs/session-extension-api.md (treadmill-good)
+docs/source-provenance.md (treadmill-good)
+native-ui/proptest-regressions/runtime/sensor_rate_tests.txt (treadmill-good)
+native-ui/proptest-regressions/sensors.txt (treadmill-good)
+native-ui/src/activity.rs [inline test code]
+native-ui/src/battery.rs [inline test code]
+native-ui/src/calibration.rs [inline test code]
+native-ui/src/calibration/tests.rs (treadmill-good)
+native-ui/src/community_art.rs [inline test code]
+native-ui/src/haptics.rs [inline test code]
+native-ui/src/kat_community.rs [inline test code]
+native-ui/src/library_art.rs [inline test code]
+native-ui/src/main.rs [inline test code]
+native-ui/src/notification_state.rs [inline test code]
+native-ui/src/output_status.rs [inline test code]
+native-ui/src/profile_chart.rs [inline test code]
+native-ui/src/runtime.rs [inline test code]
+native-ui/src/runtime/fitness_observer.rs [inline test code]
+native-ui/src/runtime/legacy_process_visibility_tests.rs (treadmill-good)
+native-ui/src/runtime/movement.rs [inline test code]
+native-ui/src/runtime/movement/calibrated_tests.rs (treadmill-good)
+native-ui/src/runtime/movement/sprint_classifier.rs [inline test code]
+native-ui/src/runtime/movement/tests.rs (treadmill-good)
+native-ui/src/runtime/output.rs [inline test code]
+native-ui/src/runtime/perf_tests.rs (treadmill-good)
+native-ui/src/runtime/receiver_io_safety_tests.rs (treadmill-good)
+native-ui/src/runtime/recenter_tests.rs (treadmill-good)
+native-ui/src/runtime/sensor_rate_tests.rs (treadmill-good)
+native-ui/src/runtime/shared_input_write_safety_tests.rs (treadmill-good)
+native-ui/src/sensors.rs [inline test code]
+native-ui/src/session/accumulator.rs [inline test code]
+native-ui/src/session/classifier.rs [inline test code]
+native-ui/src/session/journal.rs [inline test code]
+native-ui/src/session/outbox.rs [inline test code]
+native-ui/src/session/protocol.rs [inline test code]
+native-ui/src/session/record_mapper.rs [inline test code]
+native-ui/src/session/validator.rs [inline test code]
+native-ui/src/store.rs [inline test code]
+native-ui/src/ui/page_tests.rs (treadmill-good)
+native-ui/src/ui/pages/ui_community.rs [inline test code]
+native-ui/src/ui/pages/ui_community_games.rs [inline test code]
+native-ui/src/ui/pages/ui_identity.rs [inline test code]
+native-ui/src/ui/pages/ui_library.rs [inline test code]
+native-ui/src/ui/pages/ui_shell.rs [inline test code]
+native-ui/src/ui/pages/ui_status.rs [inline test code]
+native-ui/src/ui/pages/ui_vr.rs [inline test code]
+native-ui/src/ui_calibration.rs [inline test code]
+native-ui/src/ui_dashboard.rs [inline test code]
+native-ui/src/ui_device.rs [inline test code]
+native-ui/src/ui_profile/history.rs [inline test code]
+native-ui/src/ui_profile/kat_account.rs [inline test code]
+native-ui/src/ui_profile/secret.rs [inline test code]
+native-ui/src/ui_profile/ui_account.rs [inline test code]
+native-ui/src/ui_status.rs [inline test code]
+native-ui/src/ui_widgets.rs [inline test code]
+native-ui/src/updates.rs [inline test code]
+native-ui/src/updates/appimage.rs [inline test code]
+native-ui/src/vr_config.rs [inline test code]
+openvr-driver/README.md (treadmill-good)
+openvr-driver/tests/driver_test.cpp (treadmill-good)
+openxr-driver/tests/frame_output_test.cpp (treadmill-good)
+openxr-driver/tests/hud_frame_test.cpp (treadmill-good)
+openxr-driver/tests/movement_binding_test.cpp (treadmill-good)
+openxr-driver/tests/swapchain_enumeration_test.cpp (treadmill-good)
+openxr-driver/tests/vulkan_hud_policy_test.cpp (treadmill-good)
+openxr-driver/tests/walk_input_test.cpp (treadmill-good)
+openxr-driver/tests/walk_merge_test.cpp (treadmill-good)
+replacement/README.md (treadmill-good)
+replacement/calibration-review/README.md (treadmill-good)
+replacement/calibration-review/inspect_capture.py (treadmill-good)
+replacement/calibration-review/test_capture.py (treadmill-good)
+replacement/hud/.gitignore (treadmill-good)
+replacement/hud/README.md (treadmill-good)
+replacement/hud/hud.py (treadmill-good)
+replacement/hud/test_hud.py (treadmill-good)
+replacement/hud/test_transport.py (treadmill-good)
+replacement/hud/transport.py (treadmill-good)
+replacement/install/README.md (treadmill-good)
+replacement/install/candidate_install.py (treadmill-good)
+replacement/install/test_candidate_install.py (treadmill-good)
+replacement/motion/.gitignore (treadmill-good)
+replacement/motion/Cargo.lock (treadmill-good)
+replacement/motion/Cargo.toml (treadmill-good)
+replacement/motion/README.md (treadmill-good)
+replacement/motion/src/lib.rs (treadmill-good)
+replacement/motion/tests/motion.rs (treadmill-good)
+replacement/motion/tests/pace.rs (treadmill-good)
+replacement/openvr/Makefile (treadmill-good)
+replacement/openvr/README.md (treadmill-good)
+replacement/openvr/build/stridebridge/bin/linux64/driver_stridebridge.so (treadmill-good)
+replacement/openvr/build/stridebridge/driver.vrdrivermanifest (treadmill-good)
+replacement/openvr/build/stridebridge/resources/input/treadmill_profile.json (treadmill-good)
+replacement/openvr/build/tests (treadmill-good)
+replacement/openvr/driver.cpp (treadmill-good)
+replacement/openvr/driver.hpp (treadmill-good)
+replacement/openvr/driver.vrdrivermanifest (treadmill-good)
+replacement/openvr/resources/input/treadmill_profile.json (treadmill-good)
+replacement/openvr/tests.cpp (treadmill-good)
+replacement/openvr/transport.cpp (treadmill-good)
+replacement/openvr/transport.hpp (treadmill-good)
+replacement/openxr-loader/.gitignore (treadmill-good)
+replacement/openxr-loader/Makefile (treadmill-good)
+replacement/openxr-loader/README.md (treadmill-good)
+replacement/openxr-loader/hud_integration_test.cpp (treadmill-good)
+replacement/openxr-loader/hud_record.cpp (treadmill-good)
+replacement/openxr-loader/hud_record.hpp (treadmill-good)
+replacement/openxr-loader/hud_swapchain.cpp (treadmill-good)
+replacement/openxr-loader/hud_swapchain.hpp (treadmill-good)
+replacement/openxr-loader/hud_test.cpp (treadmill-good)
+replacement/openxr-loader/hud_vulkan.cpp (treadmill-good)
+replacement/openxr-loader/layer.cpp (treadmill-good)
+replacement/openxr-loader/mock_runtime_test.cpp (treadmill-good)
+replacement/openxr-loader/mock_vulkan.cpp (treadmill-good)
+replacement/openxr-loader/mock_vulkan.hpp (treadmill-good)
+replacement/openxr-loader/movement_binding.cpp (treadmill-good)
+replacement/openxr-loader/movement_binding.hpp (treadmill-good)
+replacement/openxr-loader/movement_input.cpp (treadmill-good)
+replacement/openxr-loader/movement_input.hpp (treadmill-good)
+replacement/openxr-loader/movement_test.cpp (treadmill-good)
+replacement/openxr-loader/pose_record.cpp (treadmill-good)
+replacement/openxr-loader/pose_record.hpp (treadmill-good)
+replacement/openxr-loader/pose_test.cpp (treadmill-good)
+replacement/openxr-loader/pose_tracking.cpp (treadmill-good)
+replacement/openxr-loader/pose_tracking.hpp (treadmill-good)
+scripts/build-appimage.sh (treadmill-good)
+scripts/check-public-boundary.py (treadmill-good)
+scripts/check-public-boundary.sh (treadmill-good)
+scripts/dev/README.md (treadmill-good)
+scripts/dev/record-vr-movement.py (treadmill-good)
+scripts/dev/simulate-gait-direction.py (treadmill-good)
+scripts/dev/simulate-strap-heading.py (treadmill-good)
+scripts/record-vr-movement.py (treadmill-good)
+scripts/simulate-gait-direction.py (treadmill-good)
+scripts/simulate-strap-heading.py (treadmill-good)
+scripts/test-validate-fitness.py (treadmill-good)
+scripts/validate-fitness.py (treadmill-good)

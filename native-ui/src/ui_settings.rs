@@ -2,6 +2,45 @@
 
 use super::*;
 
+struct MovementPreset {
+    label: &'static str,
+    hint: &'static str,
+    values: [(&'static str, f32); 4],
+}
+
+const MOVEMENT_PRESETS: [MovementPreset; 3] = [
+    MovementPreset {
+        label: "Smooth",
+        hint: "Higher foot threshold and slower response reduce noise for shaky or irregular steps.",
+        values: [
+            ("deadzone", 90.0),
+            ("accuracy", 0.15),
+            ("accel_up", 0.15),
+            ("accel_down", 0.25),
+        ],
+    },
+    MovementPreset {
+        label: "Balanced",
+        hint: "Default response for natural walking and running.",
+        values: [
+            ("deadzone", 60.0),
+            ("accuracy", 0.35),
+            ("accel_up", 0.15),
+            ("accel_down", 0.30),
+        ],
+    },
+    MovementPreset {
+        label: "Responsive",
+        hint: "Lighter foot threshold and quicker acceleration and braking for fast direction changes.",
+        values: [
+            ("deadzone", 40.0),
+            ("accuracy", 0.55),
+            ("accel_up", 0.30),
+            ("accel_down", 0.55),
+        ],
+    },
+];
+
 impl KatwalkApp {
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui, live: &LiveState, now: f64) {
         if self.calibration.active() {
@@ -215,6 +254,24 @@ impl KatwalkApp {
                     live.output_rate_hz, live.motion_rate_hz
                 )));
             }
+        });
+        ui.add_space(SP_M);
+        settings_card(ui, |ui| {
+            ui.label(emphasis("Movement presets", 17.0));
+            ui.label(weak("Starting points for small-step detection and braking. Each slider below still changes independently."));
+            ui.add_space(SP_S);
+            ui.horizontal_wrapped(|ui| {
+                for preset in MOVEMENT_PRESETS {
+                    if ui.button(preset.label).on_hover_text(preset.hint).clicked() {
+                        self.mutate_store(|store| {
+                            for (key, value) in preset.values {
+                                store.set_value(appid.as_deref(), key, value);
+                            }
+                        });
+                        self.notify(format!("{} movement preset applied", preset.label), now);
+                    }
+                }
+            });
         });
         ui.add_space(SP_M);
         self.setting_group(

@@ -2419,7 +2419,10 @@ fn sprint_envelope_uses_live_decision_speed_on_alternating_slides() {
     let mut measured = Vec::new();
     for row in &run.samples {
         model.update_at(&row.sample_for(&params), &params);
-        if row.stage == BRISK && (1.0..STAGES[BRISK].seconds as f64 / 2.).contains(&row.second) {
+        if row.stage == BRISK
+            && (pace_warmup(&run.samples)[BRISK]..STAGES[BRISK].seconds as f64 / 2.)
+                .contains(&row.second)
+        {
             let speed = model.manual_sprint_speed();
             distinct |= (model.out_speed - speed).abs() > 0.01;
             measured.push(speed);
@@ -2577,4 +2580,97 @@ fn cross_session_steering_and_sprint() {
             }
         }
     }
+}
+
+#[test]
+fn confirmed_existing_pace_is_reviewable_without_forcing_a_change() {
+    let run = synthetic(false, true);
+    let first = fit(&run, &Params::default()).unwrap();
+    let p = &first.params;
+    let replay = replay(&run.samples, p);
+    let candidate = PaceCandidate {
+        score: loss(&replay),
+        replay,
+        params: p.clone(),
+        sprint_cutoff: f64::from(p.sprint_threshold),
+    };
+    let repeat =
+        qualify_pace_candidate(&run.samples, p, candidate, 0., first.turning_degrees).unwrap();
+    assert_eq!(repeat.params, *p);
+    assert!(
+        repeat
+            .recommendations
+            .iter()
+            .any(|s| s.contains("no clear improvement"))
+    );
+}
+
+#[test]
+fn quiet_tail_requires_fresh_reports_and_enough_active_time() {
+    let mut run = synthetic(false, true);
+    for r in run
+        .samples
+        .iter_mut()
+        .filter(|r| r.stage == REVERSE && r.second >= 7.)
+    {
+        r.sample.left = Some((0, 0));
+        r.sample.right = Some((0, 0));
+    }
+    assert_eq!(quiet_reverse_tail(&run.samples, 90.), 3);
+    let last = run
+        .samples
+        .iter_mut()
+        .rfind(|r| r.stage == REVERSE)
+        .unwrap();
+    last.sample.fresh_left = false;
+    assert_eq!(quiet_reverse_tail(&run.samples, 90.), 0);
+    for r in run
+        .samples
+        .iter_mut()
+        .filter(|r| r.stage == REVERSE && r.second >= 6.)
+    {
+        r.sample.fresh_left = true;
+        r.sample.left = Some((0, 0));
+        r.sample.right = Some((0, 0));
+    }
+    assert_eq!(quiet_reverse_tail(&run.samples, 90.), 0);
+}
+
+#[test]
+fn sprint_travel_advice_requires_independent_control_and_improvement() {
+    let mut r = replay(&synthetic(false, true).samples, &Params::default());
+    for stage in WALKING_STAGES {
+        r.held[stage].sprint.fill(false);
+    }
+    for stage in RUNNING_STAGES {
+        r.held[stage].sprint.fill(true);
+    }
+    r.held[RUN].pace.fill(0.80);
+    r.held[SPRINT].pace.fill(0.68);
+    r.held[BRISK].pace.fill(0.50);
+    let mut base = r.clone();
+    base.held[RUN].pace.fill(0.64);
+    base.held[SPRINT].pace.fill(0.51);
+    assert!(usable_sprint_travel(&r, &base));
+    r.held[BRISK].sprint.fill(true);
+    assert!(!usable_sprint_travel(&r, &base));
+    r.held[BRISK].sprint.fill(false);
+    r.held[SPRINT].pace.fill(0.58);
+    assert!(!usable_sprint_travel(&r, &base));
+    r.held[SPRINT].pace.fill(0.68);
+    base.held[SPRINT].pace.fill(0.63);
+    assert!(!usable_sprint_travel(&r, &base));
+}
+
+#[test]
+fn old_cues_keep_transition_samples_in_the_onset_timeline() {
+    let run = synthetic(false, true);
+    let r = replay(&run.samples, &Params::default());
+    assert_eq!(r.timeline.len(), run.samples.len());
+    assert_eq!(r.train[RUN].pace.len(), 3);
+    assert_eq!(r.held[RUN].pace.len(), 5);
+    let mut rows = run.samples;
+    rows.iter_mut().find(|x| x.stage == RUN).unwrap().second = -2.;
+    assert_eq!(pace_warmup(&rows)[RUN], 1.);
+    assert_eq!(pace_warmup(&rows)[BRISK], 2.);
 }

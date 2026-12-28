@@ -10,6 +10,163 @@ pub mod sprint_classifier;
 use heading::HeadingSwayEstimator;
 use sprint_classifier::{Classifier, ClassifierState, FeaturePoint};
 
+const STANCE_GAP: Duration = Duration::from_millis(60);
+
+// A single skipped report is not a new contact or stride. Contact still
+// follows the debounced absence; stride history tolerates a longer skip.
+const REPORT_GAP: f64 = 0.05;
+const STRIDE_REPORT_GAP: f64 = 0.10;
+
+/// Time-weighted contact duty for one shoe. A short optical dropout inside
+/// a slide is not a swing. Delay the falling edge until the same absence
+/// that closes a stride, then include the entire absence in the EMA.
+#[derive(Default)]
+struct OpticalSupport {
+    // Last actual observation, never advanced by a stale report.
+    last_report: Option<Instant>,
+    interrupted: bool,
+    retained: Option<(Instant, f64, Option<f64>)>,
+    period: Option<Duration>,
+    // A gap inside a slide makes the edge-to-edge time an upper bound.
+    bridged: bool,
+    uncertain: bool,
+    duty: Option<f64>,
+    pending: f64,
+    start: Option<Instant>,
+    completed: Option<(Instant, f64)>,
+    previous_end: Option<Instant>,
+    cycle_duty: Option<f64>,
+}
+
+impl OpticalSupport {
+    fn track(&mut self, fresh: bool, present: bool, dt: f64, now: Instant) {
+        let age = self.last_report.map(|at| now.saturating_duration_since(at));
+        if age.is_some_and(|d| d > MOTION_RESET_GAP) {
+            *self = Self::default();
+        }
+        if !fresh {
+            self.interrupted = true;
+            return;
+        }
+        self.last_report = Some(now);
+        let interrupted = std::mem::take(&mut self.interrupted);
+        if interrupted || dt > REPORT_GAP {
+            // An unknown edge cannot close a stance. Keep the timestamp
+            // of the last complete observation without extending its life.
+            // Both optical endpoints are measured. Their separation is
+            // only an upper bound on uninterrupted support. Never add
+            // displacement, duty samples or edges inside the hole.
+            if present && self.pending == 0. && self.start.is_some() {
+                self.bridged = true;
+                return;
+            }
+            if let Some((at, duration)) = self.completed {
+                self.retained = Some((at, duration, self.cycle_duty));
+            }
+            self.bridged = false;
+            self.start = None;
+            self.completed = None;
+            self.cycle_duty = None;
+            self.previous_end = None;
+            // Resynchronize from the new observation without reporting
+            // an edge. An observed absence can precede a new slide.
+            self.pending = if present {
+                0.
+            } else {
+                STANCE_GAP.as_secs_f64()
+            };
+            return;
+        }
+        let prior = self.previous_end;
+        self.observe(present, dt, now);
+        if self.previous_end != prior {
+            self.uncertain = std::mem::take(&mut self.bridged);
+            if self.uncertain {
+                self.cycle_duty = None;
+            }
+        }
+        if let (Some(end), Some(old)) = (self.previous_end, prior)
+            && end > old
+            && self.cycle_duty.is_some()
+        {
+            self.period = Some(end.duration_since(old));
+        }
+        if self.completed.is_some() {
+            self.retained = None;
+        }
+    }
+
+    fn recent(&self, now: Instant) -> Option<(Instant, f64, Option<f64>)> {
+        // Allow one missed cycle only if this foot measured its period.
+        // Do not predict a new contact time or refresh the old timestamp.
+        let horizon = Duration::from_millis(850);
+        self.completed
+            .map(|(at, d)| (at, d, self.cycle_duty))
+            .filter(|(at, _, _)| now.saturating_duration_since(*at) <= horizon)
+            .or_else(|| {
+                self.retained.filter(|(at, _, _)| {
+                    now.saturating_duration_since(*at)
+                        <= horizon + self.period.unwrap_or_default().min(horizon)
+                })
+            })
+    }
+
+    fn observe(&mut self, present: bool, dt: f64, now: Instant) {
+        let Some(duty) = self.duty.as_mut() else {
+            self.duty = Some(if present { 1. } else { 0. });
+            self.pending = if present {
+                0.
+            } else {
+                STANCE_GAP.as_secs_f64()
+            };
+            return;
+        };
+        if dt > 0.05 {
+            self.start = None;
+            self.completed = None;
+            self.previous_end = None;
+            self.cycle_duty = None;
+            self.pending = if present {
+                0.
+            } else {
+                STANCE_GAP.as_secs_f64()
+            };
+            return;
+        }
+        if present && self.pending >= STANCE_GAP.as_secs_f64() {
+            self.start = Some(now);
+        }
+        let target = if present {
+            self.pending = 0.;
+            1.
+        } else if self.pending < STANCE_GAP.as_secs_f64() {
+            self.pending += dt;
+            if self.pending >= STANCE_GAP.as_secs_f64() {
+                if let Some(start) = self.start.take() {
+                    let end = now - Duration::from_secs_f64(self.pending - dt);
+                    let duration = end.saturating_duration_since(start).as_secs_f64();
+                    self.completed = None;
+                    self.cycle_duty = self.previous_end.replace(end).and_then(|previous| {
+                        let cycle = end.saturating_duration_since(previous).as_secs_f64();
+                        (cycle > duration && cycle <= 2.5).then(|| duration / cycle)
+                    });
+                    if (0.08..=2.5).contains(&duration) {
+                        self.completed = Some((now, duration));
+                    }
+                }
+                // Undo the contribution of the provisional contact interval.
+                *duty -= -(-(self.pending - dt) / 0.35).exp_m1();
+                0.
+            } else {
+                1.
+            }
+        } else {
+            0.
+        };
+        *duty += -(-dt / 0.35).exp_m1() * (target - *duty);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaceModel {
     Legacy,
@@ -427,6 +584,7 @@ const MIN_SWING_FOR_LANDING: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct CadenceState {
+    missing: [bool; 2],
     hz: f64,
     instant_hz: f64,
     interval: f64,
@@ -610,6 +768,22 @@ impl CadenceState {
             self.last_foot = None;
         }
     }
+    // Resynchronize a shoe when its reports resume after a gap. The gap
+    // cannot supply a landing edge or leave a stale swing timer running.
+    fn resync(&mut self, fresh: [bool; 2], grounded: [bool; 2]) {
+        for i in 0..2 {
+            if !fresh[i] {
+                self.missing[i] = true;
+            } else if std::mem::take(&mut self.missing[i]) {
+                if i == 0 {
+                    self.prev_l = grounded[0];
+                } else {
+                    self.prev_r = grounded[1];
+                }
+                self.off_since[i] = None;
+            }
+        }
+    }
     fn end_episode(&mut self) {
         self.hz = 0.0;
         self.instant_hz = 0.0;
@@ -723,14 +897,24 @@ pub struct Model {
     sprint_sensor_stale: bool,
     pub(super) cadence: f64,
     contact_score: Option<f64>,
+    classifier_support: [OpticalSupport; 2],
     stride_start: [Option<Instant>; 2],
     stride_integral: [[f64; 2]; 2],
     stride_prev: [[f64; 2]; 2],
     stride_complete: [Option<(Instant, f64)>; 2],
-    /// Recent completed step displacements. Kept across brief stale reports
-    /// so a receiver stall does not remove the classifier's stride feature.
-    stride_history: VecDeque<(Instant, f64)>,
+    /// Contact pulses close after this long without a detected shoe, so a
+    /// brief optical flicker inside one stance does not split a step.
+    stride_pending_end: [Option<Instant>; 2],
+    /// Recent completed stance displacements for each shoe. Keeping the two
+    /// shoes separate prevents one shoe's sample count from dominating the
+    /// stride feature. Retained across brief stale reports for the classifier.
+    stride_history: [VecDeque<(Instant, f64)>; 2],
     stride_score: Option<f64>,
+    /// Longer-window contact duty for the classifier. Summing the two shoe
+    /// duty EMAs still carries stride-phase ripple at walking cadence; one
+    /// second averages about one and a half stride cycles without hiding a
+    /// real gait change for long.
+    classifier_contact: Option<(Instant, f64)>,
     gait_pace_ready: bool,
     gait_fast_since: Option<Instant>,
     gait_low_since: Option<Instant>,
@@ -806,12 +990,24 @@ impl Model {
     }
 
     fn clear_stride_evidence(&mut self) {
+        for shoe in &mut self.classifier_support {
+            shoe.bridged = false;
+            shoe.uncertain = false;
+            shoe.period = None;
+            shoe.retained = None;
+            shoe.completed = None;
+            shoe.start = None;
+            shoe.previous_end = None;
+            shoe.cycle_duty = None;
+        }
         self.stride_start = [None; 2];
         self.stride_complete = [None; 2];
+        self.stride_pending_end = [None; 2];
         self.stride_integral = [[0.0; 2]; 2];
         self.stride_prev = [[0.0; 2]; 2];
-        self.stride_history.clear();
+        self.stride_history = std::array::from_fn(|_| VecDeque::new());
         self.stride_score = None;
+        self.classifier_contact = None;
     }
 
     pub fn stride_score(&self) -> Option<f64> {
@@ -825,29 +1021,73 @@ impl Model {
     /// survives short stale gaps because the last completed steps remain valid
     /// for the current movement episode.
     pub fn stride_displacement(&self) -> Option<f64> {
-        if self.stride_history.is_empty() {
-            return None;
+        let side_median = |history: &VecDeque<(Instant, f64)>| -> Option<f64> {
+            // A stride window that has just restarted after a stop is not a
+            // stable displacement estimate yet. Wait for at least three
+            // completed steps so the short first steps cannot drag the
+            // classifier score toward walking.
+            if history.len() < 3 {
+                return None;
+            }
+            let mut values = [0.0; 4];
+            let mut count = 0;
+            for &(_, value) in history.iter().rev().take(4) {
+                values[count] = value;
+                count += 1;
+            }
+            values[..count].sort_by(f64::total_cmp);
+            let mid = count / 2;
+            Some(if count % 2 == 1 {
+                values[mid]
+            } else {
+                0.5 * (values[mid - 1] + values[mid])
+            })
+        };
+        let left = side_median(&self.stride_history[0]);
+        let right = side_median(&self.stride_history[1]);
+        match (left, right) {
+            (Some(a), Some(b)) => Some(0.5 * (a + b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
-        let mut values = [0.0; 4];
-        let mut count = 0;
-        for &(_, value) in self.stride_history.iter().rev().take(4) {
-            values[count] = value;
-            count += 1;
-        }
-        values[..count].sort_by(f64::total_cmp);
-        let mid = count / 2;
-        Some(if count % 2 == 1 {
-            values[mid]
-        } else {
-            0.5 * (values[mid - 1] + values[mid])
-        })
     }
+    /// Effort is unknown without a calibrated bilateral stance reference.
+    pub fn gait_effort(&self) -> Option<sprint_classifier::GaitEffort> {
+        self.sprint_classifier_state.effort
+    }
+
     pub fn contact_score(&self) -> Option<f64> {
         self.contact_score
     }
     pub fn cadence_hz(&self) -> f64 {
         self.calibration_cadence.hz
     }
+    // A short interval of measured bilateral optical absence can occur
+    // between slides. Suppress output while quiet, but keep the bounded
+    // classifier history. A planted stop or reversal must release it.
+    fn between_slides(&self, sample: &Sample) -> bool {
+        !self.sprint_reversed
+            && !sample.gl
+            && !sample.gr
+            && self
+                .last_usable_motion
+                .is_some_and(|at| sample.time.saturating_duration_since(at) <= MOTION_RESET_GAP)
+    }
+
+    pub(crate) fn classifier_sample(&self, sample: &Sample) -> FeaturePoint {
+        let mut point =
+            self.classifier_features(sample.fresh_left && sample.fresh_right, sample.time);
+        if sample.fresh_left
+            && sample.fresh_right
+            && self.sprint_inhibited
+            && !self.between_slides(sample)
+        {
+            point.fresh = true;
+            point.moving = false;
+        }
+        point
+    }
+
     pub fn classifier_features(&self, fresh: bool, time: Instant) -> FeaturePoint {
         // Use the smoothed cadence estimate: the newest single-step interval
         // jitters with report loss and can dip into the running band during a
@@ -855,17 +1095,28 @@ impl Model {
         let cadence = self.calibration_cadence.hz;
         let cadence =
             (self.fit_cadence > 0.0 && heading::valid_cadence(cadence)).then_some(cadence);
-        // Measured slide displacement of the most recent completed step.
-        // The optical shoe vector is integrated over the foot's slide pulse,
-        // so this is relative foot travel on the plate, not pace × cadence
-        // and not an absolute length in metres.
+        // Per-foot median of recent stance travel. The optical shoe vector
+        // is integrated over each contact cycle, so this is relative slide
+        // travel on the plate; it is not an absolute length in centimetres.
         let stride_length = self.stride_displacement();
         // Sensor freshness is kept separate from movement inhibition so an
         // explicit stop or reversal clears sprint immediately, while missing
         // shoe reports can use the classifier's bounded stale hold.
         let reversed = self.sprint_inhibited && !self.sprint_sensor_stale && self.moving;
         FeaturePoint {
+            interrupted: self
+                .classifier_support
+                .each_ref()
+                .map(|foot| foot.uncertain || foot.retained.is_some() || foot.interrupted),
             t: time,
+            cycle_duty: self
+                .classifier_support
+                .each_ref()
+                .map(|foot| foot.recent(time).and_then(|v| v.2)),
+            stance: self
+                .classifier_support
+                .each_ref()
+                .map(|foot| foot.recent(time).map(|(t, d, _)| (t, d))),
             peak: self
                 .gait_peaks
                 .front()
@@ -876,7 +1127,10 @@ impl Model {
                     self.sprint_speed.map_or(self.out_speed, |(_, speed)| speed)
                 })),
                 cadence,
-                self.contact_score(),
+                self.classifier_support[0]
+                    .duty
+                    .zip(self.classifier_support[1].duty)
+                    .and_then(|_| self.classifier_contact.map(|(_, value)| value)),
                 stride_length,
             ],
             moving: self.moving && !reversed,
@@ -987,12 +1241,11 @@ impl Model {
                 .sprint_reference
                 .get_or_insert_with(|| Box::new(Model::default()));
             reference.update_core(sample, reference_params, response);
-            if self.sprint_inhibited && (cache.classifier.is_some() || !self.sprint_sensor_stale) {
+            if self.sprint_inhibited && cache.classifier.is_none() && !self.sprint_sensor_stale {
                 reference.clear_sprint();
             }
             if let Some(classifier) = cache.classifier {
-                let point = reference
-                    .classifier_features(sample.fresh_left && sample.fresh_right, sample.time);
+                let point = reference.classifier_sample(sample);
                 self.sprinting = self.sprint_classifier_state.update(&point, &classifier);
             } else {
                 self.sprinting = reference.sprinting;
@@ -1006,7 +1259,9 @@ impl Model {
             // it without an extra clear.
             if cache.classifier.is_some() && !self.sprint_sensor_stale {
                 self.clear_sprint();
-                self.sprint_classifier_state.clear_and_hold(sample.time);
+                if !self.between_slides(sample) {
+                    self.sprint_classifier_state.clear_and_hold(sample.time);
+                }
             }
         }
     }
@@ -1071,12 +1326,16 @@ impl Model {
             self.clear_sprint();
             self.sprint_classifier_state = ClassifierState::default();
         }
-        if left_grounded != right_grounded {
+        if sample.fresh_left && sample.fresh_right && left_grounded != right_grounded {
             self.contact_alternation = true;
         }
 
         let sensor_heading = quaternion_heading(quaternion);
 
+        let fresh = [sample.fresh_left, sample.fresh_right];
+        let grounded = [left_grounded, right_grounded];
+        self.legacy_cadence.resync(fresh, grounded);
+        self.calibration_cadence.resync(fresh, grounded);
         self.legacy_cadence
             .update(now, left_grounded, right_grounded, legacy_steps, false);
         self.cadence = self.legacy_cadence.hz;
@@ -1092,7 +1351,8 @@ impl Model {
         // flag is set while the shoes still report valid sliding motion. Use
         // the fresh reports rather than injecting a zero-speed gap. With one
         // grounded shoe, trust only the grounded shoe.
-        let neither_grounded = !left_grounded && !right_grounded;
+        let neither_grounded =
+            !(left_grounded && sample.fresh_left || right_grounded && sample.fresh_right);
         let left_motion = if (left_grounded || neither_grounded) && sample.fresh_left {
             left.unwrap_or((0, 0))
         } else {
@@ -1163,7 +1423,6 @@ impl Model {
         let right_active = sample.fresh_right
             && f64::from(right_motion.0).hypot(f64::from(right_motion.1))
                 >= f64::from(params.deadzone);
-
         if left_active {
             self.last_active_l = Some(now);
         }
@@ -1214,15 +1473,32 @@ impl Model {
                     || self.last_sprint.is_some_and(|at| {
                         now.saturating_duration_since(at) <= SPRINT_RECENT_QUIET_WINDOW
                     });
+                // A fitted classifier uses its own amplitude floor; the manual
+                // threshold is only its unused fallback and can sit far above
+                // the fitted pace scale. Do not let that fallback lengthen the
+                // stop hold after running.
+                let pace_gate = if params.sprint_classifier_enabled != 0.0
+                    && params.sprint_classifier_floor > 0.0
+                {
+                    params.sprint_classifier_floor
+                } else {
+                    params.sprint_threshold
+                };
                 let decelerating = match (self.sprint_fast_speed, self.sprint_speed) {
                     (Some((_, fast)), Some((_, slow))) => {
                         fast < slow * SPRINT_QUIET_DECEL_RATIO
                             && self.last_raw_sprint_speed
-                                > f64::from(params.sprint_threshold) * SPRINT_QUIET_MIN_PACE_RATIO
+                                > f64::from(pace_gate) * SPRINT_QUIET_MIN_PACE_RATIO
                     }
                     _ => false,
                 };
-                self.quiet_sprint_stale = recent_sprint && decelerating;
+                // A fitted classifier can release before the final braking
+                // frame even when the preceding gait was running. The
+                // deceleration itself is then evidence for the shorter stop
+                // hold; do not wait for a sprint latch that already ended.
+                let running_stop =
+                    recent_sprint || (params.sprint_classifier_enabled != 0.0 && decelerating);
+                self.quiet_sprint_stale = running_stop && decelerating;
             }
             if !sample.fresh_left || !sample.fresh_right {
                 self.quiet_sensor_gap = true;
@@ -1827,11 +2103,45 @@ impl Model {
 
         self.apply_directional_gain(params, movement_angle, turn_factor);
 
+        self.classifier_support[0].track(sample.fresh_left, left_grounded, report_gap_seconds, now);
+        self.classifier_support[1].track(
+            sample.fresh_right,
+            right_grounded,
+            report_gap_seconds,
+            now,
+        );
+        if self
+            .classifier_support
+            .iter()
+            .any(|shoe| shoe.duty.is_none())
+        {
+            self.classifier_contact = None;
+        }
+        if let (Some(left), Some(right)) = (
+            self.classifier_support[0].duty,
+            self.classifier_support[1].duty,
+        ) {
+            let contact = left + right;
+            self.classifier_contact = Some(match self.classifier_contact {
+                Some((at, previous)) => {
+                    let dt = now.saturating_duration_since(at).as_secs_f64();
+                    if !sample.fresh_left || !sample.fresh_right || dt > REPORT_GAP {
+                        (now, previous)
+                    } else if dt > 0.0 {
+                        let alpha = -(-dt / 0.5).exp_m1();
+                        (now, previous + alpha * (contact - previous))
+                    } else {
+                        (now, contact)
+                    }
+                }
+                None => (now, contact),
+            });
+        }
         if sample.fresh_left && sample.fresh_right {
             // Contact is a slowly varying gait-state estimate. A missing-report
             // stall must not jump it across the gap to the first recovered
             // sample; hold the previous estimate until normal reports resume.
-            if report_gap_seconds <= 0.05 {
+            if report_gap_seconds <= REPORT_GAP {
                 let contact = f64::from(u8::from(left_grounded) + u8::from(right_grounded));
                 let alpha = -(-report_gap_seconds / 0.35).exp_m1();
                 let old = self.contact_score.unwrap_or(contact);
@@ -1846,18 +2156,24 @@ impl Model {
         }
         for (i, motion) in [left_motion, right_motion].into_iter().enumerate() {
             let fresh = [sample.fresh_left, sample.fresh_right][i];
+            let contact = [left_grounded, right_grounded][i];
             let vector = [-f64::from(motion.0), f64::from(motion.1)];
-            let strength = vector[0].hypot(vector[1]);
-            let active = fresh && strength >= 40.0;
-            if !fresh || report_gap_seconds > 0.10 {
+            // A stance owns its contact interval, including slow low-amplitude
+            // travel. Keep the amplitude pulse path when the shoe is outside
+            // contact, so older captures and the simulator remain supported.
+            let active = contact || vector[0].hypot(vector[1]) >= 40.0;
+            if !fresh || report_gap_seconds > STRIDE_REPORT_GAP {
                 self.stride_start[i] = None;
                 self.stride_integral[i] = [0.0; 2];
                 self.stride_prev[i] = [0.0; 2];
                 self.stride_complete[i] = None;
+                self.stride_pending_end[i] = None;
             } else if active {
+                self.stride_pending_end[i] = None;
                 if self.stride_start[i].is_none() {
                     self.stride_start[i] = Some(now);
                     self.stride_integral[i] = [0.0; 2];
+                    self.stride_prev[i] = [0.0; 2];
                 } else {
                     for axis in 0..2 {
                         self.stride_integral[i][axis] +=
@@ -1865,30 +2181,36 @@ impl Model {
                     }
                 }
                 self.stride_prev[i] = vector;
-            } else if let Some(start) = self.stride_start[i].take() {
-                let duration = now.saturating_duration_since(start).as_secs_f64();
-                if (0.10..=1.2).contains(&duration) {
-                    let displacement = self.stride_integral[i][0].hypot(self.stride_integral[i][1]);
-                    self.stride_complete[i] = Some((now, displacement));
-                    self.stride_history.push_back((now, displacement));
-                    while self.stride_history.len() > 6 {
-                        self.stride_history.pop_front();
+            } else {
+                // Debounce optical contact flicker. The stance closes only after
+                // a short continuous absence; a long stride keeps its full travel.
+                self.stride_prev[i] = [0.0; 2];
+                if let Some(start) = self.stride_start[i] {
+                    let end = *self.stride_pending_end[i].get_or_insert(now);
+                    if now.saturating_duration_since(end) >= STANCE_GAP {
+                        let duration = end.saturating_duration_since(start).as_secs_f64();
+                        let displacement =
+                            self.stride_integral[i][0].hypot(self.stride_integral[i][1]);
+                        if (0.08..=2.5).contains(&duration) && displacement > 1.0 {
+                            self.stride_complete[i] = Some((end, displacement));
+                            let history = &mut self.stride_history[i];
+                            history.push_back((end, displacement));
+                            while history.len() > 6 {
+                                history.pop_front();
+                            }
+                        }
+                        self.stride_start[i] = None;
+                        self.stride_pending_end[i] = None;
+                        self.stride_integral[i] = [0.0; 2];
                     }
                 }
-                self.stride_integral[i] = [0.0; 2];
-                self.stride_prev[i] = [0.0; 2];
             }
         }
         if !sample.fresh_left || !sample.fresh_right {
-            // A stale shoe cannot contribute a complete pair, but recent
-            // completed steps remain available to the stride feature until
-            // the episode actually stops or reverses.
-            self.stride_start = [None; 2];
+            // Never mix completed displacement from opposite sides of a loss.
             self.stride_complete = [None; 2];
-            self.stride_integral = [[0.0; 2]; 2];
-            self.stride_prev = [[0.0; 2]; 2];
         }
-        if !self.moving
+        if (!self.moving && !both_stale)
             || (gait_mode
                 && gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES))
         {
@@ -2123,9 +2445,10 @@ impl Model {
             || (direct_precision && !in_trough)
             || !sample.fresh_left
             || !sample.fresh_right
-            || gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES)
         {
             self.slide.clear();
+            self.short.clear();
+        } else if gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES) {
             self.short.clear();
         }
         if expired {
@@ -2142,20 +2465,9 @@ impl Model {
             self.gait_low_since = None;
         } else if in_trough {
             // Hold the completed-stride pace through the dead time between
-            // pushes. Feed the zero into the stride window so the average
-            // decays naturally when the user really stops, but never reset
-            // the gait state for a normal inter-step gap.
-            let cadence = self.calibration_cadence.phase_hz(now);
-            let period = if heading::valid_cadence(cadence) {
-                (1.0 / cadence).clamp(0.2, 0.67)
-            } else {
-                GAIT_TROUGH_WINDOW_SECONDS
-            };
-            self.slide.push(now, 0.0, period);
-            self.short.push(now, 0., period * 2.0);
-            // Preserve the measured pace across a transfer. A fixed minimum
-            // can accelerate a tiny slide after the shoe has stopped.
-            self.amp = self.quiet_amp * 0.95;
+            // pushes. A confirmed stop releases the windows; feeding zeros
+            // into a normal stride gap would collapse the first returning push.
+            self.amp = self.quiet_amp;
             self.energy = self.amp * self.amp;
             self.gait_low_since = None;
         } else if direct_precision {
@@ -2264,6 +2576,9 @@ impl Model {
                     0.
                 };
                 self.amp = mean.max(floor);
+                if gait_direction.is_some_and(|(_, delta)| delta.abs() >= REVERSAL_ANGLE_DEGREES) {
+                    self.amp = self.amp.min(input);
+                }
                 self.energy = self.amp * self.amp;
             }
         }
@@ -2623,3 +2938,36 @@ mod tests;
 
 #[cfg(test)]
 mod calibrated_tests;
+
+#[test]
+fn classifier_distinguishes_slide_gaps_from_stops_and_missing_reports() {
+    let start = Instant::now();
+    let mut model = Model {
+        sprint_inhibited: true,
+        last_usable_motion: Some(start),
+        ..Model::default()
+    };
+    let mut s = Sample {
+        time: start + Duration::from_millis(180),
+        q: [1., 0., 0., 0.],
+        left: None,
+        right: None,
+        gl: false,
+        gr: false,
+        fresh_left: true,
+        fresh_right: true,
+    };
+    assert!(!model.classifier_sample(&s).fresh);
+    s.gl = true;
+    let stop = model.classifier_sample(&s);
+    assert!(stop.fresh && !stop.moving);
+    s.fresh_right = false;
+    assert!(!model.classifier_sample(&s).fresh);
+    s.fresh_right = true;
+    s.gl = false;
+    model.sprint_reversed = true;
+    assert!(model.classifier_sample(&s).fresh);
+    model.sprint_reversed = false;
+    s.time = start + MOTION_RESET_GAP + Duration::from_millis(1);
+    assert!(model.classifier_sample(&s).fresh);
+}

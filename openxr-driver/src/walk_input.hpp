@@ -40,21 +40,25 @@ class WalkInput {
     WalkInput(const WalkInput&) = delete;
     WalkInput& operator=(const WalkInput&) = delete;
 
-    bool read(float& x, float& y, Clock::time_point now = Clock::now()) {
+    bool read(float& x, float& y, Clock::time_point now = Clock::now(),
+              Clock::time_point* expires = nullptr) {
         KatInput frame{};
-        if (!read_sample(frame, now) || (frame.buttons & KATWALK_INPUT_GAMEPAD))
+        if (!read_sample(frame, now, expires) || (frame.buttons & KATWALK_INPUT_GAMEPAD))
             return false;
 
         return movement(frame, x, y);
     }
 
     // Consumers share the same sequence/freshness checks, including neutral samples.
-    bool read_sample(KatInput& frame, Clock::time_point now = Clock::now()) {
+    bool read_sample(KatInput& frame, Clock::time_point now = Clock::now(),
+                     Clock::time_point* expires = nullptr) {
         std::lock_guard<std::mutex> guard(mutex_);
         // Prefer the most recently proven source; no path scans during
         // ordinary live delivery.
         if (active_ < sources_.size() && sample(sources_[active_], now)) {
             frame = sources_[active_].frame;
+            if (expires)
+                *expires = sources_[active_].changed + stale_after;
             return true;
         }
 
@@ -63,6 +67,8 @@ class WalkInput {
             if (sample(sources_[i], now)) {
                 active_ = i;
                 frame = sources_[i].frame;
+                if (expires)
+                    *expires = sources_[i].changed + stale_after;
                 return true;
             }
         }

@@ -25,7 +25,7 @@ This is an independently maintained community application for compatibility with
 - Reads body and shoe sensors, battery estimates and report rates.
 - Provides movement profiles, per-game settings and shoe calibration.
 - Supports SteamVR/OpenVR, OpenXR and an OpenXR wrist HUD.
-- Offers optional Xbox-compatible gamepad output.
+- Selects VR, virtual gamepad, or safe neutral routing automatically per running game, with explicit launcher overrides.
 - Keeps local walk history and estimates steps, distance and calories.
 - Provides optional read-only account statistics, guest community listings and GitHub release checks.
 
@@ -100,7 +100,9 @@ Set up device permissions below before launching. Close SteamVR and VR games bef
 
 The installer registers the OpenXR layer and detects SteamVR in standard native Steam directories. Other layouts may require manual registration. It does not change the selected headset runtime.
 
-Wake the direction sensor and both shoes, then recenter while facing forward. Use Movement to adjust pace and direction for your games. For games that accept gamepad movement, install the optional uinput rule and run `./run --gamepad` instead. This mode is separate from VR movement injection.
+Install the virtual gamepad uinput rule below before using automatic mode: the launcher keeps the gamepad adapter ready and routes movement to it for catalogued gamepad games. Wake the direction sensor and both shoes, then recenter while facing forward. Use Movement to adjust pace and direction for your games. `./run` (or `./run --auto`) chooses VR when the game loads an OpenXR/OpenVR input API, the virtual gamepad for a catalogued gamepad title, and neutral VR output for an unverified game until its input API is observed. Force either path with `./run --vr` or `./run --gamepad`. The modes are mutually exclusive; VR and gamepad consumers reject frames marked for the other route.
+
+At startup and during operation, the desktop controller rescans installed Steam games for SteamVR `actions.json` manifests and `.vrmanifest` references, generates per-game treadmill bindings, and updates generator-owned entries in the source driver profile. It prefers a clear left-hand 2D movement action, can use a strong scalar action fallback, understands movement labels in multiple languages, and removes stale automatic entries when a profile no longer qualifies. Existing profile entries, user bindings and non-owned files are preserved. Local community profiles can be added as versioned JSON under `~/.config/katwalk/compatibility/` (see the [compatibility notes](docs/README.md#automatic-bindings-and-compatibility)). OpenXR movement interception is path-based and generic. Generated, inferred or fallback bindings are not proof of in-game compatibility; check the Game Library status and verify movement in each title after restarting SteamVR.
 
 The Updates panel checks GitHub for stable releases at startup and periodically. On a writable, user-owned AppImage, choose **Download and restart** to download and verify the new image before replacing the existing file. Stop walking, finish calibration and close VR games before updating. Source builds link to the release page. Updates are never installed without your approval.
 
@@ -117,7 +119,7 @@ sudo udevadm trigger --subsystem-match=hidraw
 sudo udevadm trigger --subsystem-match=usb
 ```
 
-For optional gamepad output:
+For virtual gamepad output (used by automatic mode for catalogued gamepad games):
 
 ```sh
 sudo install -m644 udev/71-katvr-uinput.rules /etc/udev/rules.d/71-katvr-uinput.rules

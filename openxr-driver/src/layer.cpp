@@ -141,10 +141,6 @@ kat::WalkInput& walkInput() {
     return reader;
 }
 
-bool readWalk(float& x, float& y) {
-    return walkInput().read(x, y);
-}
-
 struct Dispatch {
     PFN_xrGetInstanceProcAddr nextGIPA = nullptr;
     PFN_xrGetActionStateVector2f nextGetV2f = nullptr;
@@ -187,12 +183,10 @@ std::mutex g_mtx;
 bool g_hudEnabled = false;
 std::map<XrAction, kat::MovementBinding> g_boundMovement;
 std::map<XrAction, kat::MovementBinding> g_suggestedMovement;
-struct InjectedValue {
-    bool active = false;
-    float x = 0;
-    float y = 0;
+struct SessionMovement : kat::SyncedWalk {
+    std::map<std::pair<XrAction, XrPath>, kat::WalkActionHistory> actions;
 };
-std::map<std::pair<XrAction, XrPath>, InjectedValue> g_injected;
+std::map<XrSession, SessionMovement> g_movement;
 kat::OutputStatusWriter g_xrOutput("openxr");
 
 void invalidateMovementBindings() {
@@ -268,19 +262,26 @@ kat::MovementAxis movementAxis(XrSession session, const XrActionStateGetInfo& gi
                               gi.subactionPath == XR_NULL_PATH, scalar);
 }
 
-void reportInjectedMovement(const XrActionStateGetInfo& action_info, XrBool32& changed,
-                            bool injected, float x, float y) {
+void mergeMovement(XrSession session, const XrActionStateGetInfo& info, kat::MovementAxis axis,
+                   XrBool32& changed, float& x, float& y) {
+    bool injected;
     {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        auto& previous = g_injected[{action_info.action, action_info.subactionPath}];
-        const bool was_injected = previous.active;
-        const bool differs = kat::injected_state_changed(was_injected, previous.x, previous.y,
-                                                         injected, x, y);
-        previous = {injected, injected ? x : 0.f, injected ? y : 0.f};
-        if (injected || was_injected)
-            changed = differs ? XR_TRUE : XR_FALSE;
+        std::lock_guard<std::mutex> lock(g_mtx);
+        const auto found = g_movement.find(session);
+        if (found == g_movement.end())
+            return;
+        auto& movement = found->second;
+        movement.checkExpiry(kat::WalkInput::Clock::now());
+        if (axis == kat::MovementAxis::Vector)
+            injected = kat::merge_walk_vector(movement.x, movement.y, x, y);
+        else if (axis == kat::MovementAxis::X)
+            injected = kat::merge_walk_axis(movement.x, x);
+        else
+            injected = kat::merge_walk_axis(movement.y, y);
+        auto& history = movement.actions[{info.action, info.subactionPath}];
+        changed = history.observe(movement.generation, changed, injected, x, y) ? XR_TRUE : XR_FALSE;
     }
-    g_xrOutput.report(kat::OutputReady, x, y);
+    g_xrOutput.report(kat::OutputReady, injected ? x : 0, injected ? y : 0);
 }
 
 // Forward runtime reference-space changes to the daemon to realign locomotion.
@@ -2162,7 +2163,11 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(XrSession session,
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroySession(XrSession session) {
     hud::destroy();
-    invalidateMovementBindings();
+    {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        g_boundMovement.clear();
+        g_movement.erase(session);
+    }
     g_xrOutput.close();
 
     return g.nextDestroySession ? g.nextDestroySession(session) : XR_SUCCESS;
@@ -2205,10 +2210,18 @@ katwalk_xrAttachSessionActionSets(XrSession session, const XrSessionActionSetsAt
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrSyncActions(XrSession session,
                                                      const XrActionsSyncInfo* si) {
-    if (g_hudEnabled && si)
-        return hud::syncWithOurs(session, si);
-
-    return g.nextSyncActions ? g.nextSyncActions(session, si) : XR_ERROR_FUNCTION_UNSUPPORTED;
+    const XrResult result = g_hudEnabled && si
+                                ? hud::syncWithOurs(session, si)
+                                : (g.nextSyncActions ? g.nextSyncActions(session, si)
+                                                     : XR_ERROR_FUNCTION_UNSUPPORTED);
+    // Take one coherent pair for both scalar actions and every repeated
+    // getter, including locomotion-only sessions with the HUD disabled.
+    std::lock_guard<std::mutex> lock(g_mtx);
+    if (result == XR_SUCCESS)
+        g_movement[session].sync(walkInput(), kat::WalkInput::Clock::now());
+    else
+        g_movement.erase(session);
+    return result;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(
@@ -2221,23 +2234,8 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(
     if (!state->isActive || movementAxis(session, *action_info, false) != kat::MovementAxis::Vector)
         return result;
 
-    float walk_x = 0;
-    float walk_y = 0;
-    bool injected = false;
-    if (readWalk(walk_x, walk_y)) {
-        if (kat::merge_walk_axis(walk_x, state->currentState.x)) {
-            injected = true;
-        } else
-            walk_x = 0;
-        if (kat::merge_walk_axis(walk_y, state->currentState.y)) {
-            injected = true;
-        } else
-            walk_y = 0;
-    }
-
-    reportInjectedMovement(*action_info, state->changedSinceLastSync, injected,
-                           injected ? walk_x : 0, injected ? walk_y : 0);
-
+    mergeMovement(session, *action_info, kat::MovementAxis::Vector,
+                  state->changedSinceLastSync, state->currentState.x, state->currentState.y);
     return result;
 }
 
@@ -2252,17 +2250,10 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateFloat(
     if (axis != kat::MovementAxis::X && axis != kat::MovementAxis::Y)
         return result;
 
-    float walk_x = 0;
-    float walk_y = 0;
-    bool injected = false;
-    if (readWalk(walk_x, walk_y)) {
-        const float value = axis == kat::MovementAxis::X ? walk_x : walk_y;
-        injected = kat::merge_walk_axis(value, state->currentState);
-    }
-
-    reportInjectedMovement(*action_info, state->changedSinceLastSync, injected,
-                           injected && axis == kat::MovementAxis::X ? walk_x : 0,
-                           injected && axis == kat::MovementAxis::Y ? walk_y : 0);
+    float other = 0;
+    const bool is_x = axis == kat::MovementAxis::X;
+    mergeMovement(session, *action_info, axis, state->changedSinceLastSync,
+                  is_x ? state->currentState : other, is_x ? other : state->currentState);
     return result;
 }
 
@@ -2273,7 +2264,10 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyAction(XrAction action) {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_boundMovement.erase(action);
         g_suggestedMovement.erase(action);
-        std::erase_if(g_injected, [&](const auto& entry) { return entry.first.first == action; });
+        for (auto& [session, movement] : g_movement)
+            std::erase_if(movement.actions, [&](const auto& entry) {
+                return entry.first.first == action;
+            });
     }
 
     return r;
@@ -2286,7 +2280,7 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyInstance(XrInstance instance) {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_boundMovement.clear();
         g_suggestedMovement.clear();
-        g_injected.clear();
+        g_movement.clear();
     }
     walkInput().close();
     g_xrOutput.close();
@@ -2342,7 +2336,7 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetInstanceProcAddr(XrInstance instance
             {"xrEndFrame", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrEndFrame),
              HookGate::hud_enabled},
             {"xrSyncActions", reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrSyncActions),
-             HookGate::hud_enabled},
+             HookGate::always},
         };
 
         for (const auto& hook : hooks) {

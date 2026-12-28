@@ -121,6 +121,34 @@ impl KatwalkApp {
             });
         });
         ui.add_space(SP_M);
+        settings_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(emphasis("Movement output", 14.0));
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        live.output_backend, live.output_selection
+                    ))
+                    .strong(),
+                );
+                if !live.backend_reason.is_empty() {
+                    ui.label(weak(&live.backend_reason));
+                }
+            });
+            if let Some(appid) = live.game_appid.as_deref()
+                && let Some(tier) = live.compatibility_tiers.get(appid)
+            {
+                ui.label(RichText::new(tier.label()).strong());
+            }
+            if !live.input_binding.is_empty() {
+                ui.label(weak(&live.input_binding));
+            } else {
+                ui.label(weak(
+                    "OpenXR action paths are intercepted automatically; OpenVR bindings are discovered from installed action manifests.",
+                ));
+            }
+        });
+        ui.add_space(SP_S);
         let entries = self.library();
 
         if entries.is_empty() {
@@ -183,6 +211,13 @@ impl KatwalkApp {
             for (index, (entry, active, count)) in rows.iter().enumerate() {
                 let tile_rect = layout.tile(grid.min, index);
                 let width = tile_rect.width();
+                let tier = live.compatibility_tiers.get(&entry.appid);
+                let hover_text = match tier {
+                    Some(tier) => {
+                        format!("Configure {}\nCompatibility: {}", entry.name, tier.label())
+                    }
+                    None => format!("Configure {}", entry.name),
+                };
                 let response = ui
                     .interact(
                         tile_rect,
@@ -190,7 +225,7 @@ impl KatwalkApp {
                         egui::Sense::click(),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("Configure {}", entry.name));
+                    .on_hover_text(hover_text);
 
                 if response.clicked()
                     || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -259,10 +294,14 @@ impl KatwalkApp {
                     text_main(),
                 );
                 let meta = match (entry.custom, *count > 0) {
-                    (true, true) => "Local game · Custom settings",
-                    (true, false) => "Local game",
-                    (false, true) => "Custom settings",
-                    (false, false) => "Steam",
+                    (true, true) => "Local game · Custom settings".to_owned(),
+                    (true, false) => "Local game".to_owned(),
+                    (false, true) => "Custom settings".to_owned(),
+                    (false, false) => "Steam".to_owned(),
+                };
+                let meta = match tier {
+                    Some(tier) => format!("{meta} · {}", tier.short_label()),
+                    None => meta,
                 };
                 if self.library_list {
                     let c = tile_rect.right_center() - Vec2::new(24., 0.);
@@ -285,7 +324,7 @@ impl KatwalkApp {
                 text_painter.text(
                     egui::pos2(text_left, meta_y),
                     egui::Align2::LEFT_CENTER,
-                    meta,
+                    &meta,
                     egui::FontId::proportional(12.0),
                     muted(),
                 );

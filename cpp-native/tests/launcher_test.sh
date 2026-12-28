@@ -42,7 +42,7 @@ fi
 printf 'ready\n' > "$MOCK_DIR/$role.ready"
 
 while [[ ! -f "$MOCK_DIR/app.ready" || ! -f "$MOCK_DIR/overlay.ready" ||
-         ( ${KATWALK_OUTPUT_MODE:-} == gamepad && ! -f "$MOCK_DIR/gamepad.ready" ) ]]; do
+         ( ${KATWALK_OUTPUT_MODE:-vr} != vr && ! -f "$MOCK_DIR/gamepad.ready" ) ]]; do
     sleep .01
 done
 
@@ -63,6 +63,7 @@ EOF
 
 install -m 755 "$root/mock" "$root/native-ui/target/release/katwalk-ui"
 install -m 755 "$root/mock" "$root/cpp-native/bin/katwalk-overlay"
+install -m 755 "$root/mock" "$root/cpp-native/bin/katwalk-gamepad"
 
 run_case() {
     local expected="$1" survivor="$2"
@@ -99,13 +100,17 @@ expect_failure() {
 # Missing builds must fail before any child starts, with actionable commands.
 app="$root/native-ui/target/release/katwalk-ui"
 overlay="$root/cpp-native/bin/katwalk-overlay"
+gamepad="$root/cpp-native/bin/katwalk-gamepad"
 mv "$app" "$app.off"
 expect_failure 1 'cargo build --locked --release --manifest-path native-ui/Cargo.toml' "$BASH" "$root/run"
 mv "$app.off" "$app"
 mv "$overlay" "$overlay.off"
 expect_failure 1 'Native C++ overlay not built' "$BASH" "$root/run"
 mv "$overlay.off" "$overlay"
+mv "$gamepad" "$gamepad.off"
+expect_failure 1 'Gamepad adapter not built' "$BASH" "$root/run"
 expect_failure 1 'Gamepad adapter not built' "$BASH" "$root/run" --gamepad
+mv "$gamepad.off" "$gamepad"
 [[ ! -e "$root/app.ready" && ! -e "$root/overlay.ready" ]]
 
 # Missing or incompatible prerequisites must be reported before any child starts.
@@ -129,13 +134,12 @@ expect_failure 1 'device ownership lock unavailable:' env PATH="$root/path" "$BA
 echo "Launcher exit propagation, sibling shutdown, existing-owner refusal and prerequisites: PASS"
 
 # Restart tests use the real launcher and a harmless executable in a path with spaces.
-install -m 755 "$root/mock" "$root/cpp-native/bin/katwalk-gamepad"
 image="$root/installed image.AppImage"
 cat > "$image" <<'EOF'
 #!/usr/bin/env bash
 set -eu
 [[ -f "$MOCK_DIR/overlay.stopped" ]]
-if [[ "$1" == --gamepad ]]; then [[ -f "$MOCK_DIR/gamepad.stopped" ]]; fi
+if [[ "$1" != --vr ]]; then [[ -f "$MOCK_DIR/gamepad.stopped" ]]; fi
 [[ $# == 1 && $(pwd -P) == / ]]
 [[ ! -v APPIMAGE && ! -v APPDIR && ! -v ARGV0 && ! -v OWD &&
    ! -v APPIMAGE_EXTRACT_AND_RUN && ! -v APPIMAGE_TEST_STALE &&
@@ -165,7 +169,7 @@ result=0
 APPDIR="$root" APPIMAGE="$image" KATWALK_APPIMAGE="$image" RESTART_ROLE=app \
     timeout --kill-after=2s 8s bash "$root/run" || result=$?
 [[ "$result" == 76 && ! -e "$root/restarted" && -f "$root/overlay.stopped" &&
-   -f "$root/advertised" && ! -s "$root/advertised" ]]
+   -f "$root/gamepad.stopped" && -f "$root/advertised" && ! -s "$root/advertised" ]]
 
 # CI checks the public launcher independently of the private packaging checkout.
 # Use the real AppRun when present, and an equivalent minimal advertisement fixture otherwise.
@@ -189,7 +193,7 @@ run_packaged() {
         timeout --kill-after=2s 8s "$root/AppRun" "$@"
 }
 
-for mode in --vr --gamepad; do
+for mode in --vr --gamepad --auto; do
     clear_restart_case
     RESTART_ROLE=app run_packaged "$mode"
     wait_for_file "$root/restarted"

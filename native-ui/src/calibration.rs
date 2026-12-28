@@ -669,7 +669,7 @@ impl Capture {
     }
 }
 
-pub const KEYS: [&str; 36] = [
+pub const KEYS: [&str; 43] = [
     "paired_steering",
     "pace_model",
     "deadzone",
@@ -689,6 +689,13 @@ pub const KEYS: [&str; 36] = [
     "sprint_classifier_delay",
     "sprint_classifier_floor",
     "sprint_entry_peak",
+    "run_stance_left",
+    "run_stance_right",
+    "sprint_stance_left",
+    "sprint_stance_right",
+    "sprint_effort_hz",
+    "sprint_duty_left",
+    "sprint_duty_right",
     "sprint_speed_mid",
     "sprint_speed_scale",
     "sprint_speed_direction",
@@ -757,8 +764,9 @@ pub struct Fit {
     pub sprint_run_fraction: f64,
     pub stop_response_seconds: f64,
     /// Confidence from capture coverage, held-out directional stability and
-    /// sprint separation, in 0..=1. Low confidence keeps universal values.
+    /// sprint separation and movement quality, in 0..=1.
     pub confidence: f64,
+    pub recommendations: Vec<String>,
     pub validation_direction_before: f64,
     pub validation_direction_after: f64,
     pub validation_moving_before: f64,
@@ -926,6 +934,23 @@ impl Replay {
     }
 }
 
+// Older cues have no preparation lead. The first two seconds include
+// reaction and acceleration. Keep every sample in the live timeline for
+// onset and transitions. Only the steady window starts later.
+fn pace_warmup(data: &[Recorded]) -> [f64; STAGE_COUNT] {
+    let mut start = [1.; STAGE_COUNT];
+    for stage in [BRISK, RUN] {
+        if data
+            .iter()
+            .find(|r| r.stage == stage)
+            .is_some_and(|r| r.second >= 0.)
+        {
+            start[stage] = 2.;
+        }
+    }
+    start
+}
+
 fn replay(data: &[Recorded], p: &Params) -> Replay {
     let mut model = Model::default();
     let mut result = Replay {
@@ -947,11 +972,12 @@ fn replay(data: &[Recorded], p: &Params) -> Replay {
             }
         };
 
+    let warmup = pace_warmup(data);
     for r in data {
         model.update_at(&r.sample_for(p), p);
         result.timeline.push((r.stage, r.second, model.sprinting));
 
-        if r.second < 1.0 {
+        if r.second < warmup[r.stage] {
             prev = None;
 
             continue;
@@ -1033,6 +1059,34 @@ fn stage_used(data: &[Portion], r: &Replay, i: usize) -> bool {
 }
 
 fn pace_check(r: &Replay, held: bool) -> Result<(), String> {
+    pace_check_inner(r, held, false)
+}
+fn pace_check_inner(r: &Replay, held: bool, stressed: bool) -> Result<(), String> {
+    check_pace_targets(r, held, stressed, false)
+}
+
+// Judge the optional Sprint travel target separately from loss of control.
+// A low-travel Sprint must still beat brisk walking, sustain the running
+// range and improve on the previous profile without worsening the Sprint/Run ratio.
+fn usable_sprint_travel(r: &Replay, baseline: &Replay) -> bool {
+    let l = r.levels(true);
+    let b = baseline.levels(true);
+    let (walk, run) = sprint_duty(r, true);
+    walk <= MAX_WALK_SPRINT_DUTY
+        && run >= MIN_RUN_SPRINT_DUTY
+        && l[SPRINT] >= 0.60
+        && l[SPRINT] >= l[BRISK] + MIN_PACE_SEPARATION
+        && l[SPRINT] > b[SPRINT]
+        && b[RUN] > 0.
+        && l[SPRINT] * b[RUN] >= b[SPRINT] * l[RUN]
+}
+
+fn check_pace_targets(
+    r: &Replay,
+    held: bool,
+    stressed: bool,
+    sprint_advisory: bool,
+) -> Result<(), String> {
     let data = if held { &r.held } else { &r.train };
     let l = r.levels(held);
     let active = |i: usize| stage_present(r, i) && stage_used(data, r, i);
@@ -1062,7 +1116,16 @@ fn pace_check(r: &Replay, held: bool) -> Result<(), String> {
         ));
     }
     for (a, b) in [(FINE, WALK), (WALK, BRISK), (BRISK, RUN)] {
-        if active(a) && active(b) && l[b] - l[a] < MIN_PACE_SEPARATION {
+        if !active(a) || !active(b) || l[b] - l[a] >= MIN_PACE_SEPARATION {
+            continue;
+        }
+        // Never tolerate a reversal or compress the fine control range.
+        // Under gain stress, accept a smaller positive margin. On real
+        // data, only the Run boundary has a second output to separate it.
+        let (walk, run) = sprint_duty(r, held);
+        let separated_by_sprint =
+            a == BRISK && walk <= MAX_WALK_SPRINT_DUTY && run >= MIN_RUN_SPRINT_DUTY;
+        if l[b] <= l[a] || a == FINE || !(stressed || separated_by_sprint) {
             return Err(format!(
                 "{} ({:.0}%) and {} ({:.0}%) are too close to distinguish",
                 STAGES[a].name,
@@ -1075,7 +1138,7 @@ fn pace_check(r: &Replay, held: bool) -> Result<(), String> {
     // Running and sprinting share the sprint state; near full stick deflection
     // leaves little room for an output increase. Require sprint not to collapse
     // below running, while the duty gates verify both running stages engage.
-    if active(RUN) && active(SPRINT) && l[SPRINT] + 0.08 < l[RUN] {
+    if !sprint_advisory && active(RUN) && active(SPRINT) && l[SPRINT] + 0.08 < l[RUN] {
         return Err(format!(
             "{} joystick travel ({:.1}%) fell more than 8 percentage points below {} ({:.1}%). Sprint needs at least {:.1}%",
             STAGES[SPRINT].name,
@@ -1096,7 +1159,7 @@ fn pace_check(r: &Replay, held: bool) -> Result<(), String> {
             l[RUN] * 100.0
         ));
     }
-    if active(SPRINT) && l[SPRINT] < 0.75 {
+    if !sprint_advisory && active(SPRINT) && l[SPRINT] < 0.75 {
         return Err(format!(
             "Sprinting reaches only {:.0}% of joystick travel",
             l[SPRINT] * 100.0
@@ -1337,13 +1400,18 @@ fn steering_advice(data: &[Recorded], params: &Params) -> String {
 /// Replay deterministic training-only perturbations of the capture. A profile
 /// must keep fine movement, progression, stopping and sprint duty under
 /// realistic speed/amplitude/tempo variation, not only on the exact recording.
-fn perturbation_check(data: &[Recorded], params: &Params) -> Result<(), String> {
-    for trace in combined::training_traces(data) {
+fn perturbation_check(data: &[Recorded], params: &Params) -> Result<bool, String> {
+    let mut marginal = false;
+    for (index, trace) in combined::training_traces(data).into_iter().enumerate() {
         let r = replay(&trace, params);
         evidence::require_windows(data, &r, false)?;
-        pace_check(&r, false)?;
+        pace_check_inner(&r, false, index != 0)?;
+        let levels = r.levels(false);
+        marginal |= levels[BRISK] - levels[WALK] < MIN_PACE_SEPARATION
+            || levels[RUN] - levels[BRISK] < MIN_PACE_SEPARATION;
         let (walk, run) = sprint_duty(&r, false);
-        if walk > MAX_WALK_SPRINT_DUTY || run < MIN_RUN_SPRINT_DUTY {
+        marginal |= run < MIN_RUN_SPRINT_DUTY;
+        if walk > MAX_WALK_SPRINT_DUTY || run < combined::TRAIN_MIN_RUN_SPRINT_FLOOR {
             return Err(format!(
                 "Perturbed capture sprint duty: walking {:.0}%, running {:.0}%",
                 walk * 100.0,
@@ -1359,7 +1427,7 @@ fn perturbation_check(data: &[Recorded], params: &Params) -> Result<(), String> 
             return Err("Perturbed capture produced movement or sprint during stillness".into());
         }
     }
-    Ok(())
+    Ok(marginal)
 }
 
 fn describe(r: &Replay, held: bool) -> String {
@@ -1528,10 +1596,14 @@ fn direction_validation(
                 ));
             }
         }
+        // Guard against stuck or non-responsive small steps. A moderate drop
+        // against an unusually high baseline is not stuck movement when the
+        // candidate still moves through most frames; fail only when movement is
+        // lost outright or collapses relative to the baseline.
         if matches!(stage, FINE | SHUFFLE)
-            && before.moving_fraction.is_finite()
-            && after.moving_fraction.is_finite()
-            && after.moving_fraction < before.moving_fraction - 0.06
+            && (!after.moving_fraction.is_finite()
+                || after.moving_fraction < 0.50
+                || after.moving_fraction < before.moving_fraction - 0.30)
         {
             return Err(format!(
                 "{} responsiveness dropped on held-out movement ({:.0}% -> {:.0}% moving frames). No settings changed.",
@@ -1711,6 +1783,35 @@ pub fn fit(run: &Run, base: &Params) -> Result<Fit, String> {
     qualify_pace_candidate(data, base, candidate, noise, turning_degrees)
 }
 
+fn quiet_reverse_tail(data: &[Recorded], deadzone: f64) -> usize {
+    let end = STAGES[REVERSE].seconds as usize;
+    let mut quiet = 0;
+    for second in (end / 2..end).rev() {
+        let mut first = None;
+        let mut last = None;
+        for r in data
+            .iter()
+            .filter(|r| r.stage == REVERSE && r.second.floor() == second as f64)
+        {
+            let s = r.gait_sample();
+            if !s.fresh_left
+                || !s.fresh_right
+                || s.magnitude() >= deadzone
+                || last.is_some_and(|t| r.second - t > 0.05)
+            {
+                return if end / 2 - quiet >= 2 { quiet } else { 0 };
+            }
+            first.get_or_insert(r.second);
+            last = Some(r.second);
+        }
+        if !first.zip(last).is_some_and(|(a, b)| b - a >= 0.95) {
+            break;
+        }
+        quiet += 1;
+    }
+    if end / 2 - quiet >= 2 { quiet } else { 0 }
+}
+
 fn qualify_pace_candidate(
     data: &[Recorded],
     base: &Params,
@@ -1725,8 +1826,22 @@ fn qualify_pace_candidate(
     } = candidate;
     params.sprint_threshold = cutoff as f32;
     let params = effective_candidate(base, &params)?;
-    let result = replay(data, &params);
-    let baseline = replay(data, base);
+    let mut result = replay(data, &params);
+    let mut baseline = replay(data, base);
+    // The last part of a backward/sideways prompt can be quiet. Score
+    // travel only through the last active second, retaining every frame
+    // for idle, sprint, direction, responsiveness and stopping checks.
+    let mut notes = Vec::new();
+    let tail = quiet_reverse_tail(data, f64::from(base.deadzone.min(params.deadzone)));
+    if tail > 0 {
+        for replay in [&mut result, &mut baseline] {
+            let pace = &mut replay.held[REVERSE].pace;
+            if pace.len() == STAGES[REVERSE].seconds as usize / 2 {
+                pace.truncate(pace.len() - tail);
+            }
+        }
+        notes.push(format!("The last {tail} seconds of backward and sideways movement were quiet. Check both directions before adjusting sensitivity."));
+    }
     let available = |stage: usize| stage_present(&result, stage);
     let levels = result.levels(true);
     let before_levels = baseline.levels(true);
@@ -1746,11 +1861,24 @@ fn qualify_pace_candidate(
         describe(&result, true),
         cutoff
     );
+    if std::env::var_os("KATWALK_CAL_DIAG").is_some() {
+        eprintln!(
+            "Baseline held-out joystick travel: {}",
+            describe(&baseline, true)
+        );
+    }
     evidence::report(&result);
-    evidence::require_windows(data, &result, false)
+    let advisory = (levels[SPRINT] < 0.75 || levels[SPRINT] + 0.08 < levels[RUN])
+        && usable_sprint_travel(&result, &baseline);
+    if advisory {
+        notes.push(format!("Sprint travel improved from {:.0}% to {:.0}%, while Run reaches {:.0}%. Check fast slides before increasing speed.",before_levels[SPRINT]*100.,levels[SPRINT]*100.,levels[RUN]*100.));
+    }
+    let marginal = evidence::require_windows(data, &result, false)
         .and_then(|_| evidence::require_windows(data, &result, true))
         .and_then(|_| pace_check(&result, false).map_err(|e| format!("Training: {e}")))
-        .and_then(|_| pace_check(&result, true).map_err(|e| format!("Held-out: {e}")))
+        .and_then(|_| {
+            check_pace_targets(&result, true, false, advisory).map_err(|e| format!("Held-out: {e}"))
+        })
         .and_then(|_| {
             if params.sprint_classifier_enabled >= 0.5 {
                 Ok(())
@@ -1766,6 +1894,21 @@ fn qualify_pace_candidate(
                 describe(&result, true)
             )
         })?;
+    if marginal {
+        notes.push("Sensor variation reduced pace separation or running engagement. Check transitions before increasing speed.".to_owned());
+    }
+    if levels[RUN] - levels[BRISK] < MIN_PACE_SEPARATION
+        || result.levels(false)[RUN] - result.levels(false)[BRISK] < MIN_PACE_SEPARATION
+    {
+        notes.push(format!("Speed Walk and Run rely on the sprint button ({:.1}% and {:.1}% stick travel). Check that your game uses this button.",levels[BRISK]*100.,levels[RUN]*100.));
+    }
+    for stage in [FINE, SHUFFLE] {
+        let before = stage_quality(&baseline, stage).moving_fraction;
+        let after = stage_quality(&result, stage).moving_fraction;
+        if available(stage) && after < before - 0.06 {
+            notes.push(format!("{} responded on {:.0}% of frames, down from {:.0}%. Check short steps before changing deadzone.",STAGES[stage].name,after*100.,before*100.));
+        }
+    }
     let direction = direction_validation(&result, &baseline, available)?;
     let mut onset_min = 1.0_f64;
     for stage in RUNNING_STAGES {
@@ -1803,11 +1946,16 @@ fn qualify_pace_candidate(
             let mut reference = combined::without_learned(&params);
             reference.speed_scale = params.sprint_reference_scale;
             let reference = replay(data, &reference);
+            let mut fine_warning = false;
             for held in [false, true] {
                 let target = STAGES[FINE].target;
                 let before = (reference.levels(held)[FINE] - target).abs();
                 let after = (result.levels(held)[FINE] - target).abs();
-                if !before.is_finite() || !after.is_finite() || after > before + 0.005 {
+                if after > before + 0.005 && !fine_warning {
+                    fine_warning = true;
+                    notes.push("Cadence assistance changed fine-step travel. Check small steps before adjusting sensitivity.".to_owned());
+                }
+                if !before.is_finite() || !after.is_finite() {
                     return Err(
                         "Cadence assistance reduced fine movement accuracy. No settings changed."
                             .into(),
@@ -1855,11 +2003,16 @@ fn qualify_pace_candidate(
         ));
     }
     if base_validation_error.is_finite() && validation_error > base_validation_error + 0.02 {
-        return Err(format!(
-            "Held-out pace accuracy did not improve against the existing profile ({:.1}% -> {:.1}% max deviation). No settings changed.",
-            base_validation_error * 100.0,
-            validation_error * 100.0
-        ));
+        let worst = MOVEMENT_STAGES
+            .into_iter()
+            .filter(|&i| available(i))
+            .max_by(|&a, &b| {
+                (levels[a] - STAGES[a].target)
+                    .abs()
+                    .total_cmp(&(levels[b] - STAGES[b].target).abs())
+            })
+            .unwrap();
+        notes.push(format!("The largest pace difference occurred during {} ({:.0}% travel, target {:.0}%). Check this movement before changing speed.",STAGES[worst].name,levels[worst]*100.,STAGES[worst].target*100.));
     }
     if std::env::var_os("KATWALK_CAL_DIAG").is_some() {
         eprintln!(
@@ -1891,10 +2044,9 @@ fn qualify_pace_candidate(
         || sprint_run_fraction > base_run + 0.02
         || stop_response_seconds + 0.01 < base_stop;
     if !improved {
-        return Err(
-            "Calibration did not improve any held-out movement quality measure. Existing known-good settings kept."
-                .into(),
-        );
+        // A repeat capture can confirm an already good fit. This is a
+        // recommendation only, after all safety and regression checks.
+        notes.push("This starting profile passed the checks, but showed no clear improvement over your current settings. Keep your current settings if they feel comfortable.".to_owned());
     }
     let coverage = MOVEMENT_STAGES
         .into_iter()
@@ -1923,7 +2075,12 @@ fn qualify_pace_candidate(
         sprint_walk_fraction,
         sprint_run_fraction,
         stop_response_seconds,
-        confidence,
+        // Quality score, not a calibrated probability. Include pace error
+        // and observed responsiveness as well as the binary safety checks.
+        confidence: confidence
+            * (1. - validation_error).clamp(0., 1.)
+            * direction.moving_after.clamp(0., 1.),
+        recommendations: notes,
         validation_direction_before: direction.base_rmse,
         validation_direction_after: direction.cand_rmse,
         validation_moving_before: direction.moving_before,

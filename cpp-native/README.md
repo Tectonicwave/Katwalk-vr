@@ -55,11 +55,11 @@ consumed by the C++ HUD; the normal desktop app publishes that state itself.
 - The voice generator is separate from the production runtime and is not part
   of `make all` or `./run`. It uses the already-installed eSpeak NG and ONNX
   Runtime libraries plus a locally supplied Kokoro v1.0 model and voice bank.
-- `make -C cpp-native voicegen-test KOKORO_MODEL_DIR=/path/to/kokoro-model` checks all eleven prompts, eSpeak language
+- `make -C cpp-native voicegen-test KOKORO_MODEL_DIR=/path/to/kokoro-model` checks all sixteen prompts, eSpeak language
   selection, the `bf_emma` voice bank, trimming, PCM guards and ONNX inference.
 - Build it with `make -C cpp-native voicegen`, then run
   `cpp-native/bin/katwalk-voicegen --model-dir "/path/to/kokoro-model" \
-  --output-dir /path/to/a/new/directory`. It writes all eleven files only after
+  --output-dir /path/to/a/new/directory`. It writes all sixteen files only after
   validating them and refuses to overwrite any existing directory or PCM asset.
   Build and test targets do not modify bundled voice assets.
 
