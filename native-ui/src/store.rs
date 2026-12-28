@@ -98,6 +98,9 @@ impl SettingsTransaction {
             profiles.insert(name.clone(), serde_json::Value::Object(fields));
         }
 
+        if !store.calibration_baselines.is_empty() || root.get("calibration_baselines").is_some() {
+            root["calibration_baselines"] = serde_json::to_value(&store.calibration_baselines)?;
+        }
         root["active"] = serde_json::to_value(&store.active)?;
         root["profiles"] = serde_json::Value::Object(profiles);
         root["game_overrides"] = serde_json::to_value(&store.game_overrides)?;
@@ -160,6 +163,13 @@ pub struct Params {
     pub sprint_classifier_delay: f32,
     pub sprint_classifier_floor: f32,
     pub sprint_entry_peak: f32,
+    pub run_stance_left: f32,
+    pub run_stance_right: f32,
+    pub sprint_stance_left: f32,
+    pub sprint_stance_right: f32,
+    pub sprint_effort_hz: f32,
+    pub sprint_duty_left: f32,
+    pub sprint_duty_right: f32,
     pub sprint_speed_mid: f32,
     pub sprint_speed_scale: f32,
     pub sprint_speed_direction: f32,
@@ -225,6 +235,13 @@ impl Default for Params {
             sprint_classifier_delay: 0.0,
             sprint_classifier_floor: 0.0,
             sprint_entry_peak: 0.0,
+            run_stance_left: 0.0,
+            run_stance_right: 0.0,
+            sprint_stance_left: 0.0,
+            sprint_stance_right: 0.0,
+            sprint_effort_hz: 0.0,
+            sprint_duty_left: 0.0,
+            sprint_duty_right: 0.0,
             sprint_speed_mid: 0.0,
             sprint_speed_scale: 1.0,
             sprint_speed_direction: 1.0,
@@ -342,6 +359,13 @@ impl Params {
         sprint_classifier_delay,
         sprint_classifier_floor,
         sprint_entry_peak,
+        run_stance_left,
+        run_stance_right,
+        sprint_stance_left,
+        sprint_stance_right,
+        sprint_effort_hz,
+        sprint_duty_left,
+        sprint_duty_right,
         sprint_speed_mid,
         sprint_speed_scale,
         sprint_speed_direction,
@@ -378,6 +402,32 @@ impl Params {
             || !range(self.sprint_classifier_floor, 0.0, 10000.0)
         {
             return false;
+        }
+        let stance = [
+            self.run_stance_left,
+            self.run_stance_right,
+            self.sprint_stance_left,
+            self.sprint_stance_right,
+        ];
+        let duty = [self.sprint_duty_left, self.sprint_duty_right];
+        if duty != [0.; 2] && (stance.contains(&0.) || !duty.iter().all(|v| *v > 0. && *v < 1.)) {
+            return false;
+        }
+        if self.sprint_effort_hz != 0.
+            && (stance.contains(&0.) || !range(self.sprint_effort_hz, 0.8, 5.0))
+        {
+            return false;
+        }
+        if stance.contains(&0.) && stance != [0.; 4] {
+            return false;
+        }
+        for (run, sprint) in [
+            (self.run_stance_left, self.sprint_stance_left),
+            (self.run_stance_right, self.sprint_stance_right),
+        ] {
+            if !range(run, 0., 2.5) || !range(sprint, 0., run) {
+                return false;
+            }
         }
         let features = [
             (
@@ -454,6 +504,9 @@ impl Params {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Store {
+    // Manual tuning edits the effective profile only. Keep an immutable
+    // copy of the last accepted fit for each settings scope.
+    calibration_baselines: BTreeMap<String, Params>,
     pub active: String,
     pub profiles: BTreeMap<String, Params>,
     pub game_overrides: BTreeMap<String, BTreeMap<String, f32>>,
@@ -465,6 +518,7 @@ impl Default for Store {
         profiles.insert("default".to_owned(), Params::default());
 
         Self {
+            calibration_baselines: BTreeMap::new(),
             active: "default".into(),
             profiles,
             game_overrides: BTreeMap::new(),
@@ -510,6 +564,16 @@ impl Store {
         };
         let mut store = Self::default();
 
+        if let Some(saved) = root.get("calibration_baselines") {
+            for (scope, value) in saved
+                .as_object()
+                .ok_or_else(|| invalid("calibration baselines"))?
+            {
+                store
+                    .calibration_baselines
+                    .insert(scope.clone(), decode_profile(value)?);
+            }
+        }
         if let Some(active) = root.get("active") {
             store.active = active.as_str().ok_or_else(|| invalid("active"))?.to_owned();
         }
@@ -579,6 +643,53 @@ impl Store {
             }
         }
         Ok(store)
+    }
+
+    fn calibration_scope(&self, game: Option<&str>) -> String {
+        game.map_or_else(
+            || format!("profile:{}", self.active),
+            |id| format!("game:{id}"),
+        )
+    }
+
+    pub fn remember_calibration(&mut self, game: Option<&str>) {
+        self.calibration_baselines
+            .insert(self.calibration_scope(game), self.effective(game));
+    }
+
+    pub fn calibrated_baseline(&self, game: Option<&str>) -> Option<&Params> {
+        self.calibration_baselines
+            .get(&self.calibration_scope(game))
+    }
+
+    pub fn restore_calibration(&mut self, game: Option<&str>) -> io::Result<()> {
+        let saved = self
+            .calibrated_baseline(game)
+            .cloned()
+            .ok_or_else(|| io::Error::other("No calibration saved for this scope"))?;
+        let current = self.effective(game);
+        let mut next = self.clone();
+        // Restore classifier inputs first, including inherited controls.
+        // Keep headset, haptics, refresh and other non-movement edits.
+        for key in serde_json::to_value(&saved)?.as_object().unwrap().keys() {
+            if current.get(key) != saved.get(key)
+                && !crate::calibration::KEYS.contains(&key.as_str())
+            {
+                let mut changed = current.clone();
+                changed.set(key, saved.get(key));
+                if !current.movement_equivalent(&changed) {
+                    next.set_value(game, key, saved.get(key));
+                }
+            }
+        }
+        next = crate::calibration::calibrated_store(&next, game, &saved);
+        if !next.effective(game).movement_equivalent(&saved) {
+            return Err(io::Error::other(
+                "Cannot restore the calibrated movement inputs",
+            ));
+        }
+        *self = next;
+        Ok(())
     }
 
     pub fn defaults(&self) -> Params {
@@ -830,6 +941,35 @@ mod transaction_tests {
 #[cfg(test)]
 mod calibrated_model_tests {
     use super::*;
+
+    #[test]
+    fn calibrated_baselines_survive_manual_edits_and_reload() {
+        for game in [None, Some("42")] {
+            let mut settings = Store::default();
+            let original = fitted();
+            settings = crate::calibration::calibrated_store(&settings, game, &original);
+            settings.remember_calibration(game);
+            let learned = settings.effective(game);
+            settings.set_value(game, "speed_multiplier", 1.2);
+            settings.set_value(game, "walking_vibration", 3.);
+            assert_ne!(settings.effective(game), learned);
+            let dir = std::env::temp_dir().join(format!(
+                "katwalk-baseline-{}-{:?}",
+                std::process::id(),
+                game
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let mut tx = SettingsTransaction::acquire(dir.join("config.json")).unwrap();
+            tx.save(&settings).unwrap();
+            let mut reloaded = tx.load().unwrap();
+            assert_eq!(reloaded.calibrated_baseline(game), Some(&learned));
+            reloaded.restore_calibration(game).unwrap();
+            assert!(reloaded.effective(game).movement_equivalent(&learned));
+            assert_eq!(reloaded.effective(game).walking_vibration, 3.);
+            drop(tx);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     fn fitted() -> Params {
         Params {

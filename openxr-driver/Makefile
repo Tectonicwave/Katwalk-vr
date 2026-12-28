@@ -47,7 +47,7 @@ clean:
 	  bin/hud-frame-test bin/hud-frame-test-asan bin/hud-frame-test-tsan bin/movement-binding-test \
 	  $(FRAME_OUTPUT_TEST) $(VULKAN_TEST) $(MERGE_TEST) $(ENUM_TEST)
 
-$(TEST): tests/walk_input_test.cpp src/walk_input.hpp src/vr_input_paths.hpp src/katwalk_shm.h ../cpp-native/include/safety.hpp
+$(TEST): tests/walk_input_test.cpp src/walk_merge.hpp src/walk_input.hpp src/vr_input_paths.hpp src/katwalk_shm.h ../cpp-native/include/safety.hpp
 	@mkdir -p $(dir $(TEST))
 	$(CXX) $(TEST_CXXFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -59,7 +59,7 @@ $(BINDING_TEST): tests/movement_binding_test.cpp src/movement_binding.hpp
 	@mkdir -p $(dir $(BINDING_TEST))
 	$(CXX) $(TEST_CXXFLAGS) $< -o $@
 
-$(MERGE_TEST): tests/walk_merge_test.cpp src/walk_merge.hpp
+$(MERGE_TEST): tests/walk_merge_test.cpp src/walk_merge.hpp src/walk_input.hpp src/katwalk_shm.h ../cpp-native/include/safety.hpp
 	@mkdir -p $(dir $(MERGE_TEST))
 	$(CXX) $(TEST_CXXFLAGS) $< -o $@
 

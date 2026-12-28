@@ -43,7 +43,7 @@ struct Prompt {
     const char* text;
 };
 
-constexpr std::array<Prompt, 11> kPrompts{{
+constexpr std::array<Prompt, 16> kPrompts{{
     {"prepare", "Get strapped in and ready."},
     {"still", "Stand still."},
     {"fine", "Take small, slow steps."},
@@ -51,6 +51,11 @@ constexpr std::array<Prompt, 11> kPrompts{{
     {"turn", "Keep walking. Turn left and right."},
     {"brisk", "Speed walk."},
     {"run", "Run at a comfortable pace."},
+    {"shuffle", "Shuffle forward."},
+    {"diagonal", "Walk diagonally left and right."},
+    {"circle", "Walk in a circle."},
+    {"reverse", "Step back, then left and right."},
+    {"sprint", "Sprint at a safe pace."},
     {"stop", "Stop. Stand still."},
     {"done", "Recording complete."},
     {"applied", "Calibration applied successfully."},
@@ -126,7 +131,7 @@ struct TextPiece {
 };
 
 bool is_prompt_punctuation(char c) {
-    // These are the punctuation characters used by the exact 11 prompts.
+    // These are the punctuation characters used by the exact 16 prompts.
     // Kokoro 0.5.0's default punctuation set is broader; the fixed prompt set
     // only needs comma and period today.
     return c == ',' || c == '.';
@@ -878,7 +883,7 @@ void print_usage(std::ostream& out) {
         << "  katwalk-voicegen --model-dir PATH --output-dir NEW_DIRECTORY [--vocab PATH]\n\n"
         << "Native Kokoro v1.0 calibration asset generator.\n"
         << "The output mode never overwrites existing .pcm files.\n"
-        << "All eleven PCM files are validated before any output is written.\n";
+        << "All sixteen PCM files are validated before any output is written.\n";
 }
 
 void test_output_directory_publication() {
@@ -908,7 +913,7 @@ void test_output_directory_publication() {
         }
 
         if (file_count != kPrompts.size())
-            throw std::runtime_error("voicegen output did not publish all eleven files");
+            throw std::runtime_error("voicegen output did not publish all sixteen files");
 
         for (const auto& prompt : kPrompts) {
             if (!fs::is_regular_file(output / (std::string(prompt.name) + ".pcm")))
@@ -984,7 +989,7 @@ static void test_pcm_quantization_and_trim() {
 }
 
 int run_voice_generator_tests(const fs::path& model_dir, const fs::path& vocab_path) {
-    if (kPrompts.size() != 11)
+    if (kPrompts.size() != 16)
         throw std::runtime_error("calibration prompt count changed");
 
     const Vocab vocab = load_vocab(vocab_path);
@@ -1039,8 +1044,8 @@ int run_voice_generator_tests(const fs::path& model_dir, const fs::path& vocab_p
             throw std::runtime_error(std::string("empty PCM output for ") + kPrompts[i].name);
     }
 
-    std::cout << "PASS: 11 prompts, en-gb voice " << phonemizer.voice_identifier()
-              << ", bf_emma voice bank, tokenizer, trim, PCM guards and 11 ORT inferences\n";
+    std::cout << "PASS: 16 prompts, en-gb voice " << phonemizer.voice_identifier()
+              << ", bf_emma voice bank, tokenizer, trim, PCM guards and 16 ORT inferences\n";
 
     return 0;
 }

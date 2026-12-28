@@ -65,13 +65,19 @@ fn calibrated_sprint_reference_matches_independent_unboosted_model() {
         baseline.update_at(&sample, &reference_params);
         live.update_at(&sample, &p);
         let feature = baseline.classifier_features(!stale_l && !stale_r, sample.time);
+        let hard_inhibited = live.sprint_inhibited && !live.sprint_sensor_stale;
         let mut eligible_feature = feature;
-        eligible_feature.fresh &= !live.sprint_inhibited;
-        let sprint = expected.update(&eligible_feature, &c);
-        assert_eq!(
-            live.sprinting,
-            sprint && live.moving && !stale_l && !stale_r
-        );
+        eligible_feature.fresh &= !hard_inhibited;
+        let sprint = if hard_inhibited {
+            expected = ClassifierState::default();
+            false
+        } else {
+            expected.update(&eligible_feature, &c)
+        };
+        assert_eq!(live.sprinting, sprint);
+        if live.sprinting && !live.sprint_sensor_stale {
+            assert!(live.moving);
+        }
         let shadow = live.sprint_reference.as_ref().unwrap();
         assert!(shadow.sprint_reference.is_none());
         assert_eq!(
@@ -144,8 +150,11 @@ fn manual_gait_sprint_release_grace_is_bounded_and_requires_new_entry() {
         ..Model::default()
     };
     let update = |model: &mut Model, ms, speed| {
+        let now = start + Duration::from_millis(ms);
         model.out_speed = speed;
-        model.update_sprint(start + Duration::from_millis(ms), true, &p);
+        // Isolate the timer state machine from the symmetric sprint-speed EMA.
+        model.sprint_speed = Some((now, speed));
+        model.update_sprint(now, true, &p);
         model.sprinting
     };
 
@@ -186,8 +195,10 @@ fn manual_gait_sprint_hard_inhibits_clear_both_timers() {
             ..Model::default()
         };
         let update = |model: &mut Model, ms, speed| {
+            let now = start + Duration::from_millis(ms);
             model.out_speed = speed;
-            model.update_sprint(start + Duration::from_millis(ms), true, &p);
+            model.sprint_speed = Some((now, speed));
+            model.update_sprint(now, true, &p);
             model.sprinting
         };
         assert!(!update(&mut model, 0, 4.0));
@@ -238,19 +249,24 @@ fn gait_sprint_stale_shoe_and_reversal_require_fresh_engagement() {
         }
         assert!(model.sprinting, "calibrated={calibrated}");
 
-        // One stale shoe must inhibit sprint even when the remaining shoe is fast.
+        // A stale shoe inhibits new sprint entry and holds an already active
+        // calibrated sprint for at most 150 ms while the remaining shoe is fast.
         sample.fresh_right = false;
-        advance(&mut model, &mut sample);
+        for _ in 0..30 {
+            advance(&mut model, &mut sample);
+        }
         assert!(model.moving && model.out_speed >= f64::from(p.sprint_threshold));
         assert!(model.sprint_inhibited && !model.sprinting);
         assert!(!model.classifier_features(true, sample.time).fresh);
         assert!(!model.sprint_classifier_state.active);
         sample.fresh_right = true;
-        for _ in 0..20 {
+        for _ in 0..10 {
             advance(&mut model, &mut sample);
-            assert!(!model.sprinting, "stale reentry before 200 ms");
+            assert!(!model.sprinting, "stale reentry before engagement debounce");
         }
-        advance(&mut model, &mut sample);
+        for _ in 0..30 {
+            advance(&mut model, &mut sample);
+        }
         assert!(model.sprinting);
 
         // A strong accepted reversal must release despite continued fast motion.
@@ -264,11 +280,16 @@ fn gait_sprint_stale_shoe_and_reversal_require_fresh_engagement() {
         if let Some(reference) = &model.sprint_reference {
             assert!(!reference.classifier_features(true, sample.time).fresh);
         }
-        for _ in 0..20 {
+        for _ in 0..10 {
             advance(&mut model, &mut sample);
-            assert!(!model.sprinting, "reversal reentry before 200 ms");
+            assert!(
+                !model.sprinting,
+                "reversal reentry before engagement debounce"
+            );
         }
-        advance(&mut model, &mut sample);
+        for _ in 0..30 {
+            advance(&mut model, &mut sample);
+        }
         assert!(model.sprinting);
 
         // Opposed, equally strong shoes cancel rather than holding sprint.
@@ -385,10 +406,10 @@ fn calibrated_cadence_rejects_too_fast_opposite_contact_without_consuming_next_s
                 assert_eq!(model.calibration_cadence.last_step, Some(start));
             }
             if ms == 300 {
-                assert!((model.cadence_hz() - 1.0 / 0.6).abs() < 1e-10);
+                assert!((model.cadence_hz() - 1.0 / 0.3).abs() < 1e-10);
             }
         }
-        assert!((model.cadence_hz() - 2.5).abs() < 1e-10);
+        assert!((model.cadence_hz() - 1.0 / 0.3).abs() < 1e-10);
     }
 }
 #[test]
@@ -448,4 +469,53 @@ fn unrelated_params_do_not_reset_gait_state_but_motion_params_do() {
     model.update_at(&sample(2517, false), &relevant);
     assert_eq!(model.out_speed, 0.0);
     assert!(!model.moving);
+}
+
+#[test]
+fn cadence_recovers_from_stuck_historical_rate_to_high_running_cadence() {
+    // Regression: a cadence estimate previously stuck near 1.778 steps/s
+    // (half rate of a 3.0 steps/s run) must recover after two consistent
+    // steps at the new rate instead of staying locked to its old history.
+    let p = Params {
+        pace_model: 1.0,
+        deadzone: 20.0,
+        ..Params::default()
+    };
+    let start = Instant::now();
+    let mut model = Model::default();
+    let mut ms = 0u64;
+    let feed = |model: &mut Model, ms: &mut u64, step_period: f64, duration: f64| {
+        let end = *ms as f64 + duration * 1000.0;
+        while (*ms as f64) < end {
+            let t = *ms as f64 / 1000.0;
+            let phase = (t / (step_period * 2.0)).rem_euclid(1.0);
+            let left_phase = phase;
+            let right_phase = (phase + 0.5).rem_euclid(1.0);
+            let gl = left_phase < 0.62;
+            let gr = right_phase < 0.62;
+            let sample = Sample {
+                time: start + Duration::from_millis(*ms),
+                q: [1.0, 0.0, 0.0, 0.0],
+                left: Some((0, if gl { 1500 } else { 0 })),
+                right: Some((0, if gr { 1500 } else { 0 })),
+                gl,
+                gr,
+                fresh_left: true,
+                fresh_right: true,
+            };
+            model.update_at(&sample, &p);
+            *ms += 4;
+        }
+    };
+    // Establish a wrong historical estimate around 1.75 steps/s.
+    feed(&mut model, &mut ms, 1.0 / 1.778, 2.5);
+    let stuck = model.cadence_hz();
+    assert!((stuck - 1.778).abs() < 0.15, "setup cadence {stuck}");
+    // Now run at 3.001 steps/s. Two consistent intervals resynchronize.
+    feed(&mut model, &mut ms, 1.0 / 3.001, 2.0);
+    let recovered = model.cadence_hz();
+    assert!(
+        (recovered - 3.001).abs() < 0.08,
+        "cadence failed to recover from {stuck} to 3.001 (got {recovered})"
+    );
 }

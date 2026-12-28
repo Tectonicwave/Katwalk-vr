@@ -1,4 +1,5 @@
 #include "walk_input.hpp"
+#include "walk_merge.hpp"
 #include "vr_input_paths.hpp"
 #include <cassert>
 #include <cstdio>
@@ -145,8 +146,33 @@ int main() {
     assert(input.read(x, y, start + 1305ms) && x == .008f && y == -.012f);
     assert(!input.read(x, y, start + 1405ms)); // tiny values expire like any other input
 
+    kat::SyncedWalk session;
+    write_sample(.3f, .4f, 23);
+    session.sync(input, start + 1406ms);
+    const float first_x = session.x;
+    write_sample(-.7f, -.6f, 24);
+    session.checkExpiry(start + 1407ms);
+    assert(first_x == .3f && session.y == .4f && session.generation == 1);
+    session.sync(input, start + 1408ms);
+    assert(session.x == -.7f && session.y == -.6f && session.generation == 2);
+    // Polling a frozen writer must never renew its stale deadline.
+    session.sync(input, start + 1498ms);
+    session.checkExpiry(start + 1507ms);
+    assert(session.x == -.7f && session.y == -.6f);
+    session.checkExpiry(start + 1508ms);
+    assert(session.x == 0 && session.y == 0);
+    write_sample(.2f, .3f, 25);
+    session.sync(input, start + 1509ms);
+    assert(session.x == .2f && session.y == .3f);
+    write_sample(0, 0, 26);
+    session.sync(input, start + 1510ms);
+    assert(session.x == 0 && session.y == 0);
+    write_sample(.7f, .8f, 27, KATWALK_INPUT_GAMEPAD);
+    session.sync(input, start + 1511ms);
+    assert(session.x == 0 && session.y == 0);
+
     input.close();
-    assert(!input.read(x, y, start + 1406ms));
+    assert(!input.read(x, y, start + 1512ms));
 
     std::puts("OpenXR input: initial/stale/malformed/paused/truncated streams and recovery PASS");
 }

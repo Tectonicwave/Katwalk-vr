@@ -8,6 +8,7 @@ use output::{MotionOutput, MotionTarget, StickOutput};
 pub mod movement;
 use movement::Model;
 
+use crate::backend::{self, ActiveCustom, BackendDecision, OutputMode, OutputSelection};
 use crate::calibration::{Capture, Sample};
 use crate::haptics::{self, WalkingHaptics};
 use crate::secure_fs::{create_shared_dir, owned_regular_file};
@@ -31,6 +32,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+type SharedGames = Arc<RwLock<Vec<Game>>>;
+
 const UI_SNAPSHOT_PERIOD: Duration = Duration::from_millis(8);
 
 const POSE_OPENXR_PATH: &str = "/tmp/katwalk/poses";
@@ -38,8 +41,8 @@ const POSE_OPENVR_PATH: &str = "/tmp/katwalk/poses_openvr";
 
 pub fn start(
     store: Arc<RwLock<Store>>,
-    games: Arc<Vec<Game>>,
-    custom_game: Arc<RwLock<Option<String>>>,
+    games: SharedGames,
+    custom_game: Arc<RwLock<Option<ActiveCustom>>>,
     calibration: Arc<Mutex<Capture>>,
     fitness: crate::fitness_journal::FitnessSink,
 ) -> (
@@ -82,14 +85,31 @@ fn run(
     recenter: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     store: Arc<RwLock<Store>>,
-    games: Arc<Vec<Game>>,
-    custom_game: Arc<RwLock<Option<String>>>,
+    games: SharedGames,
+    custom_game: Arc<RwLock<Option<ActiveCustom>>>,
     fitness_services: (Arc<Mutex<Capture>>, crate::fitness_journal::FitnessSink),
 ) {
     let (calibration, fitness) = fitness_services;
+    #[cfg(test)]
+    let binding_report = backend::bindings::BindingReport::disabled(
+        "Automatic binding synchronization is disabled in unit tests.",
+    );
+    #[cfg(not(test))]
+    let binding_report = {
+        let installed = games.read().unwrap_or_else(|p| p.into_inner());
+        backend::bindings::sync_installed(&installed)
+    };
+    for error in binding_report.errors() {
+        eprintln!("Automatic bindings: {error}");
+    }
+    let initial_binding = binding_report.status_for(None);
+    eprintln!("{initial_binding}");
+    let initial_tiers = binding_report.tiers();
+    let mut last_binding_generation = binding_report.generation();
+    let binding_report = Arc::new(Mutex::new(binding_report));
     let mut reader = None;
     let last_scan = Instant::now() - Duration::from_secs(10);
-    let game_scan = GameScan::new(Arc::clone(&games), custom_game);
+    let game_scan = GameScan::new(Arc::clone(&games), custom_game, Arc::clone(&binding_report));
     let mut sensors = SensorSession::new();
     let last_poll = Instant::now();
     let output = StickOutput::new();
@@ -100,7 +120,9 @@ fn run(
             .ok()
     });
 
-    if let Ok(live) = state.read() {
+    if let Ok(mut live) = state.write() {
+        live.input_binding = initial_binding.to_string();
+        live.compatibility_tiers = initial_tiers;
         publisher.submit(&live, true);
     }
 
@@ -114,7 +136,6 @@ fn run(
         state: &state,
         recenter: &recenter,
         store: &store,
-        games: &games,
         calibration: &calibration,
         output: &output,
         publisher: Some(&publisher),
@@ -123,7 +144,29 @@ fn run(
     };
 
     while !stop.load(Ordering::Acquire) {
-        sensors.update_game(game_scan.current(), &services);
+        let detected_game = game_scan.current();
+        let decision = game_scan.decision();
+        let game_name = game_scan.game_name();
+        output.select_backend(decision.route);
+        let (binding_status, binding_tiers) = {
+            let report = binding_report.lock().unwrap_or_else(|p| p.into_inner());
+            let status = report.status_for(detected_game.as_deref());
+            let tiers = if report.generation() != last_binding_generation {
+                last_binding_generation = report.generation();
+                Some(report.tiers())
+            } else {
+                None
+            };
+            (status, tiers)
+        };
+        sensors.update_game(
+            detected_game,
+            &decision,
+            &binding_status,
+            binding_tiers.as_ref(),
+            &game_name,
+            &services,
+        );
 
         if reader.is_none()
             && connection.last_scan.elapsed() > Duration::from_secs(2)
@@ -150,16 +193,18 @@ fn run(
                 }
                 drain_receiver_reports(file, &stop, |file, bytes| {
                     processed_report = true;
-                    services.record(
-                        Instant::now(),
-                        replay::InputEvent::Hid {
-                            bytes: bytes
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        },
-                    );
+                    if services.recorder.is_some() {
+                        services.record(
+                            Instant::now(),
+                            replay::InputEvent::Hid {
+                                bytes: bytes
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            },
+                        );
+                    }
                     // Decode and consume each report before reading the next one.
                     // In particular, channel assignment can change during a burst.
                     if let Some(frame) = sensors.decoder.as_mut().and_then(|d| d.parse(bytes))
@@ -195,6 +240,37 @@ fn run(
 
                 continue;
             }
+        }
+
+        if sensors.take_stream_restart_request() {
+            let now = Instant::now();
+            let previous_rates = sensors.sensor_rates.snapshot(now);
+            sensors.begin_stream_restart(file, now, &services);
+            eprintln!(
+                "Receiver stream restart {}: marker rates {:?} stayed below {} Hz",
+                sensors.receiver_restarts, previous_rates, SENSOR_RATE_LOW_HZ
+            );
+            let init = send_init_commands(file, || thread::sleep(Duration::from_millis(50)));
+            let completed = wait_or_stop(&stop, Duration::from_millis(3500));
+            if let Err(error) = init {
+                let reason = format!("receiver stream restart failed: {error}");
+                services.record(
+                    Instant::now(),
+                    replay::InputEvent::Disconnect {
+                        reason: reason.clone(),
+                    },
+                );
+                sensors.disconnect(file, &reason, Instant::now(), &services);
+                reader = None;
+                connection.seat = None;
+                sensors.phase = ReceiverPhase::Reconnecting;
+                connection.last_scan = Instant::now() - Duration::from_secs(2);
+            } else if completed {
+                // Force the next loop iteration to send POLL immediately.
+                connection.last_poll = Instant::now() - RECEIVER_POLL_PERIOD;
+            }
+
+            continue;
         }
 
         if !processed_report {
@@ -348,6 +424,10 @@ live_state! {
     pub motion_rate_hz: u16,
     /// Rate of successful movement writes, including software refreshes.
     pub output_rate_hz: u16,
+    /// Non-neutral output deadlines missed since startup.
+    pub movement_expiries: u64,
+    /// In-place receiver stream restarts after sustained slow sensor links.
+    pub receiver_restarts: u32,
     pub moving: bool,
     pub sprinting: bool,
     #[serde(rename = "footL")]
@@ -377,6 +457,12 @@ live_state! {
     pub haptics_error: Option<String>,
     pub game_appid: Option<String>,
     pub game_name: Option<String>,
+    pub output_backend: String,
+    pub output_selection: String,
+    pub backend_reason: String,
+    pub input_binding: String,
+    #[serde(skip)]
+    pub compatibility_tiers: std::collections::HashMap<String, backend::compatibility::CompatibilityTier>,
     pub params: Params,
 }
 
@@ -394,6 +480,8 @@ impl Default for LiveState {
             sensor_rate_hz: [0; 3],
             motion_rate_hz: 0,
             output_rate_hz: 0,
+            movement_expiries: 0,
+            receiver_restarts: 0,
             moving: false,
             sprinting: false,
             foot_l: [0, 0],
@@ -418,6 +506,11 @@ impl Default for LiveState {
             haptics_error: None,
             game_appid: None,
             game_name: None,
+            output_backend: OutputMode::Vr.label().to_owned(),
+            output_selection: OutputSelection::Automatic.label().to_owned(),
+            backend_reason: String::new(),
+            input_binding: String::new(),
+            compatibility_tiers: Default::default(),
             params: Params::default(),
         }
     }
@@ -482,6 +575,78 @@ pub(super) const SENSOR_FRESHNESS_MIN: Duration = Duration::from_millis(20);
 pub(super) const SENSOR_FRESHNESS_MAX: Duration = Duration::from_millis(250);
 pub(super) const SENSOR_FRESHNESS_REPORT_PERIODS: f64 = 4.0;
 pub(super) const CONTACT_CONFIRM_REPORTS: u8 = 2;
+/// Normal C2 sensor links run near 88 Hz (11.25 ms BLE interval). Sustained
+/// rates below this indicate a slower BLE connection interval, not USB load.
+pub(super) const SENSOR_RATE_LOW_HZ: u16 = 76;
+pub(super) const SENSOR_RATE_LOW_HOLD: Duration = Duration::from_secs(8);
+pub(super) const SENSOR_RATE_REARM_HOLD: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct LowRateRecovery {
+    low_since: Option<Instant>,
+    healthy_since: Option<Instant>,
+    attempted: bool,
+}
+
+impl LowRateRecovery {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn after_recovery(&mut self) {
+        self.low_since = None;
+        self.healthy_since = None;
+        self.attempted = true;
+    }
+
+    /// True when all active sensor channels have run below the normal BLE
+    /// interval for the hold duration, and no restart has been attempted for
+    /// this degraded episode. A restart is retried only after active channels
+    /// recover to normal rate for the rearm duration.
+    pub(super) fn observe(&mut self, rates: [u16; 3], now: Instant) -> bool {
+        let active = rates.iter().copied().filter(|&rate| rate > 0).count();
+        let slow = rates
+            .iter()
+            .copied()
+            .filter(|&rate| rate > 0 && rate < SENSOR_RATE_LOW_HZ)
+            .count();
+        let body_slow = rates[0] > 0 && rates[0] < SENSOR_RATE_LOW_HZ;
+        let degraded = active >= 2 && slow == active && body_slow;
+
+        if self.attempted {
+            let healthy = active >= 2
+                && rates[0] >= SENSOR_RATE_LOW_HZ
+                && rates
+                    .iter()
+                    .copied()
+                    .filter(|&rate| rate > 0)
+                    .all(|rate| rate >= SENSOR_RATE_LOW_HZ);
+            if healthy {
+                let since = *self.healthy_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= SENSOR_RATE_REARM_HOLD {
+                    self.attempted = false;
+                    self.healthy_since = None;
+                    self.low_since = None;
+                }
+            } else {
+                self.healthy_since = None;
+            }
+            return false;
+        }
+
+        if !degraded {
+            self.low_since = None;
+            return false;
+        }
+        let since = *self.low_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= SENSOR_RATE_LOW_HOLD {
+            self.attempted = true;
+            self.low_since = None;
+            return true;
+        }
+        false
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RateMeter {
@@ -1425,32 +1590,129 @@ impl Drop for StatePublisher {
     }
 }
 
-#[derive(Default)]
 pub(super) struct GameScanState {
     appid: Option<String>,
+    game_name: Arc<str>,
+    decision: BackendDecision,
     stopping: bool,
 }
 
 pub(super) struct GameScan {
     shared: Arc<(Mutex<GameScanState>, Condvar)>,
-    custom: Arc<RwLock<Option<String>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
+fn inventory_changed(a: &[Game], b: &[Game]) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b).any(|(old, new)| {
+            old.appid != new.appid
+                || old.name != new.name
+                || old.install_dir != new.install_dir
+                || old.library != new.library
+                || old.revision != new.revision
+        })
+}
+
+fn refresh_bindings(games: &[Game], report: &Arc<Mutex<backend::bindings::BindingReport>>) {
+    #[cfg(test)]
+    {
+        let _ = (games, report);
+    }
+    #[cfg(not(test))]
+    {
+        let updated = backend::bindings::sync_installed(games);
+        for error in updated.errors() {
+            eprintln!("Automatic bindings: {error}");
+        }
+        eprintln!("{}", updated.status_for(None));
+        *report.lock().unwrap_or_else(|p| p.into_inner()) = updated;
+    }
+}
+
 impl GameScan {
-    pub(super) fn new(games: Arc<Vec<Game>>, custom: Arc<RwLock<Option<String>>>) -> Self {
-        let shared = Arc::new((Mutex::new(GameScanState::default()), Condvar::new()));
+    pub(super) fn new(
+        games: SharedGames,
+        custom: Arc<RwLock<Option<ActiveCustom>>>,
+        bindings: Arc<Mutex<backend::bindings::BindingReport>>,
+    ) -> Self {
+        let selection = OutputSelection::from_env().unwrap_or(OutputSelection::Automatic);
+        let shared = Arc::new((
+            Mutex::new(GameScanState {
+                appid: None,
+                game_name: Arc::from(""),
+                decision: BackendDecision::idle(selection),
+                stopping: false,
+            }),
+            Condvar::new(),
+        ));
         let worker_shared = Arc::clone(&shared);
+        let worker_custom = custom;
+        let worker_games = Arc::clone(&games);
+        let worker_bindings = Arc::clone(&bindings);
         let worker = thread::Builder::new()
             .name("katwalk-games".into())
             .spawn(move || {
                 let (lock, wake) = &*worker_shared;
+                let mut current_games = worker_games
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let mut last_inventory = Instant::now();
+                let mut last_appid: Option<String> = None;
 
                 loop {
-                    // Never hold the shared lock during a /proc filesystem scan.
-                    let appid = steam::detect_running(&games);
-                    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    state.appid = appid;
+                    // Inventory hashing/scanning is periodic; process detection
+                    // stays responsive without holding the shared state lock.
+                    let mut refresh_needed = false;
+                    if last_inventory.elapsed() >= Duration::from_secs(10) {
+                        let fresh = steam::scan();
+                        if inventory_changed(&current_games, &fresh) {
+                            current_games = fresh;
+                            *worker_games.write().unwrap_or_else(|p| p.into_inner()) =
+                                current_games.clone();
+                            refresh_needed = true;
+                        } else {
+                            current_games = fresh;
+                        }
+                        last_inventory = Instant::now();
+                    }
+
+                    let appid = steam::detect_running(&current_games);
+                    let custom = worker_custom.read().ok().and_then(|game| game.clone());
+                    let custom = if appid.is_none() { custom } else { None };
+                    let (detected, game_name): (Option<String>, Arc<str>) =
+                        if let Some(appid) = appid.clone() {
+                            let name = current_games
+                                .iter()
+                                .find(|game| game.appid == appid)
+                                .map(|game| game.name.clone())
+                                .unwrap_or_else(|| appid.clone());
+                            (Some(appid), Arc::from(name))
+                        } else if let Some(custom) = &custom {
+                            (Some(custom.id.clone()), Arc::from(custom.name.as_str()))
+                        } else {
+                            (None, Arc::from(""))
+                        };
+                    if appid.is_some() && appid != last_appid {
+                        refresh_needed = true;
+                    }
+                    last_appid = appid.clone();
+                    let decision = backend::decide(
+                        selection,
+                        backend::observe(detected.as_deref(), custom.as_ref(), &current_games),
+                    );
+                    {
+                        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        state.appid = detected;
+                        state.game_name = game_name;
+                        state.decision = decision;
+                    }
+                    // Publish routing first, then perform potentially slower
+                    // manifest analysis/binding writes outside the state lock.
+                    if refresh_needed {
+                        refresh_bindings(&current_games, &worker_bindings);
+                    }
+                    let state = lock.lock().unwrap_or_else(|p| p.into_inner());
                     let result = wake
                         .wait_timeout_while(state, Duration::from_secs(2), |s| !s.stopping)
                         .unwrap_or_else(|p| p.into_inner());
@@ -1461,24 +1723,39 @@ impl GameScan {
                 }
             })
             .expect("start game detection worker");
-
         Self {
             shared,
-            custom,
             worker: Some(worker),
         }
     }
 
     pub(super) fn current(&self) -> Option<String> {
-        let appid = self
-            .shared
+        self.shared
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .appid
-            .clone();
+            .clone()
+    }
 
-        appid.or_else(|| self.custom.read().ok().and_then(|game| game.clone()))
+    pub(super) fn game_name(&self) -> Arc<str> {
+        Arc::clone(
+            &self
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .game_name,
+        )
+    }
+
+    pub(super) fn decision(&self) -> BackendDecision {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .decision
+            .clone()
     }
 }
 
@@ -1722,7 +1999,6 @@ pub(super) struct RuntimeServices<'a> {
     pub(super) state: &'a RwLock<LiveState>,
     pub(super) recenter: &'a AtomicBool,
     pub(super) store: &'a RwLock<Store>,
-    pub(super) games: &'a [Game],
     pub(super) calibration: &'a Mutex<Capture>,
     output: &'a dyn MotionOutput,
     pub(super) publisher: Option<&'a StatePublisher>,
@@ -1770,6 +2046,9 @@ impl RecenterRequests {
 pub(super) struct SensorSession {
     pub(super) walking_haptics: WalkingHaptics,
     pub(super) active_game: Option<String>,
+    active_game_name: String,
+    active_backend: Option<BackendDecision>,
+    active_binding: String,
     pub(super) model: Model,
     hmd_reader: VrPoseReaders,
     recenter_requests: RecenterRequests,
@@ -1787,6 +2066,10 @@ pub(super) struct SensorSession {
     pub(super) phase: ReceiverPhase,
     pub(super) sensor_rates: SensorRates,
     pub(super) motion_rate: RateMeter,
+    pub(super) low_rate_recovery: LowRateRecovery,
+    pub(super) restart_requested: bool,
+    pub(super) receiver_pid: Option<u16>,
+    pub(super) receiver_restarts: u32,
     pub(super) body_quat: Option<[f64; 4]>,
     pub(super) last_display: Option<Instant>,
     pub(super) calibration_muted: bool,
@@ -1801,6 +2084,9 @@ impl SensorSession {
         Self {
             walking_haptics: WalkingHaptics::default(),
             active_game: None,
+            active_game_name: String::new(),
+            active_backend: None,
+            active_binding: String::new(),
             model: Model::default(),
             hmd_reader: VrPoseReaders::default(),
             recenter_requests: RecenterRequests::default(),
@@ -1818,6 +2104,10 @@ impl SensorSession {
             phase: ReceiverPhase::Searching,
             sensor_rates: SensorRates::default(),
             motion_rate: RateMeter::default(),
+            low_rate_recovery: LowRateRecovery::default(),
+            restart_requested: false,
+            receiver_pid: None,
+            receiver_restarts: 0,
             body_quat: None,
             last_display: None,
             calibration_muted: false,
@@ -1836,6 +2126,9 @@ impl SensorSession {
         now: Instant,
     ) {
         self.battery_receiver = Some(serial.to_owned());
+        self.receiver_pid = Some(pid);
+        self.low_rate_recovery.reset();
+        self.restart_requested = false;
         self.fitness_observer.begin_receiver(pid, serial);
         self.fitness_charges = [None; 2];
         self.walking_haptics = WalkingHaptics::new(&format!("{pid:04X}"), writer, now);
@@ -1844,28 +2137,47 @@ impl SensorSession {
         self.phase = ReceiverPhase::Identifying;
     }
 
-    pub(super) fn game_name(&self, games: &[Game]) -> Option<String> {
-        self.active_game
-            .as_deref()
-            .and_then(|id| games.iter().find(|game| game.appid == id))
-            .map(|game| game.name.clone())
-    }
-
     pub(super) fn update_game(
         &mut self,
         detected_game: Option<String>,
+        decision: &BackendDecision,
+        binding: &str,
+        binding_tiers: Option<
+            &std::collections::HashMap<String, backend::compatibility::CompatibilityTier>,
+        >,
+        game_name: &str,
         services: &RuntimeServices,
     ) {
-        if detected_game != self.active_game {
+        let game_changed = detected_game != self.active_game;
+        let backend_changed = self.active_backend.as_ref() != Some(decision);
+        let binding_changed = self.active_binding != binding;
+        let name_changed = self.active_game_name != game_name;
+        let tiers_changed = binding_tiers.is_some();
+        if game_changed || backend_changed || binding_changed || name_changed || tiers_changed {
             self.active_game = detected_game;
+            self.active_game_name.clear();
+            self.active_game_name.push_str(game_name);
+            self.active_backend = Some(decision.clone());
+            self.active_binding.clear();
+            self.active_binding.push_str(binding);
             if let Ok(mut live) = services.state.write() {
                 live.game_appid = self.active_game.clone();
-                live.game_name = self.game_name(services.games);
-                live.params = services
-                    .store
-                    .read()
-                    .map(|s| s.effective(self.active_game.as_deref()))
-                    .unwrap_or_default();
+                live.game_name =
+                    (!self.active_game_name.is_empty()).then(|| self.active_game_name.clone());
+                live.input_binding = binding.to_owned();
+                if let Some(tiers) = binding_tiers {
+                    live.compatibility_tiers = tiers.clone();
+                }
+                live.output_backend = decision.route.label().to_owned();
+                live.output_selection = decision.selection.label().to_owned();
+                live.backend_reason = decision.reason.to_owned();
+                if game_changed {
+                    live.params = services
+                        .store
+                        .read()
+                        .map(|s| s.effective(self.active_game.as_deref()))
+                        .unwrap_or_default();
+                }
                 services.publish(&live, true);
             }
         }
@@ -2076,12 +2388,52 @@ impl SensorSession {
         services: &RuntimeServices,
     ) {
         self.reset_motion_epoch(file, now, services);
+        self.low_rate_recovery.reset();
+        self.restart_requested = false;
 
         if let Ok(mut c) = services.calibration.lock() {
             c.invalidate("Sensor channel assignment changed during calibration. Retry once all sensors are ready.");
         }
 
         self.phase = ReceiverPhase::Identifying;
+    }
+
+    pub(super) fn take_stream_restart_request(&mut self) -> bool {
+        std::mem::take(&mut self.restart_requested)
+    }
+
+    /// Stop the degraded BLE sensor stream, neutralize motion and invalidate
+    /// only an in-progress calibration. The reader then replays the receiver
+    /// INIT sequence and restarts streaming so sensors reconnect at their
+    /// normal connection interval. Saved personal calibration is untouched.
+    pub(super) fn begin_stream_restart<W: Write>(
+        &mut self,
+        file: &mut W,
+        now: Instant,
+        services: &RuntimeServices,
+    ) {
+        self.reset_motion_epoch(file, now, services);
+        self.restart_requested = false;
+        if let Ok(mut c) = services.calibration.lock() {
+            c.invalidate(
+                "Receiver stream restarted to recover slow sensor links. Retry once all sensors are ready.",
+            );
+        }
+        self.receiver_restarts = self.receiver_restarts.saturating_add(1);
+        self.decoder = self.receiver_pid.and_then(Decoder::for_receiver);
+        self.phase = ReceiverPhase::Identifying;
+        self.last_body = now;
+        self.low_rate_recovery.after_recovery();
+        if let Ok(mut live) = services.state.write() {
+            let fitness = self.fitness_observer.telemetry();
+            live.clear_sensor_display(
+                ReceiverPhase::Identifying,
+                "Restoring sensor link · slow reports",
+                fitness,
+            );
+            live.receiver_restarts = self.receiver_restarts;
+            services.publish(&live, true);
+        }
     }
 
     pub(super) fn sample_at(&mut self, sample_now: Instant, quat: [f64; 4]) -> Sample {
@@ -2108,8 +2460,16 @@ impl SensorSession {
         Sample {
             time: sample_now,
             q: quat,
-            left: self.left_shoe.position,
-            right: self.right_shoe.position,
+            // Keep raw positions for diagnostics, but a rejected optical
+            // report must not become slide evidence during running flight.
+            left: self
+                .left_shoe
+                .position
+                .filter(|_| self.left_shoe.contact_reports > 0),
+            right: self
+                .right_shoe
+                .position
+                .filter(|_| self.right_shoe.contact_reports > 0),
             gl: self.left_shoe.grounded,
             gr: self.right_shoe.grounded,
             fresh_left: left_ready,
@@ -2324,6 +2684,11 @@ impl SensorSession {
         let mut status_buffer = std::mem::take(&mut shared.status);
         status_buffer.clear();
         status_buffer.push_str("Streaming");
+        let output_backend = std::mem::take(&mut shared.output_backend);
+        let output_selection = std::mem::take(&mut shared.output_selection);
+        let backend_reason = std::mem::take(&mut shared.backend_reason);
+        let input_binding = std::mem::take(&mut shared.input_binding);
+        let compatibility_tiers = std::mem::take(&mut shared.compatibility_tiers);
         let live = LiveState {
             connected: true,
             status: status_buffer,
@@ -2336,6 +2701,8 @@ impl SensorSession {
             sensor_rate_hz: self.sensor_rates.snapshot(sample_now),
             motion_rate_hz: self.motion_rate.hz(sample_now),
             output_rate_hz: services.output.hz(),
+            movement_expiries: services.output.movement_expiries(),
+            receiver_restarts: self.receiver_restarts,
             moving: self.model.moving,
             sprinting: self.model.sprinting,
             foot_l: self.left_shoe.position.unwrap_or((0, 0)).into(),
@@ -2359,7 +2726,12 @@ impl SensorSession {
             haptics_level: self.walking_haptics.active_level(),
             haptics_error: shared.haptics_error.clone(),
             game_appid: self.active_game.clone(),
-            game_name: self.game_name(services.games),
+            game_name: (!self.active_game_name.is_empty()).then(|| self.active_game_name.clone()),
+            output_backend,
+            output_selection,
+            backend_reason,
+            input_binding,
+            compatibility_tiers,
             params,
         };
 
@@ -2393,6 +2765,11 @@ impl SensorSession {
                 "Recenter acknowledged ({source}): sequence {}, body {:.2}°, headset {:?}",
                 self.model.recenter_seq, self.model.cal_heading, self.model.cal_hmd
             );
+        } else if !muted && self.model.recenter_seq != 0 && self.model.cal_hmd.is_none() {
+            // A body-only recenter can precede the first tracked headset pose.
+            // Anchor its first yaw at zero relative offset so there is no snap.
+            // Later head turns must still be compensated in head-relative games.
+            self.model.cal_hmd = hmd.filter(|v| v.is_finite()).map(f64::from);
         }
 
         recentered
@@ -2418,6 +2795,9 @@ impl SensorSession {
         self.decoder = None;
         self.sensor_rates = SensorRates::default();
         self.motion_rate = RateMeter::default();
+        self.low_rate_recovery.reset();
+        self.restart_requested = false;
+        self.receiver_pid = None;
         self.batteries = [None; 3];
         self.battery_estimates = [crate::battery::Estimate::default(); 3];
         for tracker in &mut self.battery_trackers {
@@ -2433,13 +2813,24 @@ impl SensorSession {
             let params = live.params.clone();
             let game_appid = live.game_appid.clone();
             let game_name = live.game_name.clone();
+            let output_backend = live.output_backend.clone();
+            let output_selection = live.output_selection.clone();
+            let backend_reason = live.backend_reason.clone();
+            let input_binding = live.input_binding.clone();
+            let compatibility_tiers = live.compatibility_tiers.clone();
             *live = LiveState {
                 status: format!("Receiver disconnected ({reason}) · reconnecting"),
                 phase: ReceiverPhase::Reconnecting,
                 params,
                 game_appid,
                 game_name,
+                output_backend,
+                output_selection,
+                backend_reason,
+                input_binding,
+                compatibility_tiers,
                 fitness: self.fitness_observer.telemetry(),
+                receiver_restarts: self.receiver_restarts,
                 recenter_seq: self.model.recenter_seq,
                 cal_offset: self.model.cal_heading,
                 cal_hmd_offset: self.model.cal_hmd,
@@ -2497,6 +2888,14 @@ impl SensorSession {
     ) {
         self.expire_direction_if_due(file, now, services);
         self.walking_haptics.tick(file, now);
+        if !self.replay_mode
+            && !self.restart_requested
+            && self
+                .low_rate_recovery
+                .observe(self.sensor_rates.snapshot(now), now)
+        {
+            self.restart_requested = true;
+        }
 
         if let Ok(mut live) = services.state.write()
             && sync_haptics(&mut live, &self.walking_haptics)
@@ -2560,5 +2959,52 @@ impl SensorSession {
             sync_haptics(&mut live, &self.walking_haptics);
             services.publish(&live, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod game_scan_tests {
+    use super::*;
+
+    fn game(appid: &str, revision: &str) -> Game {
+        Game {
+            appid: appid.into(),
+            name: format!("Game {appid}"),
+            install_dir: format!("Game{appid}"),
+            library: PathBuf::from("/games"),
+            revision: revision.into(),
+        }
+    }
+
+    #[test]
+    fn inventory_refresh_detects_install_update_and_removal() {
+        let initial = vec![game("1", "1:1")];
+        assert!(!inventory_changed(&initial, &initial));
+        assert!(inventory_changed(&initial, &[game("1", "1:2")]));
+        assert!(inventory_changed(
+            &initial,
+            &[game("1", "1:1"), game("2", "1:1")]
+        ));
+        assert!(inventory_changed(&initial, &[]));
+    }
+
+    #[test]
+    fn game_scan_publishes_custom_game_name_without_steam_inventory() {
+        let games = Arc::new(RwLock::new(Vec::new()));
+        let custom = Arc::new(RwLock::new(Some(ActiveCustom {
+            id: "custom:test".into(),
+            name: "Custom Test Game".into(),
+            executable: PathBuf::from("/opt/games/test"),
+        })));
+        let bindings = Arc::new(Mutex::new(backend::bindings::BindingReport::disabled(
+            "disabled in test",
+        )));
+        let scan = GameScan::new(games, custom, bindings);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while scan.current().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(scan.current().as_deref(), Some("custom:test"));
+        assert_eq!(&*scan.game_name(), "Custom Test Game");
     }
 }

@@ -4,14 +4,12 @@
 # whatever OpenXR game you launch. One-time setup (native builds, udev rules, layer install) is in the
 # README. Ctrl-C stops BOTH cleanly (the app sleeps the device) before the prompt returns.
 case "${1:-}" in
-    ""|--vr)
-        mode=vr
-        ;;
-    --gamepad)
-        mode=gamepad
+    ""|--auto|--vr|--gamepad)
+        mode=${1#--}
+        mode=${mode:-auto}
         ;;
     --help|-h)
-        printf 'Usage: ./run [--vr|--gamepad]\nDefault VR output; gamepad is explicit for games accepting Xbox input.\n'
+        printf 'Usage: ./run [--auto|--vr|--gamepad]\nDefault auto selects VR or virtual gamepad per running game.\n--vr and --gamepad force that output mode.\n'
         exit 0
         ;;
     *)
@@ -71,7 +69,7 @@ else
 fi
 export KATWALK_OUTPUT_MODE="$mode"
 GAMEPAD=cpp-native/bin/katwalk-gamepad
-if [[ "$mode" == gamepad && ! -x "$GAMEPAD" ]]; then
+if [[ "$mode" != vr && ! -x "$GAMEPAD" ]]; then
     echo "Gamepad adapter not built. Build with: make -C cpp-native" >&2
     exit 1
 fi
@@ -182,7 +180,7 @@ app=$!
 env --default-signal=INT,TERM "$OVERLAY" &
 overlay=$!
 
-if [[ "$mode" == gamepad ]]; then
+if [[ "$mode" != vr ]]; then
     env --default-signal=INT,TERM "$GAMEPAD" &
     gamepad=$!
 fi

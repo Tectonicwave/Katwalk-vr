@@ -14,6 +14,301 @@ fn measure(period: Duration, count: usize) -> u16 {
 }
 
 #[test]
+fn slow_ble_links_request_one_stream_restart_and_rearm_after_healthy_hold() {
+    let start = Instant::now();
+    let mut recovery = LowRateRecovery::default();
+
+    assert!(!recovery.observe([88, 89, 89], start));
+    assert!(!recovery.observe([61, 63, 32], start + Duration::from_secs(1)));
+    assert!(!recovery.observe([61, 63, 32], start + Duration::from_secs(8)));
+    assert!(recovery.observe([61, 63, 32], start + Duration::from_secs(9)));
+
+    // A slow episode gets one recovery attempt, not a restart loop.
+    for second in 10..=30 {
+        assert!(!recovery.observe([61, 63, 32], start + Duration::from_secs(second)));
+    }
+
+    // Rearm only after all active channels stay healthy for five seconds.
+    assert!(!recovery.observe([88, 88, 88], start + Duration::from_secs(31)));
+    assert!(!recovery.observe([88, 88, 88], start + Duration::from_secs(35)));
+    // A slow observation interrupts the healthy hold.
+    assert!(!recovery.observe([61, 62, 62], start + Duration::from_secs(36)));
+    // Without a full healthy hold there is no second restart, however long
+    // the links stay slow.
+    for second in 37..=44 {
+        assert!(!recovery.observe([61, 62, 62], start + Duration::from_secs(second)));
+    }
+    // Five continuous healthy seconds rearm the recovery.
+    for second in 45..=49 {
+        assert!(!recovery.observe([88, 88, 88], start + Duration::from_secs(second)));
+    }
+    assert!(!recovery.observe([88, 88, 88], start + Duration::from_secs(50)));
+    // A new slow episode triggers after its own eight-second hold.
+    for second in 51..=58 {
+        assert!(!recovery.observe([61, 62, 62], start + Duration::from_secs(second)));
+    }
+    assert!(recovery.observe([61, 62, 62], start + Duration::from_secs(59)));
+}
+
+#[test]
+fn slow_ble_recovery_ignores_transients_healthy_shoes_and_off_sensors() {
+    let start = Instant::now();
+    let mut recovery = LowRateRecovery::default();
+
+    // One fast shoe means the receiver is not in an all-slow link episode.
+    for second in 0..=12 {
+        assert!(!recovery.observe([61, 62, 88], start + Duration::from_secs(second)));
+    }
+    // A glitch shorter than the hold does not trigger, and an interrupted
+    // episode clears the hold instead of accumulating across the gap.
+    for second in 13..=20 {
+        assert!(!recovery.observe([61, 61, 32], start + Duration::from_secs(second)));
+    }
+    // Only the body active or no active sensor is not enough, and the
+    // interrupted episode never re-accumulates into a trigger.
+    for second in 21..=34 {
+        assert!(!recovery.observe([61, 0, 0], start + Duration::from_secs(second)));
+        assert!(!recovery.observe([0, 0, 0], start + Duration::from_secs(second)));
+    }
+    // Body plus one active slow shoe is enough, even with the other shoe off.
+    for second in 40..=47 {
+        assert!(!recovery.observe([61, 0, 32], start + Duration::from_secs(second)));
+    }
+    assert!(recovery.observe([61, 0, 32], start + Duration::from_secs(48)));
+}
+
+#[test]
+fn stream_restart_neutralizes_motion_and_keeps_recenter_but_aborts_capture() {
+    let mut fixture = SessionFixture::new("slow-link-restart");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    let start = Instant::now();
+    session.attach_receiver(0x2f37, "serial", &mut file, start);
+    session.model.recenter(Some(30.0));
+    session.body_quat = Some([1.0, 0.0, 0.0, 0.0]);
+    session.left_shoe.position = Some((0, 500));
+    session.phase = ReceiverPhase::Streaming;
+    {
+        let mut live = fixture.state.write().unwrap();
+        live.connected = true;
+        live.moving = true;
+        live.stick = [0.3, 0.5];
+        live.sprinting = true;
+    }
+    session.restart_requested = true;
+    session.begin_stream_restart(&mut file, start + Duration::from_secs(9), &services);
+
+    assert_eq!(session.receiver_restarts, 1);
+    assert_eq!(session.phase, ReceiverPhase::Identifying);
+    assert!(session.decoder.is_some());
+    assert!(session.body_quat.is_none());
+    assert!(!session.take_stream_restart_request());
+    assert_eq!(session.model.recenter_seq, 1);
+    assert_eq!(session.model.cal_hmd, Some(30.0));
+    let live = fixture.state.read().unwrap();
+    assert!(!live.connected);
+    assert_eq!(live.status, "Restoring sensor link · slow reports");
+    assert_eq!(live.receiver_restarts, 1);
+    assert_eq!(live.stick, [0.0, 0.0]);
+    assert!(!live.moving && !live.sprinting);
+    let error = crate::calibration::fit(
+        fixture.calibration.lock().unwrap().run.as_ref().unwrap(),
+        &Params::default(),
+    )
+    .unwrap_err();
+    assert!(error.contains("Receiver stream restart"));
+}
+
+#[test]
+fn finish_iteration_requests_restart_after_eight_seconds_of_slow_links() {
+    let mut fixture = SessionFixture::new("slow-link-watchdog");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    let start = Instant::now();
+    let fill = |session: &mut SensorSession, at: Instant, rates: [u16; 3]| {
+        session.sensor_rates = SensorRates::default();
+        let periods = [
+            Duration::from_secs_f64(1.0 / f64::from(rates[0])),
+            Duration::from_secs_f64(1.0 / f64::from(rates[1])),
+            Duration::from_secs_f64(1.0 / f64::from(rates[2])),
+        ];
+        for channel in 0..3 {
+            for index in 0..=rates[channel] {
+                session.sensor_rates.observe(
+                    channel,
+                    at - periods[channel] * u32::from(rates[channel] - index),
+                );
+            }
+        }
+        session.body_quat = Some([1.0, 0.0, 0.0, 0.0]);
+        session.last_body = at;
+    };
+    fill(&mut session, start, [61, 63, 32]);
+    session.finish_iteration_at(&mut file, start, &services);
+    assert!(!session.take_stream_restart_request());
+    let four = start + Duration::from_secs(4);
+    fill(&mut session, four, [61, 63, 32]);
+    session.finish_iteration_at(&mut file, four, &services);
+    assert!(!session.take_stream_restart_request());
+    let eight = start + Duration::from_secs(8);
+    fill(&mut session, eight, [61, 63, 32]);
+    session.finish_iteration_at(&mut file, eight, &services);
+    assert!(session.take_stream_restart_request());
+}
+
+/// One BLE tick of the measured healthy C2 delivery pattern: three channels at
+/// the 11.25 ms interval, forwarded in receiver order, plus the per-iteration
+/// bookkeeping the reader thread runs after each batch.
+fn feed_healthy_tick(
+    session: &mut SensorSession,
+    file: &mut File,
+    services: &RuntimeServices<'_>,
+    at: Instant,
+) {
+    let body = Frame::Body {
+        quat: [1.0, 0.0, 0.0, 0.0],
+        recenter: false,
+    };
+    let shoe = |role| Frame::Foot {
+        role,
+        pos: Some((0, 500)),
+        idle: false,
+        optical: Some(crate::sensors::OpticalReading {
+            displacement: (10, -20),
+            metadata: 0,
+            quality: 40,
+        }),
+    };
+    session
+        .process_frame(file, body, at, services)
+        .is_continue();
+    session
+        .process_frame(
+            file,
+            shoe(Role::Left),
+            at + Duration::from_micros(3_750),
+            services,
+        )
+        .is_continue();
+    session
+        .process_frame(
+            file,
+            shoe(Role::Right),
+            at + Duration::from_micros(7_500),
+            services,
+        )
+        .is_continue();
+    session.finish_iteration_at(file, at + Duration::from_micros(9_000), services);
+}
+
+/// The reported frequency must reflect actual fresh report delivery: a sustained
+/// healthy stream at the measured 11.25 ms BLE interval has to read back as
+/// ~89 Hz per channel and ~267 Hz fused, with a matching freshness window and
+/// no false stale-sensor expiry.
+#[test]
+fn sustained_healthy_stream_reports_factual_rates() {
+    let mut fixture = SessionFixture::new("stream-fidelity");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    session.fitness_observer.begin_receiver(0x2f37, "serial");
+    let start = Instant::now();
+    let ticks = 5_000_000 / 11_250;
+    for tick in 0..ticks {
+        feed_healthy_tick(
+            &mut session,
+            &mut file,
+            &services,
+            start + Duration::from_micros(11_250 * tick as u64),
+        );
+    }
+    let now = start + Duration::from_micros(11_250 * ticks as u64);
+
+    assert_eq!(
+        session.sensor_rates.snapshot(now),
+        [89, 89, 89],
+        "reported rates must match the 88.9 Hz arrival rate"
+    );
+    let window = session
+        .sensor_rates
+        .freshness_window(Role::Direction.index(), now);
+    assert!(
+        (window.as_secs_f64() - 4.0 / 89.0).abs() < 1e-6,
+        "freshness window must track the measured rate: {window:?}"
+    );
+    assert_eq!(session.phase, ReceiverPhase::Streaming);
+    assert!(session.body_quat.is_some());
+    let motion = session.motion_rate.hz(now);
+    assert!(
+        (265..=268).contains(&motion),
+        "fused motion rate drifted: {motion}"
+    );
+}
+
+/// A 211 ms receiver stall (the worst gap measured in the raw Dec captures)
+/// must clear stale sensors immediately through the production expiry path and
+/// recover on the first resumed reports, without interpolating stale data.
+#[test]
+fn measured_worst_case_stall_clears_stale_sensors_immediately_and_recovers() {
+    let mut fixture = SessionFixture::new("stall-recovery");
+    let mut file = fixture.file.take().unwrap();
+    let services = fixture.services();
+    let mut session = SensorSession::new();
+    session.fitness_observer.begin_receiver(0x2f37, "serial");
+    let start = Instant::now();
+    for tick in 0..(1_000_000 / 11_250) {
+        feed_healthy_tick(
+            &mut session,
+            &mut file,
+            &services,
+            start + Duration::from_micros(11_250 * tick as u64),
+        );
+    }
+    let healthy_at = start + Duration::from_secs(1);
+    assert_eq!(session.phase, ReceiverPhase::Streaming);
+    assert_ne!(session.sensor_rates.snapshot(healthy_at), [0, 0, 0]);
+
+    // Worst measured stall: 211 ms of total silence, then the reader's periodic
+    // bookkeeping runs mid-stall.
+    let stall_end = healthy_at + Duration::from_millis(211);
+    session.finish_iteration_at(&mut file, stall_end, &services);
+    assert_eq!(session.phase, ReceiverPhase::Waiting);
+    assert_eq!(
+        session.sensor_rates.snapshot(stall_end),
+        [0, 0, 0],
+        "stale direction report must clear the measured rates"
+    );
+    assert!(session.body_quat.is_none());
+    assert!(!session.left_shoe.grounded && !session.right_shoe.grounded);
+    {
+        let live = fixture.state.read().unwrap();
+        assert_eq!(live.status, "Waiting for sensor signal");
+        assert!(!live.connected);
+        assert_eq!(live.stick, [0.0, 0.0]);
+        assert!(!live.moving);
+    }
+
+    // Recovery must be immediate and factual: the first resumed body report
+    // re-establishes streaming and shoes need their two-report contact check.
+    for tick in 0..40 {
+        feed_healthy_tick(
+            &mut session,
+            &mut file,
+            &services,
+            stall_end + Duration::from_micros(11_250 * tick as u64),
+        );
+    }
+    let resumed_at = stall_end + Duration::from_micros(11_250 * 40);
+    assert_eq!(session.phase, ReceiverPhase::Streaming);
+    assert!(session.body_quat.is_some());
+    assert_ne!(session.sensor_rates.snapshot(resumed_at), [0, 0, 0]);
+    assert!(session.left_shoe.grounded && session.right_shoe.grounded);
+    assert!(session.left_shoe.contact_reports >= 2);
+}
+
+#[test]
 fn estimates_90_133_and_1000_hz_streams() {
     assert_eq!(measure(Duration::from_micros(11_000), 90), 91);
     assert_eq!(measure(Duration::from_micros(7_500), 134), 133);
@@ -314,7 +609,6 @@ fn receiver_session_invalid_orientation_reassignment_and_disconnect_neutralize()
         state: &state,
         store: &store,
         recenter: &recenter,
-        games: &[],
         calibration: &calibration,
         output: &output,
         publisher: Some(&publisher),
@@ -481,7 +775,6 @@ fn invalid_quaternion_ends_shoe_epoch_before_direction_recovery() {
         state: &state,
         store: &store,
         recenter: &recenter,
-        games: &[],
         calibration: &calibration,
         output: &output,
         publisher: Some(&publisher),
@@ -641,7 +934,6 @@ fn direction_timeout_does_not_readmit_pre_stall_shoes_to_calibration() {
         state: &state,
         store: &store,
         recenter: &recenter,
-        games: &[],
         calibration: &calibration,
         output: &output,
         publisher: Some(&publisher),
@@ -888,7 +1180,6 @@ fn responsive_worker_writes_only_on_new_reports_or_expiry() {
             OutputFiles::new(vec![output_path]),
             worker_mailbox,
             worker_rate,
-            0,
         )
     });
     let output = StickOutput {
@@ -1017,7 +1308,6 @@ fn configured_refresh_rates_and_live_switching() {
             OutputFiles::new(vec![output_path]),
             worker_mailbox,
             worker_rate,
-            0,
         )
     });
     let output = StickOutput {
@@ -1120,7 +1410,6 @@ fn output_worker_ticks_and_neutralises_without_new_samples() {
             OutputFiles::new(vec![output_path]),
             worker_mailbox,
             worker_rate,
-            0,
         )
     });
     let output = StickOutput {
@@ -1218,7 +1507,6 @@ impl SessionFixture {
             state: &self.state,
             store: &self.store,
             recenter: &self.recenter,
-            games: &[],
             calibration: &self.calibration,
             output: &self.output,
             publisher: self.publisher.as_ref(),
@@ -1666,4 +1954,38 @@ mod invariant_properties {
             );
         }
     }
+}
+
+#[test]
+fn late_headset_after_body_recenter_compensates_gaze_without_snapping() {
+    let mut session = SensorSession::new();
+    let flag = AtomicBool::new(false);
+    session.model.out_speed = 2.5;
+    assert!(session.apply_recenter(true, false, None, &flag, false));
+    let before = session.model.stick(0.);
+    assert!(!session.apply_recenter(false, false, Some(170.), &flag, false));
+    assert_eq!(before, session.model.stick(170.));
+    assert!(!session.apply_recenter(false, false, Some(-100.), &flag, false));
+    let (x, y) = session.model.stick(-100.);
+    assert!((x - before.1).abs() < 1e-6 && y.abs() < 1e-6);
+    assert_eq!(session.model.recenter_seq, 1);
+}
+
+#[test]
+fn rejected_optical_reports_cannot_drive_flight_motion() {
+    let mut session = SensorSession::new();
+    let at = Instant::now();
+    session.left_shoe.observe(
+        Some((800, 900)),
+        true,
+        at,
+        &session.sensor_rates,
+        Role::Left.index(),
+    );
+    let sample = session.sample_at(at, [1., 0., 0., 0.]);
+    assert!(sample.fresh_left);
+    assert_eq!(session.left_shoe.position, Some((800, 900)));
+    assert_eq!(sample.left, None);
+    session.model.update_at(&sample, &Params::default());
+    assert_eq!(session.model.out_speed, 0.);
 }

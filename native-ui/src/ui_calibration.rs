@@ -17,6 +17,7 @@ pub(super) struct CalibrationUi {
     voice_error: Option<Receiver<Result<(), String>>>,
     warning: Option<String>,
     result: Option<Fit>,
+    review: Option<Target>,
     error: Option<String>,
     undo: Option<UndoSnapshot>,
 }
@@ -87,7 +88,7 @@ enum VoiceCue {
 
 impl VoiceCue {
     fn pcm(self) -> &'static [u8] {
-        const STAGE_AUDIO: [&[u8]; 7] = [
+        const STAGE_AUDIO: [&[u8]; calibration::STAGE_COUNT] = [
             include_bytes!("../assets/voice/still.pcm"),
             include_bytes!("../assets/voice/fine.pcm"),
             include_bytes!("../assets/voice/walk.pcm"),
@@ -95,6 +96,11 @@ impl VoiceCue {
             include_bytes!("../assets/voice/brisk.pcm"),
             include_bytes!("../assets/voice/run.pcm"),
             include_bytes!("../assets/voice/stop.pcm"),
+            include_bytes!("../assets/voice/shuffle.pcm"),
+            include_bytes!("../assets/voice/diagonal.pcm"),
+            include_bytes!("../assets/voice/circle.pcm"),
+            include_bytes!("../assets/voice/reverse.pcm"),
+            include_bytes!("../assets/voice/sprint.pcm"),
         ];
         match self {
             Self::Prepare => include_bytes!("../assets/voice/prepare.pcm"),
@@ -173,6 +179,7 @@ impl CalibrationUi {
             voice_error: None,
             warning: None,
             result: None,
+            review: None,
             error: None,
             undo: None,
         }
@@ -213,6 +220,7 @@ impl CalibrationUi {
     fn begin(&mut self, store: &Store, game: Option<String>, label: String) {
         self.error = None;
         self.result = None;
+        self.review = None;
         self.warning = None;
         self.announced = None;
         self.countdown = None;
@@ -262,12 +270,12 @@ impl CalibrationUi {
         let capture = self.capture.lock().ok()?;
         let run = capture.run.as_ref()?;
         let elapsed = run.start.elapsed();
-        let (phase, left) = calibration::phase_at(elapsed, run.preparation);
+        let (phase, left) = run.phase(elapsed);
 
         Some((
             phase,
             left,
-            (elapsed.as_secs_f32() / (run.preparation + calibration::duration()) as f32)
+            (elapsed.as_secs_f32() / (run.preparation + calibration::guided_duration()) as f32)
                 .clamp(0.0, 1.0),
             run.samples.len(),
         ))
@@ -338,6 +346,8 @@ impl CalibrationUi {
     }
 
     fn reuse_recording(&mut self, store: &Arc<RwLock<Store>>, game: Option<String>, label: String) {
+        self.review = None;
+        self.result = None;
         let baseline = match store.read() {
             Ok(s) => s.clone(),
             Err(_) => {
@@ -372,69 +382,100 @@ impl CalibrationUi {
                 eprintln!("Calibration rejected: {e}");
                 self.error = Some(e);
             }
-            Ok(fit) => {
-                let Ok(mut current) = store.write() else {
-                    self.error = Some("Settings lock unavailable. Settings unchanged.".into());
+            Ok(fit) if !fit.recommendations.is_empty() => {
+                self.review = Some(target);
+                self.result = Some(fit);
+                self.error = None;
+            }
+            Ok(fit) => self.commit_fit(store, target, fit),
+        }
+    }
 
-                    return;
-                };
+    fn commit_fit(&mut self, store: &Arc<RwLock<Store>>, target: Target, fit: Fit) {
+        let Ok(mut current) = store.write() else {
+            self.error = Some("Settings lock unavailable. Settings unchanged.".into());
 
-                let mut transaction = match Store::transaction() {
-                    Ok(transaction) => transaction,
-                    Err(e) => {
-                        self.error =
-                            Some(format!("Cannot lock settings: {e}. Settings unchanged."));
+            return;
+        };
 
-                        return;
+        let mut transaction = match Store::transaction() {
+            Ok(transaction) => transaction,
+            Err(e) => {
+                self.error = Some(format!("Cannot lock settings: {e}. Settings unchanged."));
+
+                return;
+            }
+        };
+
+        if *current != target.baseline
+            || !transaction.load().is_ok_and(|disk| disk == target.baseline)
+            || !settings_bytes().is_ok_and(|b| b == target.baseline_file)
+        {
+            self.error = Some(
+                "Settings changed during calibration. Nothing applied; restart calibration.".into(),
+            );
+
+            return;
+        }
+        let mut next = calibration::calibrated_store(&current, target.game.as_deref(), &fit.params);
+        if next.effective(target.game.as_deref()) != fit.params {
+            self.error = Some(
+                "Saved scope would differ from the validated calibration. No settings changed."
+                    .into(),
+            );
+            return;
+        }
+
+        next.remember_calibration(target.game.as_deref());
+        match transaction.save(&next) {
+            Ok(()) => {
+                match settings_bytes() {
+                    Ok(Some(saved)) => {
+                        self.undo = Some(UndoSnapshot {
+                            previous: current.clone(),
+                            applied: next.clone(),
+                            saved_bytes: saved,
+                        });
                     }
-                };
-
-                if *current != target.baseline
-                    || !transaction.load().is_ok_and(|disk| disk == target.baseline)
-                    || !settings_bytes().is_ok_and(|b| b == target.baseline_file)
-                {
-                    self.error=Some("Settings changed during calibration. Nothing applied; restart calibration.".into());
-
-                    return;
-                }
-                let next =
-                    calibration::calibrated_store(&current, target.game.as_deref(), &fit.params);
-                if next.effective(target.game.as_deref()) != fit.params {
-                    self.error = Some("Saved scope would differ from the validated calibration. No settings changed.".into());
-                    return;
-                }
-
-                match transaction.save(&next) {
-                    Ok(()) => {
-                        match settings_bytes() {
-                            Ok(Some(saved)) => {
-                                self.undo = Some(UndoSnapshot {
-                                    previous: current.clone(),
-                                    applied: next.clone(),
-                                    saved_bytes: saved,
-                                });
-                            }
-                            _ => {
-                                self.undo = None;
-                                self.warning = Some(
-                                    "Settings saved, but undo snapshot could not be read.".into(),
-                                );
-                            }
-                        }
-
-                        *current = next;
-                        self.result = Some(fit);
-                        self.error = None;
-                        self.speak(VoiceCue::Applied);
-                    }
-                    Err(e) => {
-                        self.error = Some(format!(
-                            "Unable to save calibration: {e}. Settings unchanged."
-                        ))
+                    _ => {
+                        self.undo = None;
+                        self.warning =
+                            Some("Settings saved, but undo snapshot could not be read.".into());
                     }
                 }
+
+                *current = next;
+                self.result = Some(fit);
+                self.error = None;
+                self.speak(VoiceCue::Applied);
+            }
+            Err(e) => {
+                self.error = Some(format!(
+                    "Unable to save calibration: {e}. Settings unchanged."
+                ))
             }
         }
+    }
+
+    fn restore(&mut self, store: &Arc<RwLock<Store>>, game: Option<&str>) -> std::io::Result<()> {
+        let mut current = store
+            .write()
+            .map_err(|_| std::io::Error::other("Settings busy"))?;
+        let mut tx = Store::transaction()?;
+        if tx.load()? != *current {
+            return Err(std::io::Error::other(
+                "Settings changed on disk. Reload before restoring.",
+            ));
+        }
+        let mut next = current.clone();
+        next.restore_calibration(game)?;
+        tx.save(&next)?;
+        *current = next;
+        self.review = None;
+        self.undo = None;
+        self.result = None;
+        self.warning = Some("Calibrated movement restored.".to_owned());
+        Ok(())
     }
 
     fn revert(&mut self, store: &Arc<RwLock<Store>>) {
@@ -471,6 +512,7 @@ impl CalibrationUi {
                 *current = snapshot.previous.clone();
                 self.undo = None;
                 self.result = None;
+                self.review = None;
                 self.error = Some("Previous settings restored.".into());
             }
             Err(e) => self.error = Some(format!("Could not restore settings: {e}")),
@@ -515,25 +557,34 @@ impl KatwalkApp {
             ui.label(weak(format!("Calibrating: {}", target.label)));
         }
 
+        let first_stage = calibration::CAPTURE_ORDER[0];
         let (heading, cue, next) = match phase {
             Phase::Prepare => (
                 "Get ready",
                 "Secure the harness and get into position.",
-                Some(STAGES[0].name),
+                Some(STAGES[first_stage].name),
             ),
-            Phase::Measure(i) => (
-                STAGES[i].name,
-                STAGES[i].cue,
-                STAGES.get(i + 1).map(|s| s.name),
-            ),
+            Phase::Measure(i) => {
+                let next = calibration::CAPTURE_ORDER
+                    .iter()
+                    .position(|&stage| stage == i)
+                    .and_then(|pos| calibration::CAPTURE_ORDER.get(pos + 1))
+                    .map(|&stage| STAGES[stage].name);
+                (STAGES[i].name, STAGES[i].cue, next)
+            }
             Phase::Done => (
                 "Analysing",
-                "Checking recorded pace separation and sensor quality.",
+                "Checking recorded pace separation and validation movements.",
                 None,
             ),
         };
         let title = match phase {
-            Phase::Measure(i) => format!("STEP {} OF {}", i + 1, STAGES.len()),
+            Phase::Measure(i) if left > STAGES[i].seconds as f64 => "SETTLE INTO PACE".to_owned(),
+            Phase::Measure(i) => format!(
+                "STEP {} OF {}",
+                calibration::capture_position(i).unwrap_or(1),
+                calibration::CAPTURE_ORDER.len()
+            ),
             Phase::Prepare => "PREPARATION".to_owned(),
             Phase::Done => "FINISHING".to_owned(),
         };
@@ -581,22 +632,31 @@ impl KatwalkApp {
             });
         ui.add_space(SP_S);
 
-        for (i, s) in STAGES.iter().enumerate() {
+        let current_position = match phase {
+            Phase::Measure(n) => calibration::capture_position(n).unwrap_or(0),
+            _ => 0,
+        };
+        for (position, &i) in calibration::CAPTURE_ORDER.iter().enumerate() {
+            let s = &STAGES[i];
             let (status, color) = match phase {
                 Phase::Measure(n) if n == i => ("Current", accent()),
-                Phase::Measure(n) if n > i => ("Done", good()),
+                Phase::Measure(_) if position + 1 < current_position => ("Done", good()),
+                Phase::Measure(_) if current_position == 0 => ("Upcoming", muted()),
                 Phase::Done => ("Done", good()),
                 _ => ("Upcoming", muted()),
             };
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:02}", i + 1)).color(color));
+                ui.label(RichText::new(format!("{:02}", position + 1)).color(color));
                 ui.label(s.name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{status} · {}s", s.seconds))
-                            .size(12.0)
-                            .color(color),
+                        RichText::new(format!(
+                            "{status} · {}s",
+                            calibration::guided_stage_seconds(i)
+                        ))
+                        .size(12.0)
+                        .color(color),
                     );
                 });
             });
@@ -647,18 +707,19 @@ impl KatwalkApp {
         });
         ui.add_space(SP_S);
         ui.label(RichText::new("Movement sequence").size(16.0).strong());
-        for (index, stage) in STAGES.iter().enumerate() {
+        for (index, &id) in calibration::CAPTURE_ORDER.iter().enumerate() {
+            let stage = &STAGES[id];
             ui.horizontal(|ui| {
                 ui.label(weak(format!("{:02}", index + 1)));
                 ui.label(emphasis(stage.name, 14.));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(weak(format!("{} s", stage.seconds)));
+                    ui.label(weak(format!("{} s", calibration::guided_stage_seconds(id))));
                 });
             });
         }
         ui.add_space(SP_S);
-        ui.label(weak("Listen for three countdown beeps and the stage-change cue. Pause your game and use a comfortable pace."));
-        ui.label(weak("A successful test applies variable-pace settings and turns cruise off. A failed test changes nothing."));
+        ui.label(weak("Listen for three countdown beeps and the stage-change cue. Speed walk and Run start with two seconds to settle into pace. Keep each pace steady through the countdown."));
+        ui.label(weak("A clean fit applies variable pace and turns cruise off. If fine-tuning is recommended, review the proposed changes before applying them."));
         ui.add_space(SP_M);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(
@@ -674,7 +735,10 @@ impl KatwalkApp {
                     }
                 },
             );
-            ui.label(weak(format!("{}s movement test", calibration::duration())));
+            ui.label(weak(format!(
+                "{}s movement test",
+                calibration::guided_duration()
+            )));
 
             if pill_button(ui, "Apply saved recording", false, true).clicked() {
                 self.calibration.reuse_recording(
@@ -702,7 +766,37 @@ impl KatwalkApp {
             ui.label(RichText::new("Wake all three sensors before starting.").color(warn()));
         }
         if let Some(fit) = &self.calibration.result {
-            Self::calibration_result_card(ui, fit);
+            Self::calibration_result_card(ui, fit, self.calibration.review.is_some());
+        }
+        if let Some(target) = &self.calibration.review {
+            ui.label(weak(format!(
+                "Review for {}. Current settings are unchanged.",
+                target.label
+            )));
+            if pill_button(ui, "Apply starting profile", true, false).clicked() {
+                if let (Some(target), Some(fit)) = (
+                    self.calibration.review.take(),
+                    self.calibration.result.take(),
+                ) {
+                    self.calibration.commit_fit(&self.store, target, fit);
+                }
+            } else if pill_button(ui, "Keep current settings", false, false).clicked() {
+                self.calibration.review = None;
+                self.calibration.result = None;
+            }
+        } else if self.with_store(|s| {
+            s.calibrated_baseline(self.settings_game.as_deref())
+                .is_some_and(|saved| {
+                    !saved.movement_equivalent(&s.effective(self.settings_game.as_deref()))
+                })
+        }) && pill_button(ui, "Reset movement to calibrated baseline", false, true)
+            .clicked()
+        {
+            self.calibration.error = self
+                .calibration
+                .restore(&self.store, self.settings_game.as_deref())
+                .err()
+                .map(|e| e.to_string());
         }
         if self.calibration.undo.is_some()
             && pill_button(ui, "Undo calibration", false, true).clicked()
@@ -711,17 +805,27 @@ impl KatwalkApp {
         }
     }
 
-    fn calibration_result_card(ui: &mut egui::Ui, fit: &Fit) {
+    fn calibration_result_card(ui: &mut egui::Ui, fit: &Fit, preview: bool) {
         ui.add_space(SP_L);
         ui.label(
-            RichText::new("Calibration applied")
-                .size(19.0)
-                .strong()
-                .color(good()),
+            RichText::new(if preview {
+                "Starting profile ready for review"
+            } else {
+                "Calibration applied"
+            })
+            .size(19.0)
+            .strong()
+            .color(good()),
         );
+        for note in &fit.recommendations {
+            ui.label(RichText::new(note).color(warn()));
+        }
         ui.label(weak(format!("{} valid samples · {:.0}° turning range · {:.0}% max deviation from suggested pace targets",fit.samples,fit.turning_degrees,fit.validation_error*100.0)));
 
         for i in calibration::MOVEMENT_STAGES {
+            if !fit.levels[i].is_finite() {
+                continue;
+            }
             ui.horizontal(|ui| {
                 ui.label(STAGES[i].name);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -744,8 +848,10 @@ impl KatwalkApp {
             );
         }
 
-        ui.label(weak(format!("Replay: {:.0}% sprint while walking · {:.0}% sprint while running · {:.2}s stop response",fit.sprint_walk_fraction*100.0,fit.sprint_run_fraction*100.0,fit.stop_response_seconds)));
-        ui.label(weak("Percentages show joystick travel, not independently measured physical speed. Adjust the speed multiplier in Manual tuning for your game."));
+        ui.label(weak(format!("Held-out replay: {:.0}% sprint while walking · {:.0}% sprint while running · {:.0} ms stop response · {:.0}% confidence",fit.sprint_walk_fraction*100.0,fit.sprint_run_fraction*100.0,fit.stop_response_seconds*1000.0,fit.confidence*100.0)));
+        ui.label(weak(format!("Validation movements: direction {:.2} → {:.2}°, moving frames {:.0}% → {:.0}%, sprint onset {:.0}%",fit.validation_direction_before,fit.validation_direction_after,fit.validation_moving_before*100.0,fit.validation_moving_after*100.0,fit.sprint_onset_fraction*100.0)));
+        ui.label(weak("Confidence summarizes held-out pace, direction, responsiveness and sprint separation. It is a quality score. Idle, stop and false-sprint checks must pass."));
+        ui.label(weak("Travel measures joystick output. Manual movement edits can disable learned sprint detection. Reset movement to restore the accepted fit."));
         ui.add_space(SP_S);
         ui.label(weak(format!(
             "Deadzone {:.0} counts · response {:.2} · speed scale {:.2} · sprint {:.2}",
@@ -763,19 +869,19 @@ mod tests {
 
     #[test]
     fn bundled_voice_prompts_fit_stage_timing() {
-        for cue in [
+        let stages = calibration::CAPTURE_ORDER.map(VoiceCue::Stage);
+        for (i, cue) in stages.iter().enumerate() {
+            assert!(
+                stages[..i].iter().all(|prior| prior.pcm() != cue.pcm()),
+                "each guided movement needs a distinct spoken instruction"
+            );
+        }
+        for cue in stages.into_iter().chain([
             VoiceCue::Prepare,
-            VoiceCue::Stage(0),
-            VoiceCue::Stage(1),
-            VoiceCue::Stage(2),
-            VoiceCue::Stage(3),
-            VoiceCue::Stage(4),
-            VoiceCue::Stage(5),
-            VoiceCue::Stage(6),
             VoiceCue::Done,
             VoiceCue::Applied,
             VoiceCue::Test,
-        ] {
+        ]) {
             let pcm = cue.pcm();
 
             assert!(pcm.len() > 24000 && pcm.len() < 96000 && pcm.len() % 2 == 0);

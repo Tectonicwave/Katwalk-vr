@@ -5,8 +5,8 @@ mod notification_state;
 mod profile_chart;
 
 use katwalk_backend::{
-    activity, battery, calibration, fitness_journal, haptics, output_status, runtime, session,
-    steam, store, vr_config,
+    activity, backend, battery, calibration, fitness_journal, haptics, output_status, runtime,
+    session, steam, store, vr_config,
 };
 mod ui_calibration;
 #[path = "ui/pages/ui_community.rs"]
@@ -34,8 +34,8 @@ mod updates;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use runtime::{LiveState, start};
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -364,41 +364,65 @@ fn name_from_exe(path: &str) -> String {
         .join(" ")
 }
 
-/// Which custom game (if any) has a process whose command line mentions its executable name.
-fn find_running_custom(custom: &[CustomGame]) -> Option<String> {
-    let targets: Vec<(String, String)> = custom
+fn custom_process_score(process_exe: Option<&Path>, args: &[PathBuf], target: &Path) -> u32 {
+    backend::custom_executable_score(process_exe, args, target)
+}
+
+/// Match a custom game only against the process executable or argv[0], never
+/// arbitrary command-line arguments such as documents containing the name.
+fn find_running_custom(custom: &[CustomGame]) -> Option<backend::ActiveCustom> {
+    let targets: Vec<(&CustomGame, PathBuf)> = custom
         .iter()
         .filter(|c| !c.exe.is_empty())
-        .map(|c| (c.id.clone(), file_name_of(&c.exe).to_lowercase()))
-        .filter(|(_, exe)| !exe.is_empty())
+        .map(|c| (c, PathBuf::from(&c.exe)))
         .collect();
-
     if targets.is_empty() {
         return None;
     }
+    let mut scores: HashMap<String, (u32, usize)> = HashMap::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         let name = entry.file_name();
-
         let Some(pid) = name.to_str() else { continue };
         if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
-            continue;
-        };
-
-        let line = String::from_utf8_lossy(&raw)
-            .replace('\0', " ")
-            .to_lowercase();
-
-        for (id, exe) in &targets {
-            if line.contains(exe.as_str()) {
-                return Some(id.clone());
+        let process_exe = std::fs::read_link(entry.path().join("exe")).ok();
+        let args = std::fs::read(entry.path().join("cmdline"))
+            .map(|raw| {
+                raw.split(|byte| *byte == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| PathBuf::from(String::from_utf8_lossy(part).into_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (index, (_, target)) in targets.iter().enumerate() {
+            let score = custom_process_score(process_exe.as_deref(), &args, target);
+            if score == 0 {
+                continue;
+            }
+            let entry = scores
+                .entry(targets[index].0.id.clone())
+                .or_insert((0, index));
+            if score > entry.0 {
+                *entry = (score, index);
             }
         }
     }
-
-    None
+    let highest = scores.values().map(|(score, _)| *score).max()?;
+    let mut leaders = scores
+        .iter()
+        .filter(|(_, (score, _))| *score == highest)
+        .map(|(_, (_, index))| *index);
+    let index = leaders.next()?;
+    if leaders.next().is_some() {
+        return None;
+    }
+    let game = targets[index].0;
+    Some(backend::ActiveCustom {
+        id: game.id.clone(),
+        name: game.name.clone(),
+        executable: PathBuf::from(&game.exe),
+    })
 }
 
 /// Opens the system file dialog (zenity or kdialog) without blocking the UI.
@@ -466,8 +490,9 @@ struct KatwalkApp {
     // custom games
     custom_games: Vec<CustomGame>,
     custom_running: Option<String>,
-    active_custom_game: Arc<RwLock<Option<String>>>,
+    active_custom_game: Arc<RwLock<Option<backend::ActiveCustom>>>,
     last_proc_scan: f64,
+    last_steam_scan: f64,
     add_open: bool,
     add_name: String,
     add_exe: String,
@@ -489,7 +514,7 @@ struct AppDependencies {
     store: Arc<RwLock<Store>>,
     games: Vec<steam::Game>,
     state: Arc<RwLock<LiveState>>,
-    active_custom_game: Arc<RwLock<Option<String>>>,
+    active_custom_game: Arc<RwLock<Option<backend::ActiveCustom>>>,
     recenter: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     restart: Arc<AtomicBool>,
@@ -547,6 +572,7 @@ impl KatwalkApp {
             custom_running: None,
             active_custom_game,
             last_proc_scan: -10.0,
+            last_steam_scan: -10.0,
             add_open: false,
             add_name: String::new(),
             add_exe: String::new(),
@@ -756,14 +782,34 @@ impl KatwalkApp {
         }
     }
 
+    fn poll_steam_games(&mut self, now: f64) {
+        if now - self.last_steam_scan < 10.0 {
+            return;
+        }
+        self.last_steam_scan = now;
+        let fresh = steam::scan();
+        let changed = fresh.len() != self.games.len()
+            || fresh.iter().zip(&self.games).any(|(new, old)| {
+                new.appid != old.appid
+                    || new.name != old.name
+                    || new.install_dir != old.install_dir
+                    || new.library != old.library
+                    || new.revision != old.revision
+            });
+        if changed {
+            self.games = fresh;
+        }
+    }
+
     fn poll_custom_game(&mut self, now: f64) {
         // Scan for non-Steam games every two seconds.
         if now - self.last_proc_scan > 2.0 {
             self.last_proc_scan = now;
-            self.custom_running = find_running_custom(&self.custom_games);
+            let running = find_running_custom(&self.custom_games);
+            self.custom_running = running.as_ref().map(|game| game.id.clone());
 
             if let Ok(mut active) = self.active_custom_game.write() {
-                *active = self.custom_running.clone();
+                *active = running;
             }
         }
     }
@@ -850,6 +896,7 @@ impl eframe::App for KatwalkApp {
 
         self.poll_file_picker();
 
+        self.poll_steam_games(now);
         self.poll_custom_game(now);
         self.refresh_activity(now);
         self.handle_shortcuts(&ctx, &live, now);
@@ -944,7 +991,7 @@ fn main() -> eframe::Result {
     }
 
     let store = Arc::new(RwLock::new(Store::load()));
-    let games = Arc::new(steam::scan());
+    let games = Arc::new(RwLock::new(steam::scan()));
     let active_custom_game = Arc::new(RwLock::new(None));
     let calibration = Arc::new(Mutex::new(calibration::Capture::default()));
     let fitness_journal = Arc::new(session::api::FitnessJournal::new(activity::Activity::load(
@@ -983,7 +1030,7 @@ fn main() -> eframe::Result {
                 &cc.egui_ctx,
                 AppDependencies {
                     store,
-                    games: (*games).clone(),
+                    games: games.read().unwrap_or_else(|p| p.into_inner()).clone(),
                     state,
                     active_custom_game,
                     recenter,
@@ -1010,3 +1057,54 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 #[path = "ui/page_tests.rs"]
 mod page_tests;
+
+#[cfg(test)]
+mod custom_process_tests {
+    use super::*;
+
+    #[test]
+    fn custom_identity_uses_executable_or_loader_arguments_only() {
+        let target = Path::new("/opt/Games/FlatGame.exe");
+        assert_eq!(
+            custom_process_score(Some(Path::new("/opt/Games/FlatGame.exe")), &[], target),
+            100
+        );
+        assert_eq!(
+            custom_process_score(
+                Some(Path::new("/usr/bin/wine64")),
+                &[
+                    PathBuf::from("wine64"),
+                    PathBuf::from(r"Z:\opt\Games\FlatGame.exe")
+                ],
+                target
+            ),
+            45
+        );
+        assert_eq!(
+            custom_process_score(
+                Some(Path::new("/usr/bin/python3")),
+                &[
+                    PathBuf::from("python3"),
+                    PathBuf::from("/opt/Games/FlatGame.exe")
+                ],
+                target
+            ),
+            55
+        );
+        assert_eq!(
+            custom_process_score(
+                Some(Path::new("/usr/bin/firefox")),
+                &[
+                    PathBuf::from("firefox"),
+                    PathBuf::from("/opt/Games/FlatGame.exe")
+                ],
+                target
+            ),
+            0
+        );
+        assert_eq!(
+            custom_process_score(None, &[PathBuf::from("/usr/bin/other")], target),
+            0
+        );
+    }
+}

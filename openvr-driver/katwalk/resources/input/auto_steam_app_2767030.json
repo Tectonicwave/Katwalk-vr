@@ -1,0 +1,36 @@
+{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "steam.app.2767030",
+  "bindings": {
+    "/actions/legacy": {
+      "chords": [],
+      "eyetracking": [],
+      "haptics": [],
+      "poses": [],
+      "skeleton": [],
+      "sources": [
+        {
+          "inputs": {
+            "position": {
+              "output": "/actions/legacy/in/left_axis0_value"
+            },
+            "touch": {
+              "output": "/actions/legacy/in/left_axis0_touch"
+            }
+          },
+          "mode": "joystick",
+          "path": "/user/treadmill/input/joystick"
+        }
+      ]
+    }
+  },
+  "category": "steamvr_input",
+  "controller_type": "katwalk_treadmill",
+  "description": "Legacy treadmill fallback for Marvel Rivals",
+  "name": "KAT Walk automatic movement for Marvel Rivals",
+  "options": {
+    "returnBindingsWithLeftHand": true
+  },
+  "simulated_actions": []
+}
